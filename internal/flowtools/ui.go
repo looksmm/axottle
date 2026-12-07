@@ -32,6 +32,9 @@ var warpScript []byte
 //go:embed pointjson.js
 var pointJSONScript []byte
 
+//go:embed local_reality.js
+var localRealityScript []byte
+
 //go:embed listeners.js
 var listenersScript []byte
 
@@ -69,6 +72,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(warpScript)
 		_, _ = w.Write(regionScript)
 		_, _ = w.Write(listenersScript)
+		_, _ = w.Write(localRealityScript)
 		_, _ = w.Write(pointJSONScript)
 		_, _ = w.Write(operationsScript)
 	}

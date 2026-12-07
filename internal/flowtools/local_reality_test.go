@@ -1,0 +1,118 @@
+package flowtools
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+const realityFixture = `{"id":"plan","revision":"rev","version_id":"draft","project_id":"project","bundle_id":"flow","status":"failed","issues":[{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"outer","params":{"probe_source":"panel","status":"tcp_failed","target":"[::1]:2053"}}],"dns_preflight":{"status":"ready"},"firewall_preflight":{"status":"ready"},"reality_preflight":{"status":"blocked","targets":[{"target":"[::1]:2053","server_name":"node.example","fingerprint":"firefox","status":"tcp_failed","block_ids":["outer"]},{"target":"node.example:443","server_name":"node.example","fingerprint":"firefox","status":"ready","server_record_limit_bytes":8192}]},"profiles":[{"inbound_block_ids":{"a":"outer","b":"inner"},"inbound_node_ids":{"a":["node"],"b":["node"]},"body":{"inbounds":[{"tag":"a","listen":"2001:db8::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"[::1]:2053","serverNames":["node.example"]}}},{"tag":"b","listen":"::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"node.example:443","serverNames":["node.example"]}}}]}}]}`
+
+func TestLocalTargetRejectsUnrelatedFailures(t *testing.T) {
+	for _, c := range []struct {
+		from, to string
+		ok       bool
+	}{
+		{"xxx", "xxx", true}, {"[::1]:2053", "10.0.0.1:2053", false}, {`"b":["node"]`, `"b":["other"]`, false}, {`"dns_preflight":{"status":"ready"`, `"dns_preflight":{"status":"blocked"`, false}, {`"probe_source":"panel"`, `"probe_source":"node"`, false}, {`"issues":[`, `"issues":[{"code":"other"},`, false}, {`"target":"node.example:443","server_name"`, `"target":"different.example:443","server_name"`, false}, {`"fingerprint":"firefox"`, `"fingerprint":"unsupported"`, false},
+	} {
+		var p realityPlan
+		if err := json.Unmarshal([]byte(strings.ReplaceAll(realityFixture, c.from, c.to)), &p); err != nil {
+			t.Fatal(err)
+		}
+		_, ok := p.selectTarget()
+		if ok != c.ok {
+			t.Fatal(c.from, ok)
+		}
+	}
+}
+func TestLocalRealityCheckedApply(t *testing.T) {
+	plan := realityFixture
+	appliedRev := "older"
+	db := func(_ *http.Request, path string, out any) int {
+		docs := map[string]string{"/api/v1/auth/me": `{"is_admin":true,"permissions":["nodes.operate","connection_units.apply"]}`, "/api/v1/connection-units/flow/compile-plan": plan, "/api/v1/nodes/node": `{"id":"node","name":"NE"}`, "/api/v1/nodes/node/agent": `{"agent":{"id":"agent","node_id":"node"}}`, "/api/v1/connection-units/flow": `{"active_version_id":"old","draft_version_id":"draft","state":{"applied":{"transition":"idle"},"desired":{"has_unapplied_changes":true}}}`, "/api/v1/connection-units/flow/versions/old": `{"normalized_model":{"compile_revision":"` + appliedRev + `"}}`}
+		doc, ok := docs[path]
+		if !ok {
+			return 404
+		}
+		if out != nil && json.Unmarshal([]byte(doc), out) != nil {
+			t.Fatal(path)
+		}
+		return 200
+	}
+	var s LocalReality
+	count := 0
+	native := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+		var fields map[string]any
+		if r.URL.Path != "/api/v1/connection-units/flow/apply" || json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 3 || fields["expected_compile_plan_id"] != "plan" || fields["expected_compile_revision"] != "rev" || fields["force_apply"] != true {
+			t.Fatal("unbound apply")
+		}
+		w.WriteHeader(200)
+	})
+	panel := func(method, path, data string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/v1/flow-tools/local-reality/flow/"+path, strings.NewReader(data))
+		r.Header.Set("X-Axottle-Project", "project")
+		r.Header.Set("X-Axottle-Action", "flow-tools")
+		w := httptest.NewRecorder()
+		s.Panel(w, r, db, native)
+		return w
+	}
+	agent := func(data string, auth bool) int {
+		r := httptest.NewRequest("POST", "/agent-policy/v1/local-reality/agent", strings.NewReader(data))
+		r.Header.Set("Authorization", "Bearer valid-test-token")
+		w := httptest.NewRecorder()
+		s.Agent(w, r, func(_ context.Context, a, n, p, t string) bool {
+			return auth && a == "agent" && n == "node" && p == "project"
+		})
+		return w.Code
+	}
+	check := func() localJob {
+		w := panel("POST", "check", `{"plan":"plan","revision":"rev"}`)
+		var j localJob
+		if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &j) != nil || j.ID == "" {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return j
+	}
+	apply := func(j localJob) int {
+		return panel("POST", "apply", `{"plan":"plan","revision":"rev","job":"`+j.ID+`"}`).Code
+	}
+	complete := func(j localJob, status string, size int, auth bool) int {
+		b, _ := json.Marshal(map[string]any{"id": j.ID, "status": status, "largest": size})
+		return agent(string(b), auth)
+	}
+	j := check()
+	if apply(j) != 409 || complete(j, "ready", 3450, false) != 401 || complete(j, "ready", 9999, true) != 422 || complete(j, "tcp_failed", 0, true) != 204 || apply(j) != 409 {
+		t.Fatal("failed evidence accepted")
+	}
+	j = check()
+	if complete(j, "ready", 3450, true) != 204 {
+		t.Fatal("completion")
+	}
+	plan = strings.Replace(realityFixture, `"id":"plan"`, `"id":"new"`, 1)
+	if apply(j) != 409 {
+		t.Fatal("stale plan")
+	}
+	plan = strings.Replace(realityFixture, `"version_id":"draft"`, `"version_id":"stale"`, 1)
+	if apply(j) != 409 {
+		t.Fatal("stale draft version")
+	}
+	plan = realityFixture
+	appliedRev = "rev"
+	if apply(j) != 409 {
+		t.Fatal("already active")
+	}
+	appliedRev = "older"
+	s.jobs[j.ID].expires = time.Now().Add(-time.Second)
+	if apply(j) != 409 {
+		t.Fatal("expired")
+	}
+	j = check()
+	if complete(j, "ready", 3450, true) != 204 || apply(j) != 200 || apply(j) != 409 || count != 1 {
+		t.Fatal("replay", count)
+	}
+}

@@ -235,6 +235,8 @@ async function beforeApply(a,fetcher){
 function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
+    const compilation=watchLocalCompile(input,init,original.bind(this));
+    if(compilation)return compilation;
     let warp,attempt;
     try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
