@@ -91,13 +91,11 @@ function reservedPorts(plan,row) {
   }
   return busy;
 }
-async function newTransitPort(plan,row,live) {
-  const reserved=reservedPorts(plan,row);
-  const first=(row.port>=1024&&row.port<65531)?row.port+1:2054;
-  for(let port=first;port<first+4;port++){
-    if(!reserved.has(port)&&(await inspectTCP(row.node,port,live)).free)return port;
-  }
-  throw Error('Соседние порты заняты. Выберите другой порт в настройках участника пула.');
+function configuredTransitPort(data,currentPort) {
+  // Ports captured when enabling IPv6 belong to this exact graph member.
+  // Existing graphs without a saved value keep their explicitly configured port.
+  const port=data?.axottle_transit_v1?.port;
+  return Number.isInteger(port)&&port>0&&port<=65535?port:currentPort;
 }
 function exactUfwRule(r,source,dest,port) {
   const from=(r.from||'').replace(/\/128$/,'');
@@ -205,7 +203,7 @@ function mountTransitListeners(flow) {
     async function check(){
       const number=++sequence,valid=()=>{live();if(number!==sequence)throw Error('Проверка обновлена.');};
       out.replaceChildren();
-      const p=await readPlan(),rows=transitListeners(p),errorText=dialog.innerText;
+      const p=await readPlan(),rows=transitListeners(p),errorText=dialog.textContent;
       const implicated=rows.find(r=>errorText.includes(r.id)&&errorText.includes(r.node));
       if(!rows.length){opsText(out,'В плане нет назначенных нодам транзитных TCP-входов.');return;}
       async function display(row){
@@ -218,14 +216,29 @@ function mountTransitListeners(flow) {
           const owners=(socket.owners||[]).map(o=>(o.process||'процесс')+(o.pid?' (PID '+o.pid+')':'')).join(', ');
           const addrs=[...new Set((socket.sockets||[]).map(socketIP).filter(Boolean))].join(', ');
           status.textContent=row.name+' · TCP/'+row.port+(socket.free?' свободен.':' · '+(owners||'владелец неизвестен')+(addrs?' · слушает '+addrs:'')+'.')+' В плане — '+row.listen+'.';
-          if(!portMismatch(row,socket,errorText)){
-            if(!socket.free&&addrs)opsText(card,(socket.sockets||[]).some(s=>socketIP(s)===portIP(row.listen))?'Адрес слушателя совпадает с планом.':'Для этого входа конфликт адресов не подтверждён.');
+          const plannedBlock=p.resolved_graph_snapshot.blocks.find(b=>b.id===row.id);
+          const port=configuredTransitPort(plannedBlock?.data,row.port);
+          if(port===row.port){
+            if(portMismatch(row,socket,errorText)){
+              const ownName=(socket.owners||[]).some(o=>['rw-core','xray'].includes(o.process));
+              opsText(card,ownName?'Штатный TCP/'+port+' сохранён. Агент видит работающий вход. Сверьте его адрес и зафиксированную версию Flow перед перепривязкой.':'Штатный TCP/'+port+' занят. Владельца можно проверить в службах ноды.');
+              opsLink(opsActions(card),'Владелец порта','/new/nodes/'+encodeURIComponent(row.node));
+              const unitState=await opsGet(unit);stillHere();
+              if(unitState.state?.applied?.transition==='applying')
+                opsText(card,'Engine ещё не подтвердил новую версию. Повторный запуск может затронуть действующие соединения.');
+              opsLink(opsActions(card),'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
+            }else if(socket.free&&errorText.includes('flow.listener_port_conflict')&&errorText.includes(row.id)&&errorText.includes(row.node)){
+              const retry=[...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='Проверить заново');
+              if(retry)opsButton(opsActions(card),'Пересобрать план на TCP/'+row.port,()=>retry.click());
+            }else if(!socket.free&&addrs)opsText(card,(socket.sockets||[]).some(s=>socketIP(s)===portIP(row.listen))?'Адрес слушателя совпадает с планом.':'Для этого входа конфликт адресов не подтверждён.');
             await portFirewall(card,row,p,readPlan,stillHere);return;
           }
           const draft=await portDraft(unit,p,row);stillHere();
-          const port=await newTransitPort(p,row,stillHere);stillHere();
-          opsText(card,'Свободен TCP/'+port+'. Перенос обновит вход '+row.name+' и подключение к нему в черновике.');
-          opsButton(card,'Перенести на '+port+' в черновике',async()=>{
+          if(configuredTransitPort(draft.block.data,row.port)!==port)throw Error('Штатный порт в черновике изменился. Обновите план.');
+          if(reservedPorts(p,row).has(port)||!(await inspectTCP(row.node,port,stillHere)).free)
+            throw Error('Штатный TCP/'+port+' занят. Проверьте владельца на ноде.');
+          stillHere();opsText(card,'Штатный TCP/'+port+' свободен. Панель может восстановить его у обеих сторон каскада.');
+          opsButton(card,'Вернуть штатный TCP/'+port+' в черновике',async()=>{
             if(saving||stale)return;
             saving=true;let attempted=false;
             try{
@@ -235,7 +248,7 @@ function mountTransitListeners(flow) {
               if(latest.path!==draft.path||latest.graph.id!==draft.graph.id||latest.graph.updated_at!==draft.graph.updated_at||
                 latest.group?.revision!==draft.group?.revision)throw Error('Черновик изменился. Повторите проверку.');
               const owner=await inspectTCP(row.node,row.port,stillHere);
-              if(owner.free||ownersKey(socket)!==ownersKey(owner)||!(await inspectTCP(row.node,port,stillHere)).free)
+              if(socket.free!==owner.free||ownersKey(socket)!==ownersKey(owner)||configuredTransitPort(latest.block.data,row.port)!==port||!(await inspectTCP(row.node,port,stillHere)).free)
                 throw Error('Состояние портов изменилось. Повторите проверку.');
               stillHere();attempted=true;await writePort(latest,port,stillHere);
               stillHere();const compiled=await opsWrite(unit+'/compile','POST',{});
@@ -264,7 +277,13 @@ function mountTransitListeners(flow) {
       choose.onchange=async()=>{if(saving||stale)return;for(const child of [...out.children])if(!initial.includes(child))child.remove();await display(rows[Number(choose.value)]);};
       await display(rows[Number(choose.value)]);
     }
-    const checkButton=opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
-    if(dialog.innerText.includes('flow.listener_port_conflict'))checkButton.click();
+    opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
   });
+  const box=root.querySelector('[data-ops-kind=listener]');
+  const conflict=dialog.textContent.includes('flow.listener_port_conflict')||dialog.innerText.includes('Порт уже используется');
+  if(box&&conflict&&!box.dataset.portConflict){
+    box.dataset.portConflict='1';
+    const button=[...box.querySelectorAll('button')].find(b=>b.textContent==='Проверить порты каскада');
+    if(button&&!button.disabled)button.click();
+  }else if(box&&!conflict&&box.dataset.portConflict)delete box.dataset.portConflict;
 }

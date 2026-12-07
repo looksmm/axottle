@@ -53,10 +53,9 @@ test('only an exact incoming UFW rule verifies the source-specific IPv6 action',
   for(const change of [{from:'45.144.179.78'},{to:'2054/tcp (v6)'},{action:'DENY IN'},{to:address+' 2053/tcp'},{from:'Anywhere (v6)'}])
     assert.equal(lib.exactUfwRule({...r,...change},source,address,2054),false);
 });
-test('free alternatives exclude reserved inbounds and occupied sockets',async()=>{
-  const p=plan();p.profiles[1].body.inbounds.push({tag:'extra',port:2054});p.profiles[1].inbound_node_ids.extra=['po'];
-  const checked=[];
-  lib.inspectTCP=async(id,port)=>{checked.push(port);return {free:port===2056};};
-  assert.equal(await lib.newTransitPort(p,row,()=>{}),2056);
-  assert.deepEqual(checked,[2055,2056]);
+test('never substitutes an adjacent port for a configured transit port',()=>{
+  assert.equal(lib.configuredTransitPort({},2053),2053);
+  assert.equal(lib.configuredTransitPort({axottle_transit_v1:{port:2053}},2054),2053);
+  for(const port of [null,undefined,0,65536,'2054'])
+    assert.equal(lib.configuredTransitPort({axottle_transit_v1:{port}},443),443);
 });
