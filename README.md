@@ -3,13 +3,17 @@
 </p>
 
 <p align="center"><strong>Making the complex simple.</strong></p>
-<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="https://docs.axottle.com">Documentation</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Getting started</a> · <a href="https://t.me/axotalk">Community chat</a></p>
+<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="https://docs.axottle.com">Documentation</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Getting started</a></p>
 
 ---
 
 Axottle is a self-hosted control panel for running infrastructure built around Remnawave. Connect servers, design traffic routes, monitor services and manage customer support from one workspace.
 
 It brings the operational picture together: which nodes serve a route, where a connection fails, which recovery policy applies and which customers are affected. From the first server to a distributed fleet, the same panel handles configuration, day-to-day operations and incident response.
+
+## Node diagnostics
+
+In a HidePanel core build, open **Node diagnostics** or visit `/hidepanel/` on the panel host. Select a project and node to view the latest site deployment details or inspect a TCP listener. The installed agent runs the check through the connected Engine using the current user’s permissions.
 
 ## Flow Studio in action
 
@@ -90,9 +94,6 @@ The installer requests `sudo` itself when needed and keeps setup, progress and t
 
 Installs **v2.0.5**. The interactive installer downloads the matching core and engine, verifies their signatures and sets up the panel. [Release notes](https://github.com/Axottle/axottle/releases/tag/v2.0.5).
 
-## Community
-
-Join the [Axottle community chat](https://t.me/axotalk) to ask questions, share your setup and discuss ideas.
 
 ## Documentation
 

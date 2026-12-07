@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Диагностика нод · HidePanel</title>
+    <link rel="stylesheet" href="panel.css" />
+    <script type="module" src="panel.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong>HidePanel</strong><a href="/">Вернуться в панель ↗</a>
+    </header>
+    <main>
+      <h1>Диагностика нод</h1>
+      <div class="selectors">
+        <label>Проект<select id="project" disabled></select></label
+        ><label>Нода<select id="node" disabled></select></label>
+      </div>
+      <p role="status" id="status"></p>
+      <a id="login" href="/login/" hidden>Войти в панель</a>
+      <div id="workspace" hidden>
+        <section>
+          <h2>Порт подключения</h2>
+          <form id="check">
+            <label
+              >TCP-порт<input
+                type="number"
+                id="port"
+                min="1"
+                max="65535"
+                step="1"
+                value="443"
+                required /></label
+            ><button>Проверить порт</button>
+          </form>
+          <div id="listener" role="status"></div>
+        </section>
+        <section>
+          <h2>Сайт ноды</h2>
+          <div id="site" role="status"></div>
+          <button id="refresh" type="button">Обновить сведения</button>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

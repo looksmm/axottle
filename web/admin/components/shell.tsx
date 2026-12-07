@@ -17,7 +17,6 @@ import {
 } from "lucide-react";
 import { useAxoTheme } from "@/app/new/theme";
 import { Button } from "@/components/new/button";
-import { RepositoryButton } from "@/components/new/repository-button";
 import { Select } from "@/components/new/select";
 import { ErrorState, InlineLoader } from "@/components/new/state";
 import { useI18n } from "@/lib/i18n";
@@ -138,7 +137,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
             className="h-11 w-11 object-contain"
           />
           <span className="axo-brand-wordmark text-[var(--axo-text)]">
-            Axottle
+            HidePanel
           </span>
           <button
             className="ml-auto md:hidden axo-focus-ring"
@@ -207,7 +206,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
             />
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <RepositoryButton />
+            <a href="/hidepanel/" className="axo-focus-ring text-sm">
+              {text("Диагностика нод", "Node diagnostics")}
+            </a>
             <Button
               variant="ghost"
               size="sm"

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/axottle/axottle/internal/enginebridge"
+	"github.com/axottle/axottle/internal/nodediag"
 )
 
 type Config struct {
@@ -142,6 +143,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status": status, "version": s.config.Version, "component": "axottle",
 			"engine_configured": s.engine != nil,
 		})
+		return
+	}
+	if r.URL.Path == "/hidepanel" {
+		http.Redirect(w, r, "/hidepanel/", http.StatusTemporaryRedirect)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/hidepanel/") {
+		if !strings.HasPrefix(r.URL.Path, "/hidepanel/api/") {
+			nodediag.Page(w, r)
+			return
+		}
+		if s.engine == nil {
+			http.Error(w, "Diagnostics require a connected Engine", http.StatusServiceUnavailable)
+			return
+		}
+		if err, _ := s.readiness(r.Context()); err != nil {
+			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
+			return
+		}
+		if !nodediag.Prepare(w, request) {
+			return
+		}
+		s.engine.ProjectedProxy(nodediag.Project).ServeHTTP(w, request)
 		return
 	}
 	if s.engine == nil {

@@ -10,10 +10,16 @@ import (
 // trusted core constructs forwarding headers; the engine performs all of its
 // existing session, project and module permission checks.
 func (c *Client) Proxy() http.Handler {
+	return c.ProjectedProxy(nil)
+}
+
+// ProjectedProxy applies an optional response projection after Engine authorization.
+func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler {
 	target := &url.URL{Scheme: "http", Host: "engine"}
 	return &httputil.ReverseProxy{
-		Transport:     c.transport,
-		FlushInterval: -1,
+		Transport:      c.transport,
+		ModifyResponse: project,
+		FlushInterval:  -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
