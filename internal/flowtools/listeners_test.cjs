@@ -59,3 +59,14 @@ test('never substitutes an adjacent port for a configured transit port',()=>{
   for(const port of [null,undefined,0,65536,'2054'])
     assert.equal(lib.configuredTransitPort({axottle_transit_v1:{port}},443),443);
 });
+test('a late reply is confirmed only for the exact applied plan and draft',()=>{
+  const plan={id:'p',revision:'r',version_id:'draft',bundle_id:'f',project_id:'project'};
+  const unit={active_version_id:'v'};
+  const version={id:'v',bundle_id:'f',status:'applied',compile_plan_id:'p',normalized_model:{compile_revision:'r',source_draft_version_id:'draft'}};
+  const match=(u,v)=>lib.matchesActivePlan(plan,u,v,'f','project');
+  assert.equal(match(unit,version),true);
+  assert.equal(match({active_version_id:'older'},version),false);
+  for(const diff of [{status:'draft'},{bundle_id:'other'},{compile_plan_id:'old'},{normalized_model:{compile_revision:'r',source_draft_version_id:'other'}}])
+    assert.equal(match(unit,{...version,...diff}),false);
+  assert.equal(lib.matchesActivePlan(plan,unit,version,'f','different-project'),false);
+});

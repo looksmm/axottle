@@ -177,10 +177,45 @@ function verifyPortPlan(before,after,row,port) {
   return prior.length===next.length && prior.filter(r=>!sameListener(r,row)).every(r=>next.some(n=>sameListener(n,r))&&
     (!hasTransitPeers(before,r)||hasTransitPeers(after,r)));
 }
+function matchesActivePlan(plan,unit,version,flow,workspace) {
+  return !!plan?.id && !!plan.revision && plan.bundle_id===flow && plan.project_id===workspace &&
+    unit?.active_version_id===version?.id && !!version?.id && version.bundle_id===flow &&
+    version.status==='applied' && version.compile_plan_id===plan.id &&
+    version.normalized_model?.compile_revision===plan.revision &&
+    version.normalized_model?.source_draft_version_id===plan.version_id;
+}
+function showApplyReceipt(dialog,flow) {
+  const title=[...dialog.querySelectorAll('div')].find(e=>!e.childElementCount&&e.textContent==='Не удалось применить Flow');
+  const content=title?.parentElement,details=content?.querySelector('details');
+  if(!details||!details.textContent.includes('flow.apply_failed')||!/(HTTP\s+(502|503|504)|timed?\s*out)/i.test(details.textContent))return;
+  opsMount(content,'receipt:'+flow,box=>{
+    const workspace=project(),unit='connection-units/'+encodeURIComponent(flow),live=opsScope(box);
+    box.setAttribute('role','status');
+    async function check(){
+      const plan=await opsGet(unit+'/compile-plan');
+      const u=await opsGet(unit);
+      const v=u.active_version_id?await opsGet(unit+'/versions/'+encodeURIComponent(u.active_version_id)):null;
+      if(!live()||!content.contains(details))return;
+      box.replaceChildren();
+      if(matchesActivePlan(plan,u,v,flow,workspace)){
+        opsText(box,'План уже применён · активная версия v'+v.version_number+' · '+opsDate(v.applied_at)+'.');
+        // Keep the original HTTP failure available under technical details.
+        for(const child of content.children)if(child!==box&&child!==details)child.hidden=true;
+        const row=opsActions(box);opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
+        opsLink(row,'Открыть применённую версию','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
+      }else{
+        opsText(box,'Активная версия пока не подтверждает этот план.');
+        opsButton(opsActions(box),'Сверить версию',check);
+      }
+    }
+    void check().catch(()=>{if(live())opsButton(box,'Сверить активную версию',check);});
+  },true);
+}
 function mountTransitListeners(flow) {
   const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
   const root=dialog?.querySelector('[class*="overflow-y-auto"]');
   if(!root||!project())return;
+  showApplyReceipt(dialog,flow);
   opsMount(root,'listener:'+flow,box=>{
     const unit='connection-units/'+encodeURIComponent(flow),scope=opsScope(box);
     const live=()=>{if(!scope())throw Error('План закрыт или выбран другой проект.');};
