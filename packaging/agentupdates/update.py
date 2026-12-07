@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+"""Check this enrolled node's opt-in and upgrade only a verified official Agent."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+STATE = Path('/var/lib/axottle-agent')
+LOCAL = Path('/var/lib/axottle-agent-schedule')
+BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
+SERVICE = 'axottle-agent.service'
+REPO = 'Axottle/axottle-agent-releases'
+API = 'https://api.github.com/repos/' + REPO + '/releases/'
+GITHUB = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
+MAX = 160 << 20
+VERSION = re.compile(r'v?(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})')
+ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
+
+
+class ScheduleError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def version(s):
+    m = VERSION.fullmatch(s or '')
+    if not m:
+        raise ValueError('unsupported Agent version')
+    return tuple(map(int, m.groups()))
+
+
+def download(url, hosts, state=None, proof=None):
+    def allowed(u):
+        a = urlsplit(u)
+        return a.scheme == 'https' and a.hostname in hosts and not a.username and not a.password
+    class Redirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not allowed(newurl) or (proof and newurl != url):
+                raise ValueError('unexpected redirect')
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    if not allowed(url):
+        raise ValueError('unexpected download source')
+    headers = {'User-Agent':'Axottle-node-update/1'}
+    if state: headers['X-Axottle-Update-State'] = state
+    if proof: headers['X-Axottle-Update-Proof'] = proof
+    return build_opener(Redirect).open(Request(url,headers=headers),timeout=20)
+
+
+def document(url, hosts, proof=None, state=None):
+    with download(url, hosts, state, proof) as response:
+        data = response.read((1 << 20) + 1)
+    if len(data) > 1 << 20:
+        raise ValueError('metadata too large')
+    return json.loads(data)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def release(tag):
+    part = 'latest' if tag is None else 'tags/v' + '.'.join(map(str, version(tag)))
+    data = document(API + part, GITHUB)
+    v = data['tag_name']
+    version(v)
+    if data['draft'] or data['prerelease'] or (tag and version(tag) != version(v)):
+        raise ValueError('not the requested stable release')
+    name = 'axottle-agent-linux-' + ARCH
+    url = 'https://github.com/' + REPO + '/releases/download/' + v + '/' + name
+    asset, = [a for a in data['assets'] if a['name'] == name and a['browser_download_url'] == url]
+    checksum = asset.get('digest') or ''
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', checksum) or not 0 < asset['size'] <= MAX:
+        raise ValueError('missing release integrity metadata')
+    return v, checksum[7:], url, asset['size']
+
+
+def identity():
+    state = json.loads((STATE / 'state.json').read_text())
+    aid = state.get('agent_id') or state.get('id')
+    if not isinstance(aid,str) or not re.fullmatch(r'ag_[a-zA-Z0-9_-]{1,70}',aid):
+        raise ValueError('node enrollment missing')
+    env = Path('/etc/axottle-agent/agent.env').read_text().splitlines()
+    base, = [x.partition('=')[2].strip().strip('"').strip("'").rstrip('/') for x in env if x.startswith('AXE_URL=')]
+    u = urlsplit(base)
+    if u.scheme != 'https' or not u.hostname or u.username or u.password or u.query or u.fragment or u.path:
+        raise ValueError('invalid panel URL')
+    node, token = state.get('node_id',''), state.get('auth_token','')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',node) or len(token)<12:
+        raise ValueError('incomplete node identity')
+    key = hashlib.sha256(('/'.join(('axottle-agent-policy-v1',aid,node,token[:12]))).encode()).hexdigest()
+    proof = hashlib.sha256(('/'.join(('axottle-agent-poll-v1',aid,node,token[:12]))).encode()).hexdigest()
+    return base + '/agent-policy/v1/' + key, {u.hostname}, proof
+
+
+def system(*args, check=True):
+    return subprocess.run(['systemctl', *args], check=check, capture_output=True, text=True, timeout=30)
+
+
+def running_binary():
+    value = system('show', SERVICE, '--property=MainPID', '--value').stdout.strip()
+    if not value.isdecimal() or int(value) <= 1:
+        return False
+    try:
+        return int(value) if os.path.samefile('/proc/' + value + '/exe', BINARY) else False
+    except FileNotFoundError:
+        return False
+
+
+def native_busy():
+    return (any((STATE / n).exists() for n in ('update.ready.json','update.lock')) or
+            system('is-active', '--quiet', 'axottle-agent-updater.service', check=False).returncode == 0)
+
+
+def atomic_json(path, value):
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as f:
+        json.dump(value, f); f.flush(); os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def verify_process():
+    pid=running_binary()
+    for _ in range(15):
+        if not pid or pid!=running_binary():
+            return False
+        time.sleep(1)
+    return True
+
+
+def recover(journal, backup):
+    job = json.loads(journal.read_text())
+    current = digest(BINARY)
+    if current == job['next'] and verify_process():
+        atomic_json(LOCAL / 'version.json', job['version'])
+    elif current == job['next'] and digest(backup) == job['old'] and not native_busy():
+        system('stop', SERVICE)
+        os.replace(backup, BINARY)
+        system('start', SERVICE)
+        if not verify_process():
+            raise RuntimeError('previous Agent failed its service check')
+        atomic_json(LOCAL / 'failed.json', job['version'])
+        print('Previous Agent restored after a failed start.', flush=True)
+    elif current == job['old']:
+        if not running_binary():
+            system('start', SERVICE)
+    else:
+        raise RuntimeError('Agent changed during update; inspect pending journal')
+    backup.unlink(missing_ok=True)
+    journal.unlink()
+
+
+def run():
+    journal, backup = LOCAL / 'pending.json', BINARY.with_name('.axottle-scheduled-previous')
+    if journal.exists():
+        recover(journal, backup)
+        return
+    pair = identity()
+    policy = document(*pair,state='checking')
+    if policy.get('enabled') is not True:
+        return 'disabled'
+    if not ARCH or native_busy() or not running_binary():
+        return 'busy'
+    latest, checksum, asset, size = release(None)
+    old = digest(BINARY)
+    if old == checksum:
+        atomic_json(LOCAL / 'version.json', latest)
+        return 'current'
+    failed = LOCAL / 'failed.json'
+    if failed.exists() and json.loads(failed.read_text()) == latest:
+        raise ScheduleError('previous_failure','this Agent release previously failed its start check')
+    known = LOCAL / 'version.json'
+    versions = [policy.get('baseline')]
+    if known.exists():
+        versions.insert(0,json.loads(known.read_text()))
+    if not any(version(v) < version(latest) and release(v)[1] == old for v in dict.fromkeys(versions) if v):
+        raise ScheduleError('unverified_local','installed binary is not a verified older official release')
+    if shutil.disk_usage(BINARY.parent).free < size + (32 << 20):
+        raise ScheduleError('disk_space','insufficient disk space for staging')
+    mode = BINARY.lstat()
+    if not stat.S_ISREG(mode.st_mode) or mode.st_uid != 0 or mode.st_mode & 0o022:
+        raise RuntimeError('unexpected permissions on Agent binary')
+    with tempfile.TemporaryDirectory(dir=BINARY.parent) as temp:
+        staged = Path(temp) / 'agent'
+        with download(asset,GITHUB) as src, staged.open('xb') as f:
+            remaining = size
+            while remaining:
+                chunk = src.read(min(1<<20,remaining))
+                if not chunk: raise ValueError('incomplete Agent download')
+                f.write(chunk); remaining -= len(chunk)
+            if src.read(1): raise ValueError('unexpected Agent size')
+            f.flush(); os.fsync(f.fileno())
+        if digest(staged) != checksum: raise ScheduleError('integrity','Agent checksum mismatch')
+        if document(*pair).get('enabled') is not True or native_busy() or not running_binary() or digest(BINARY) != old:
+            return
+        os.chmod(staged, stat.S_IMODE(mode.st_mode) & 0o755)
+        if backup.exists(): raise RuntimeError('previous rollback file still exists')
+        atomic_json(journal,{'old':old,'next':checksum,'version':latest})
+        os.link(BINARY,backup)
+        try:
+            system('stop',SERVICE)
+            if native_busy() or digest(BINARY) != old:
+                raise RuntimeError('native update in progress')
+            os.replace(staged,BINARY)
+            # The journal owns recovery even when systemd rejects the new start.
+            system('start',SERVICE,check=False)
+        finally:
+            recover(journal,backup)
+        return 'updated' if digest(BINARY)==checksum else 'restored'
+
+
+if __name__ == '__main__':
+    with (LOCAL/'schedule.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = 'failed'
+        try:
+            result = run() or 'busy'
+        except ScheduleError as e:
+            result=e.code
+            raise
+        except URLError:
+            result='network_error'
+            raise
+        finally:
+            try: document(*identity(), state=result)
+            except (OSError,ValueError): pass

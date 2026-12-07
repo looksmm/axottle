@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/looksmm/axottle/internal/enginebridge"
 	"github.com/looksmm/axottle/internal/flowtools"
 	"github.com/looksmm/axottle/internal/nodediag"
+	"github.com/looksmm/axottle/packaging/agentupdates"
 	"github.com/looksmm/axottle/packaging/siterecovery"
 )
 
@@ -37,6 +40,7 @@ type Server struct {
 	statusUntil    time.Time
 	statusErr      error
 	statusDatabase bool
+	agentPolicies  flowtools.AgentPolicies
 }
 
 func New(cfg Config) (*Server, error) {
@@ -44,6 +48,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("core version is required")
 	}
 	s := &Server{config: cfg}
+	dataDir := os.Getenv("AXOTTLE_DATA_DIR")
+	if dataDir == "" {
+		dataDir = "./data"
+	}
+	s.agentPolicies.Dir = filepath.Join(dataDir, "fork-agent-policies")
 	var err error
 	s.trustedProxies, err = parseTrustedProxies(cfg.TrustedProxies)
 	if err != nil {
@@ -147,8 +156,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if r.URL.Path == "/install/axottle-agent-schedule.sh" {
+		agentupdates.Serve(w, r)
+		return
+	}
 	if r.URL.Path == "/axottle-assets/flow-tools.js" {
 		flowtools.Script(w, r)
+		return
+	}
+	if s.engine != nil && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {
+		s.agentPolicies.Serve(w, request, s.engine.ReadJSON)
 		return
 	}
 	if s.engine != nil && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.engine.ReadJSON) {
@@ -236,6 +253,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		request.Header.Del("If-Modified-Since")
 		s.engine.ProjectedProxy(flowtools.Inject).ServeHTTP(w, request)
 		return
+	}
+	if request.Method == "DELETE" {
+		parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
+		if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && ((parts[2] == "nodes" && (len(parts) == 4 || len(parts) == 5 && parts[4] == "agent")) || (parts[2] == "projects" && len(parts) == 4)) {
+			s.engine.ProjectedProxy(func(resp *http.Response) error {
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					if parts[2] == "projects" {
+						s.agentPolicies.Revoke(parts[3], "")
+					} else {
+						s.agentPolicies.Revoke(request.Header.Get("X-Axottle-Project"), parts[3])
+					}
+				}
+				return nil
+			}).ServeHTTP(w, request)
+			return
+		}
 	}
 	if flowtools.GraphWrite(w, request, s.engine.ReadJSON, s.proxy) {
 		return
