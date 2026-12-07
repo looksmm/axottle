@@ -94,13 +94,14 @@ class ManagerPackage(unittest.TestCase):
             root=Path(d)
             script=root/'update.py'
             script.write_bytes(b'old')
-            target='2026.12.9'
+            major, minor, patch_version = u.version(u.MANAGER_VERSION)
+            target=f'{major}.{minor}.{patch_version+1}'
             policy={'manager_target':target,'manager_tag':'flow-12'}
             key=root/'test.key'
             pub=root/'test.pub'
             subprocess.run(['openssl','genrsa','-out',str(key),'2048'],check=True,capture_output=True)
             subprocess.run(['openssl','rsa','-in',str(key),'-pubout','-out',str(pub)],check=True,capture_output=True)
-            candidate=b"MANAGER_VERSION = '2026.12.9'\n"
+            candidate=f"MANAGER_VERSION = '{target}'\n".encode()
             signature=subprocess.run(['openssl','dgst','-sha256','-sign',str(key)],input=candidate,check=True,capture_output=True).stdout
             payload={'body':candidate}
             def fetch(url,hosts):
@@ -110,7 +111,7 @@ class ManagerPackage(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):u.update_manager(policy)
                 self.assertEqual(script.read_bytes(),b'old')
                 payload['body']=candidate
-                with self.assertRaises(ValueError):u.update_manager({**policy,'manager_target':'2026.12.10'})
+                with self.assertRaises(ValueError):u.update_manager({**policy,'manager_target':f'{major}.{minor}.{patch_version+2}'})
                 with patch.object(u,'document',return_value={}):
                     self.assertFalse(u.update_manager(policy))
                 self.assertEqual(script.read_bytes(),b'old')

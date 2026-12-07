@@ -46,6 +46,7 @@ type Server struct {
 	statusUntil    time.Time
 	statusErr      error
 	statusDatabase bool
+	regionChecks   flowtools.RegionChecks
 	agentPolicies  flowtools.AgentPolicies
 	pointJSON      *pointjson.Service
 	database       *sql.DB
@@ -192,6 +193,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/axottle-assets/flow-tools.js" {
 		flowtools.Script(w, r)
+		return
+	}
+	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
+		s.regionChecks.Agent(w, request, flowtools.RegionVerifier(s.database))
+		return
+	}
+	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/region/") {
+		s.regionChecks.Panel(w, request, s.engine.ReadJSON)
 		return
 	}
 	if s.engine != nil && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {

@@ -238,8 +238,8 @@ function opsAgentPanel(box,node) {
           if(live())await show();
         });
       }
-      if(!installed||p.warp_hook===false){
-        const labelText=installed?'Установить обработчик запуска WARP':'Установить пакет форка на эту ноду';
+      if(!installed||p.warp_hook===false||p.region_check===false){
+        const labelText=installed&&p.warp_hook===false?'Установить обработчик запуска WARP':installed?'Установить проверку региона':'Установить пакет форка на эту ноду';
         const d=element('details'),label=element('summary',labelText,diagStyle);d.append(label);body.append(d);
         opsText(d,'Один раз выполните в консоли выбранной ноды от root. После установки нода сообщит версию панели.');
         if(!/^[a-f0-9]{64}$/.test(p.installer_sha256))throw Error('Нет контрольной суммы установщика.');
@@ -324,7 +324,7 @@ function opsControls(){
   const tab=document.querySelector('main [role=tab][aria-selected=true]');
   const container=tab?.closest('[role=tablist]')?.parentElement?.nextElementSibling;
   const tabName=tab?.textContent.trim();
-  if(node&&container&&tabName==='Сервисы')mountWarpHistory(container,node);
+  if(node&&container&&tabName==='Сервисы'){mountWarpHistory(container,node);mountRegionCheck(container,node);}
   if(node&&container&&tabName==='Агент'){
     const native=[...container.querySelectorAll('div[class*="rounded-"]')].find(card=>
       card.firstElementChild?.textContent.trim().startsWith('Обновление агента')&&
