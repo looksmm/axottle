@@ -94,6 +94,9 @@ function addEdgeAction(menu){
   const action=element('button','Проверить пинг',native[0].className);
   action.style.color='var(--axo-text)';action.type='button';action.dataset.flowToolsAction=edge;action.setAttribute('aria-expanded','false');
   action.onclick=e=>{e.stopPropagation();openProbe(menu,action,flow,edge);};native.at(-1).before(action);
+  const ipv6=element('button','Каскад по IPv6',action.className);
+  ipv6.type='button';ipv6.style.color=action.style.color;ipv6.dataset.flowIpv6=edge;
+  ipv6.onclick=e=>{e.stopPropagation();edgeIPv6(menu,ipv6,flow,edge);};action.after(ipv6);
 }
 // Engine chrome includes a static project link. Only canonical repository home
 // links are changed; third-party links and links to specific issues stay intact.

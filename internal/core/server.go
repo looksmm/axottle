@@ -17,6 +17,7 @@ import (
 	"github.com/looksmm/axottle/internal/enginebridge"
 	"github.com/looksmm/axottle/internal/flowtools"
 	"github.com/looksmm/axottle/internal/nodediag"
+	"github.com/looksmm/axottle/packaging/siterecovery"
 )
 
 type Config struct {
@@ -158,6 +159,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			flowtools.Link(w, request, s.engine.ReadJSON)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/transit-dns/") {
+			flowtools.TransitDNS(w, request, s.engine.ReadJSON)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/site-access/") {
 			flowtools.SiteAccess(w, request, s.engine.ReadJSON)
 			return
@@ -207,11 +212,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 		return
 	}
+	if request.Method == "GET" && request.URL.Path == "/install/axottle-agent.sh" {
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Del("If-None-Match")
+		request.Header.Del("If-Modified-Since")
+		request.Header.Del("Range")
+		s.engine.ProjectedProxy(siterecovery.Installer).ServeHTTP(w, request)
+		return
+	}
+	if node := nodediag.InstallNode(request); node != "" {
+		started := time.Now()
+		s.engine.ProjectedProxy(func(resp *http.Response) error {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				nodediag.FollowInstall(request, node, started, s.engine.ReadJSON, s.engine.PostEmptyJSON)
+			}
+			return nil
+		}).ServeHTTP(w, request)
+		return
+	}
 	if flowtools.Document(request) {
 		request.Header.Set("Accept-Encoding", "identity")
 		request.Header.Del("If-None-Match")
 		request.Header.Del("If-Modified-Since")
 		s.engine.ProjectedProxy(flowtools.Inject).ServeHTTP(w, request)
+		return
+	}
+	if flowtools.GraphWrite(w, request, s.engine.ReadJSON, s.proxy) {
 		return
 	}
 	s.proxy.ServeHTTP(w, request)
