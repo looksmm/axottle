@@ -1,7 +1,10 @@
 {
-  "export_sha256": "80bb35b270967e642be873caee91d046d8b7916ec606c58f4e01fc8f34e11e7f",
-  "repository": "Axottle/axottle",
-  "schema": 1,
-  "tool": "axottle-open-core",
-  "version": "v2.0.6-beta.5"
+  "repository": "looksmm/axottle",
+  "upstream_export": {
+    "export_sha256": "80bb35b270967e642be873caee91d046d8b7916ec606c58f4e01fc8f34e11e7f",
+    "repository": "Axottle/axottle",
+    "schema": 1,
+    "tool": "axottle-open-core",
+    "version": "v2.0.6-beta.5"
+  }
 }

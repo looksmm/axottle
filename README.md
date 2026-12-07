@@ -5,6 +5,8 @@
 <p align="center"><strong>Making the complex simple.</strong></p>
 <p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="https://docs.axottle.com">Documentation</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Getting started</a></p>
 
+The official repository for this fork and its signed updates is [looksmm/axottle](https://github.com/looksmm/axottle).
+
 ---
 
 Axottle is a self-hosted control panel for running infrastructure built around Remnawave. Connect servers, design traffic routes, monitor services and manage customer support from one workspace.
@@ -83,13 +85,10 @@ Connect external clients and automate operations through scoped permissions. The
 On a Linux server (amd64 or arm64) with `curl`. Run as root or use an account with `sudo` access:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Axottle/axottle/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/looksmm/axottle/main/install.sh | bash
 ```
 
-The installer requests `sudo` itself when needed and keeps setup, progress and the result in one terminal window.
-
-Installs **v2.0.5**. The interactive installer downloads the matching core and engine, verifies their signatures and sets up the panel. [Release notes](https://github.com/Axottle/axottle/releases/tag/v2.0.5).
-
+This command attaches the signed fork channel to an existing Axottle v2.0.5 installation. On a fresh machine, supply the separately distributed signed runtime archive and base installer using `--artifact`. See the [installation and release guide](packaging/fork/README.md) and [fork releases](https://github.com/looksmm/axottle/releases).
 
 ## Documentation
 
@@ -102,7 +101,7 @@ Installation, configuration, operator guides and troubleshooting are available i
 <details>
 <summary><strong>Building from source</strong></summary>
 
-This repository contains the source available for the shared foundation of Axottle. Operational modules are supplied separately; building this checkout alone does not provide all of the product features described above. The installer downloads the complete distribution.
+This repository contains the source available for the shared foundation of Axottle. Operational modules are supplied separately; building this checkout alone does not provide all of the product features described above. The installer uses the separately supplied runtime for a full installation.
 
 Use Go from `go.mod`, Node.js from `web/admin/.nvmrc`, npm and Python 3.
 
@@ -110,7 +109,7 @@ Before building the Go binary, compile the public UI. Generated bundles are not 
 
 ```sh
 python3 scripts/open-core/build-ui.py
-go build -trimpath -buildvcs=false -ldflags='-X github.com/axottle/axottle/internal/version.Version=v2.0.6-beta.5' -o axottle ./cmd/axottle-core
+go build -trimpath -buildvcs=false -ldflags='-X github.com/looksmm/axottle/internal/version.Version=v2.0.5' -o axottle ./cmd/axottle-core
 go test ./...
 ```
 

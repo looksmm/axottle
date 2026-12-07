@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/axottle/axottle/internal/authhttp"
+	"github.com/looksmm/axottle/internal/authhttp"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/axottle/axottle/internal/enginebridge"
-	"github.com/axottle/axottle/internal/flowtools"
-	"github.com/axottle/axottle/internal/nodediag"
+	"github.com/looksmm/axottle/internal/enginebridge"
+	"github.com/looksmm/axottle/internal/flowtools"
+	"github.com/looksmm/axottle/internal/nodediag"
 )
 
 type Config struct {
@@ -148,6 +148,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/axottle-assets/flow-tools.js" {
 		flowtools.Script(w, r)
+		return
+	}
+	if s.engine != nil && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.engine.ReadJSON) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {

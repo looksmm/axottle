@@ -5,6 +5,8 @@
 <p align="center"><strong>Всё сложное — проще.</strong></p>
 <p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="https://docs.axottle.com">Документация</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Начать работу</a></p>
 
+Официальный репозиторий форка и источник подписанных обновлений — [looksmm/axottle](https://github.com/looksmm/axottle).
+
 ---
 
 Axottle — панель управления инфраструктурой на базе Remnawave, которую вы размещаете на своём сервере. Подключайте серверы, стройте маршруты трафика, следите за состоянием сервисов и работайте с обращениями клиентов в одном месте.
@@ -83,13 +85,10 @@ https://github.com/user-attachments/assets/17ec1460-6b67-475f-a343-31c3b20ea4d2
 На Linux-сервере (amd64 или arm64) с `curl`. Запускайте от root или от пользователя с доступом к `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Axottle/axottle/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/looksmm/axottle/main/install.sh | bash
 ```
 
-Установщик сам запросит `sudo`, если это необходимо. Настройка, ход установки и результат остаются в одном окне терминала.
-
-Устанавливается **v2.0.5**. Интерактивный мастер скачивает ядро и движок одной версии, проверяет подписи и настраивает панель. [Описание выпуска](https://github.com/Axottle/axottle/releases/tag/v2.0.5).
-
+Команда подключает подписанный канал форка к установленной Axottle v2.0.5. На новом сервере установщику нужен локальный комплект отдельно поставляемого runtime и параметр `--artifact`. [Порядок установки](packaging/fork/README.md) · [Релизы форка](https://github.com/looksmm/axottle/releases).
 
 ## Документация
 
@@ -102,7 +101,7 @@ curl -fsSL https://raw.githubusercontent.com/Axottle/axottle/main/install.sh | b
 <details>
 <summary><strong>Сборка из исходников</strong></summary>
 
-В этом репозитории находятся исходники общей основы Axottle. Прикладные модули поставляются отдельно: сборка одного этого checkout не включает все описанные выше возможности продукта. Установщик скачивает полный комплект поставки.
+В этом репозитории находятся исходники общей основы Axottle. Прикладные модули поставляются отдельно: сборка одного этого checkout не включает все описанные выше возможности продукта. Для полной установки требуется отдельно поставляемый runtime.
 
 Нужны Go версии из `go.mod`, Node.js из `web/admin/.nvmrc`, npm и Python 3.
 
@@ -110,7 +109,7 @@ curl -fsSL https://raw.githubusercontent.com/Axottle/axottle/main/install.sh | b
 
 ```sh
 python3 scripts/open-core/build-ui.py
-go build -trimpath -buildvcs=false -ldflags='-X github.com/axottle/axottle/internal/version.Version=v2.0.6-beta.5' -o axottle ./cmd/axottle-core
+go build -trimpath -buildvcs=false -ldflags='-X github.com/looksmm/axottle/internal/version.Version=v2.0.5' -o axottle ./cmd/axottle-core
 go test ./...
 ```
 

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/axottle/axottle/internal/audit"
-	"github.com/axottle/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/audit"
+	"github.com/looksmm/axottle/internal/auth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )

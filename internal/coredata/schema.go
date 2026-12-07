@@ -7,7 +7,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"github.com/axottle/axottle/internal/db"
+	"github.com/looksmm/axottle/internal/db"
 )
 
 //go:embed schema.sql

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/axottle/axottle/internal/installui"
+	"github.com/looksmm/axottle/internal/installui"
 )
 
 func main() {
