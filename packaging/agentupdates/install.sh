@@ -27,7 +27,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
-TimeoutStartSec=45
+TimeoutStartSec=65
 UNIT
 cat >/etc/systemd/system/axottle-region.timer <<'UNIT'
 [Unit]

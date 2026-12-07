@@ -87,6 +87,45 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def listener_owned(address):
+    # The helper is deliberately restricted to an existing Xray TCP listener.
+    match = re.fullmatch(r'(?:\[::1\]|127\.0\.0\.1):([0-9]{1,5})', address)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        return False
+    result = subprocess.run(['/usr/bin/ss', '-H', '-ltnp', 'sport', '=', ':' + match[1]],
+                            capture_output=True, text=True, timeout=3, check=True)
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6 and fields[3] == address:
+            owners = re.findall(r'\("([^"]+)",pid=', fields[5])
+            return bool(owners) and all(n in ('rw-core','xray') for n in owners)
+    return False
+
+
+def poll_reality(client, url, headers):
+    with client.open(Request(url, headers=headers), timeout=5) as response:
+        if response.status == 204:
+            return
+        job = json.loads(response.read(2048))
+    if not re.fullmatch(r'[0-9a-f]{32}', job.get('id', '')):
+        return
+    target = job['target']
+    report = {'status': 'worker_missing'}
+    binary = Path(__file__).resolve().with_name('reality-probe')
+    try:
+        if not listener_owned(target['address']):
+            report = {'status': 'listener_missing'}
+        elif binary.is_file():
+            proc = subprocess.run([str(binary)], input=json.dumps(target), capture_output=True,
+                                  text=True, timeout=11, check=True)
+            report = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    payload = json.dumps({'id': job['id'], **report}).encode()
+    with client.open(Request(url, data=payload, headers=headers), timeout=6):
+        pass
+
+
 def poll():
     # The installer owns both modules. Isolated Python excludes cwd and user packages.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -97,6 +136,10 @@ def poll():
     url = endpoint.split('/agent-policy/v1/')[0] + '/agent-policy/v1/region/' + aid
     headers = {'Authorization': 'Bearer ' + identity['auth_token'], 'Content-Type': 'application/json'}
     client = build_opener(NoRedirect)
+    try:
+        poll_reality(client, url.replace('/v1/region/', '/v1/local-reality/'), headers)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass  # Older panels still serve ordinary region checks.
     with client.open(Request(url, headers=headers), timeout=8) as response:
         if response.status == 204:
             return

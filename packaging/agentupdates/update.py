@@ -21,7 +21,7 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
-MANAGER_VERSION = '2026.12.9'
+MANAGER_VERSION = '2026.12.10'
 RUNTIME = 'v1.3.23'
 RUNTIME_SHA256 = {
     'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
@@ -249,6 +249,38 @@ def reconcile_active_warp():
         prepare_warp_interface(interface.name)
 
 
+# File hashes travel in the signed manager. Old installations with a region
+# timer gain the same diagnostic on their next selected manager update.
+REALITY_TAG = 'flow-19'
+REALITY_HASHES = {
+    'amd64':'9ee96893f0461f53057af2bf279518f135ecd25f2dfecd4c538e2d605dd49268',
+    'arm64':'605332a7234fa68034a4df7f68a2558594dbbcf8fc49f7b7b33d04603ffd11a4',
+}
+REGION_WORKER_SHA = '8b2dcf83f5018676fbbddc585d2ba75b7b240286893646627c300ff9e02c8aaa'
+
+
+def setup_reality():
+    directory = Path(__file__).resolve().parent
+    worker = directory / 'region.py'
+    if directory != Path('/usr/local/lib/axottle-agent-schedule') or ARCH not in REALITY_HASHES or not worker.is_file():
+        return
+    for name, local, expected, limit, mode in (
+        ('axottle-reality-probe-linux-' + ARCH, directory/'reality-probe', REALITY_HASHES[ARCH], 12 << 20, 0o755),
+        ('looksmm-region-worker.py', worker, REGION_WORKER_SHA, 64 << 10, 0o644),
+    ):
+        if local.is_file() and digest(local) == expected:
+            continue
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            stage = Path(tmp)/'download'
+            with download(FORK_RELEASES + REALITY_TAG + '/' + name, GITHUB) as res, stage.open('wb') as out:
+                data = res.read(limit + 1)
+                if len(data) > limit or hashlib.sha256(data).hexdigest() != expected:
+                    raise ValueError('invalid signed diagnostic asset')
+                out.write(data)
+            stage.chmod(mode)
+            os.replace(stage, local)
+
+
 def run():
     journal, backup = LOCAL / 'pending.json', BINARY.with_name('.axottle-scheduled-previous')
     if journal.exists():
@@ -258,6 +290,10 @@ def run():
     policy = document(*pair,state='checking')
     if update_manager(policy):
         return 'manager_staged'
+    try:
+        setup_reality()
+    except (OSError, ValueError):
+        print('Local TLS diagnostic package unavailable; will retry next check.', flush=True)
     if policy.get('enabled') is not True:
         return 'disabled'
     if not ARCH or native_busy() or not running_binary():
@@ -311,6 +347,9 @@ def run():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--setup-reality']:
+        setup_reality()
+        sys.exit(0)
     if len(sys.argv)==3 and sys.argv[1]=='--warp-up':
         prepare_warp_interface(sys.argv[2])
         sys.exit(0)
