@@ -238,8 +238,9 @@ function opsAgentPanel(box,node) {
           if(live())await show();
         });
       }
-      if(!installed){
-        const d=element('details'),label=element('summary','Установить пакет форка на эту ноду',diagStyle);d.append(label);body.append(d);
+      if(!installed||p.warp_hook===false){
+        const labelText=installed?'Установить обработчик запуска WARP':'Установить пакет форка на эту ноду';
+        const d=element('details'),label=element('summary',labelText,diagStyle);d.append(label);body.append(d);
         opsText(d,'Один раз выполните в консоли выбранной ноды от root. После установки нода сообщит версию панели.');
         if(!/^[a-f0-9]{64}$/.test(p.installer_sha256))throw Error('Нет контрольной суммы установщика.');
         const command="(set -eu; f=$(mktemp); trap 'rm -f -- \"$f\"' EXIT; curl -fsSLo \"$f\" "+location.origin+"/install/axottle-agent-schedule.sh; printf '%s  %s\\n' "+p.installer_sha256+" \"$f\" | sha256sum -c -; sh \"$f\")";
@@ -323,6 +324,7 @@ function opsControls(){
   const tab=document.querySelector('main [role=tab][aria-selected=true]');
   const container=tab?.closest('[role=tablist]')?.parentElement?.nextElementSibling;
   const tabName=tab?.textContent.trim();
+  if(node&&container&&tabName==='Сервисы')mountWarpHistory(container,node);
   if(node&&container&&tabName==='Агент'){
     const native=[...container.querySelectorAll('div[class*="rounded-"]')].find(card=>
       card.firstElementChild?.textContent.trim().startsWith('Обновление агента')&&
@@ -332,7 +334,7 @@ function opsControls(){
     opsMount(container,'agent:'+node,box=>opsAgentPanel(box,node),true);
   }else document.querySelector('[data-ops-kind=agent]')?.remove();
 }
-watchNativeApply();
+watchNativeRequests();
 let opsFrame=0;
 function opsSchedule(){
   if(!opsFrame)opsFrame=requestAnimationFrame(()=>{opsFrame=0;opsControls();});

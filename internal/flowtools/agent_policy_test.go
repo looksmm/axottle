@@ -72,16 +72,16 @@ func TestAgentOptInIsBoundToOneEnrollment(t *testing.T) {
 	if _, d := req("GET", public+"?legacy", "", "", proof); d["enabled"] != false || d["manager_target"] != nil {
 		t.Fatal("legacy timer followed upstream", d)
 	}
-	if _, d := req("GET", public, "", "", proof); d["manager_target"] != "2026.12.7" {
+	if _, d := req("GET", public, "", "", proof); d["manager_target"] != "2026.12.8" {
 		t.Fatal("fork release missing", d)
 	}
 	if _, d := req("GET", route+"one", "project", "", ""); d["installed_manager"] != "2026.12.6" || d["runtime_version"] != "v1.3.23" {
 		t.Fatal("confused actual and available versions", d)
 	}
-	if c, _ := req("PUT", route+"two", "project", `{"agent":"ag_one","manager_target":"2026.12.7","installed_manager":"2026.12.6"}`, ""); c != 409 {
+	if c, _ := req("PUT", route+"two", "project", `{"agent":"ag_one","manager_target":"2026.12.8","installed_manager":"2026.12.6"}`, ""); c != 409 {
 		t.Fatal("wrong enrollment")
 	}
-	if c, _ := req("PUT", route+"one", "project", `{"agent":"ag_one","manager_target":"2026.12.7","installed_manager":"2026.12.6"}`, ""); c != 200 {
+	if c, _ := req("PUT", route+"one", "project", `{"agent":"ag_one","manager_target":"2026.12.8","installed_manager":"2026.12.6"}`, ""); c != 200 {
 		t.Fatal("manual update", c)
 	}
 	after := AgentPolicies{Dir: store.Dir}
