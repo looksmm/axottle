@@ -48,7 +48,7 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 	native := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count++
 		var fields map[string]any
-		if r.URL.Path != "/api/v1/connection-units/flow/apply" || json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 3 || fields["expected_compile_plan_id"] != "plan" || fields["expected_compile_revision"] != "rev" || fields["force_apply"] != true {
+		if r.URL.Path != "/api/v1/connection-units/flow/apply" || json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 4 || fields["enable_remnawave_serve_json_at_base_subscription"] != true || r.Header.Get(LocalProofHeader) != "" || fields["expected_compile_plan_id"] != "plan" || fields["expected_compile_revision"] != "rev" || fields["force_apply"] != true {
 			t.Fatal("unbound apply")
 		}
 		w.WriteHeader(200)
@@ -58,7 +58,7 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 		r.Header.Set("X-Axottle-Project", "project")
 		r.Header.Set("X-Axottle-Action", "flow-tools")
 		w := httptest.NewRecorder()
-		s.Panel(w, r, db, native)
+		s.Panel(w, r, db)
 		return w
 	}
 	agent := func(data string, auth bool) int {
@@ -79,19 +79,37 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 		return j
 	}
 	apply := func(j localJob) int {
-		return panel("POST", "apply", `{"plan":"plan","revision":"rev","job":"`+j.ID+`"}`).Code
+		r := httptest.NewRequest("POST", "/api/v1/connection-units/flow/apply", strings.NewReader(`{"expected_compile_plan_id":"plan","expected_compile_revision":"rev","force_apply":false,"enable_remnawave_serve_json_at_base_subscription":true}`))
+		r.Header.Set("X-Axottle-Project", "project")
+		r.Header.Set("X-Axottle-Action", "flow-tools")
+		r.Header.Set(LocalProofHeader, j.ID)
+		w := httptest.NewRecorder()
+		s.Apply(w, r, db, native)
+		return w.Code
 	}
+	review := func(j localJob) *httptest.ResponseRecorder { return panel("GET", "review?job="+j.ID, "") }
 	complete := func(j localJob, status string, size int, auth bool) int {
 		b, _ := json.Marshal(map[string]any{"id": j.ID, "status": status, "largest": size})
 		return agent(string(b), auth)
 	}
 	j := check()
-	if apply(j) != 409 || complete(j, "ready", 3450, false) != 401 || complete(j, "ready", 9999, true) != 422 || complete(j, "tcp_failed", 0, true) != 204 || apply(j) != 409 {
+	if review(j).Code != 409 || apply(j) != 409 || complete(j, "ready", 3450, false) != 401 || complete(j, "ready", 9999, true) != 422 || complete(j, "tcp_failed", 0, true) != 204 || apply(j) != 409 {
 		t.Fatal("failed evidence accepted")
 	}
 	j = check()
 	if complete(j, "ready", 3450, true) != 204 {
 		t.Fatal("completion")
+	}
+	// Even a successful fix and repeated previews must leave Engine untouched.
+	for i := 0; i < 2; i++ {
+		w := review(j)
+		var view realityPlan
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.Status != "compiled" || view.ID != "plan" || view.Revision != "rev" || len(view.Issues) != 0 || view.Reality.Status != "ready" || view.Reality.Targets[0].Status != "ready" || len(view.Profiles) != 1 || w.Header().Get("X-Axottle-Review-Ms") == "" || count != 0 {
+			t.Fatal("read-only preview", w.Code)
+		}
+	}
+	if panel("POST", "apply", `{"plan":"plan","revision":"rev","job":"`+j.ID+`"}`).Code != 405 || count != 0 {
+		t.Fatal("legacy auto-apply still enabled")
 	}
 	plan = strings.Replace(realityFixture, `"id":"plan"`, `"id":"new"`, 1)
 	if apply(j) != 409 {
@@ -108,7 +126,7 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 	}
 	appliedRev = "older"
 	s.jobs[j.ID].expires = time.Now().Add(-time.Second)
-	if apply(j) != 409 {
+	if review(j).Code != 409 || apply(j) != 409 {
 		t.Fatal("expired")
 	}
 	j = check()

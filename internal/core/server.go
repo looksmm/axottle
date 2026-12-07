@@ -201,7 +201,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/local-reality/") {
-		s.localReality.Panel(w, request, s.engine.ReadJSON, s.proxy)
+		s.localReality.Panel(w, request, s.engine.ReadJSON)
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
@@ -298,6 +298,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("flow apply not forwarded: Engine readiness: %v", err)
 		}
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
+		return
+	}
+	if apply && request.Header.Get(flowtools.LocalProofHeader) != "" {
+		s.localReality.Apply(w, request, s.engine.ReadJSON, s.proxy)
 		return
 	}
 	if request.Method == "GET" && request.URL.Path == "/install/axottle-agent.sh" {
