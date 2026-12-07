@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/looksmm/axottle/internal/applyreceipt"
 )
 
 type lockedListener struct {
@@ -78,6 +80,7 @@ func ListenUnix(path string) (net.Listener, error) {
 }
 
 type Client struct {
+	ApplyReceipt   applyreceipt.Reader
 	transport      *http.Transport
 	applyTransport *http.Transport
 	identity       *http.Client

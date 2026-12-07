@@ -3,6 +3,7 @@ package enginebridge
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
@@ -51,6 +52,7 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 	apply := *ordinary
 	apply.Transport = c.applyTransport
 	apply.ModifyResponse = func(resp *http.Response) error {
+		c.projectApplyResult(resp)
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			log.Print("flow apply: Engine returned HTTP 503")
 		}
@@ -63,11 +65,18 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("flow apply: Engine response unavailable: %v", err)
 		}
+		if r.Header.Get(receiptHeader) == "1" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && c.recoverApply(w, r) {
+			return
+		}
 		w.Header().Set("X-Axottle-Apply-State", "unconfirmed")
 		ordinary.ErrorHandler(w, r, err)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if IsFlowApply(r) {
+			r = r.Clone(r.Context())
+			if !stampApply(r) {
+				r.Header.Del(receiptHeader)
+			}
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(c.applyTransport.ResponseHeaderTimeout + 30*time.Second))
 			apply.ServeHTTP(w, r)
 			return

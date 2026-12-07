@@ -1,9 +1,10 @@
 /* The native agent card retains React ownership of its existing controls. */
 [data-fork-agent-card]:has(> [data-ops-kind="agent"][data-package-ready="true"]) > :not([data-ops-kind="agent"]) { display: none; }
 [data-fork-agent-card] > [data-ops-kind="agent"] { border: 0; padding: 0; }
-div:has(> [data-ops-kind="receipt"]:is([data-confirmed="true"], [data-checking="true"])) > :not(details, [data-ops-kind="receipt"]) { display: none; }
+div:has(> [data-ops-kind="receipt"]:is([data-confirmed="true"], [data-partial="true"], [data-saved="true"], [data-checking="true"])) > :not(details, [data-ops-kind="receipt"]) { display: none; }
 
-[data-ops-kind="warp"][hidden] { display: none; }
+[data-ops-kind="versionresult"] { border: 0; padding: 0; margin-top: .35rem; }
+[data-ops-kind="versionresult"][hidden], [data-ops-kind="warp"][hidden] { display: none; }
 
 .xj-card { min-width: 0; padding: 18px 20px; color: var(--axo-text); background: var(--axo-surface); border: 1px solid var(--axo-border); border-radius: var(--axo-radius-xl); box-shadow: var(--axo-shadow-sm); }
 .xj-top,.xj-tools,.xj-foot,.xj-tabs,.xj-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

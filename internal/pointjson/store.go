@@ -22,27 +22,16 @@ type Service struct {
 	ready  bool
 }
 
-func New(dsn string) (*Service, error) {
-	if dsn == "" {
-		return nil, nil
-	}
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxIdleTime(2 * time.Minute)
+func New(db *sql.DB) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{db: db, cancel: cancel, done: make(chan struct{})}
 	go s.watch(ctx)
-	return s, nil
+	return s
 }
 func (s *Service) Close() {
 	if s != nil {
 		s.cancel()
 		<-s.done
-		s.db.Close()
 	}
 }
 func (s *Service) init(ctx context.Context) error {
