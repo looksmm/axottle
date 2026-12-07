@@ -52,9 +52,12 @@ type verifiedIndex struct {
 	} `json:"result"`
 }
 type siteResult struct {
-	State   string `json:"state"`
-	HTTP    int    `json:"http_status,omitempty"`
-	Version string `json:"version,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	Address  string `json:"address,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	State    string `json:"state"`
+	HTTP     int    `json:"http_status,omitempty"`
+	Version  string `json:"version,omitempty"`
 }
 type engineReader func(*http.Request, string, any) int
 type probeSite func(context.Context, string, netip.Addr, string) siteResult
@@ -183,6 +186,7 @@ func checkSite(w http.ResponseWriter, r *http.Request, node string, read engineR
 		expected := state.expectedIndex(r, read, node)
 		result = probe(ctx, domain, ip, expected)
 		result.Version = d.Metadata.Version
+		result.Domain, result.Address = domain, ip.String()
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -217,7 +221,9 @@ func probeHTTPS(ctx context.Context, domain string, ip netip.Addr, expected stri
 		return siteResult{State: "connection_error"}
 	}
 	defer resp.Body.Close()
-	return classifyPage(resp, expected)
+	result := classifyPage(resp, expected)
+	result.Protocol = resp.Proto
+	return result
 }
 func classifyPage(resp *http.Response, expected string) siteResult {
 	result := siteResult{State: "http_error", HTTP: resp.StatusCode}

@@ -12,6 +12,9 @@ import (
 
 //go:embed canvas.js
 var script []byte
+
+//go:embed selfsteal.js
+var diagnosticsScript []byte
 var Build = "dev"
 var ChannelOnly string
 
@@ -26,6 +29,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		_, _ = io.WriteString(w, "const flowLinksEnabled = "+strconv.FormatBool(ChannelOnly != "true")+";\n")
 		_, _ = w.Write(script)
+		_, _ = w.Write(diagnosticsScript)
 	}
 }
 func Document(r *http.Request) bool {
