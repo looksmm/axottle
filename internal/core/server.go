@@ -162,6 +162,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 			return
 		}
+		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/hidepanel/api/nodes/"), "/site-check"); ok {
+			nodediag.CheckSite(w, request, node, s.engine.ReadJSON)
+			return
+		}
 		if !nodediag.Prepare(w, request) {
 			return
 		}

@@ -15,6 +15,8 @@ It brings the operational picture together: which nodes serve a route, where a c
 
 In a HidePanel core build, open **Node diagnostics** or visit `/hidepanel/` on the panel host. Select a project and node to view the latest site deployment details or inspect a TCP listener. The installed agent runs the check through the connected Engine using the current user’s permissions.
 
+**Check HTTPS** connects from the panel to the registered public node IP on TCP 443 using the bound domain for TLS. An HTTP 200 response is marked verified only when its body matches the SHA-256 of the current deployment’s verified index. A successful check covers the origin page; DNS and CDN reachability are separate.
+
 ## Flow Studio in action
 
 Add nodes, connect routes and build your topology on one canvas.
