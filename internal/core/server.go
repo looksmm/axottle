@@ -3,10 +3,10 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/looksmm/axottle/internal/authhttp"
 	"log"
 	"net/http"
 	"net/netip"
@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/looksmm/axottle/internal/applyreceipt"
+	"github.com/looksmm/axottle/internal/authhttp"
 	"github.com/looksmm/axottle/internal/enginebridge"
 	"github.com/looksmm/axottle/internal/flowtools"
 	"github.com/looksmm/axottle/internal/nodediag"
@@ -46,6 +48,7 @@ type Server struct {
 	statusDatabase bool
 	agentPolicies  flowtools.AgentPolicies
 	pointJSON      *pointjson.Service
+	database       *sql.DB
 }
 
 func New(cfg Config) (*Server, error) {
@@ -69,10 +72,17 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		s.engine, s.proxy = client, client.Proxy()
-		s.pointJSON, err = pointjson.New(cfg.DatabaseURL)
-		if err != nil {
-			client.Close()
-			return nil, err
+		if cfg.DatabaseURL != "" {
+			s.database, err = sql.Open("pgx", cfg.DatabaseURL)
+			if err != nil {
+				client.Close()
+				return nil, err
+			}
+			s.database.SetMaxOpenConns(4)
+			s.database.SetMaxIdleConns(1)
+			s.database.SetConnMaxIdleTime(2 * time.Minute)
+			s.pointJSON = pointjson.New(s.database)
+			client.ApplyReceipt = applyreceipt.Store(s.database)
 		}
 	}
 	return s, nil
@@ -80,6 +90,9 @@ func New(cfg Config) (*Server, error) {
 
 func (s *Server) Close() {
 	s.pointJSON.Close()
+	if s.database != nil {
+		s.database.Close()
+	}
 	if s.engine != nil {
 		s.engine.Close()
 	}
@@ -189,6 +202,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/apply-outcome/") {
+			flowtools.ApplyOutcome(w, request, s.engine.ReadJSON, s.engine.ApplyReceipt)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/xray-json/") {
 			flowtools.PointJSON(w, request, s.engine.ReadJSON, s.pointJSON)
 			return

@@ -226,7 +226,13 @@ function watchNativeRequests(){
     let warp,attempt;
     try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
-      const response=await original.call(this,input,init);
+      const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
+      headers.set('X-Axottle-Apply-Receipt','1');
+      const response=await original.call(this,input,{...init,headers});
+      if(response.status===409 && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){
+        const data=await response.clone().json().catch(()=>null);
+        if(data?.code==='flow.apply_partial' && data.result?.status==='partial')attempt.partial=data.result;
+      }
       attempt.notForwarded=response.status===503 && response.headers.get('X-Axottle-Apply-State')==='not-forwarded';
       return response;
     });
@@ -260,18 +266,59 @@ function ambiguousApply(text){
   return !text.trim() || /HTTP\s+(502|503|504)\b|timed?\s*out|networkerror|failed to fetch|gateway timeout|network request failed/i.test(text) ||
     !/message|correlation|HTTP\s+\d{3}|params/i.test(text);
 }
+function partialMessage(receipt) {
+  const reasons={
+    remnawave_sync_timeout:'Remnawave не завершил синхронизацию за отведённое время.',
+    transit_squad_check:'Проверка сквада отметила только служебные входы каскада.',
+    panel_bindings:'В выбранном скваде отсутствует часть привязок входов.',
+    runtime_routes:'Проверка ещё не подтвердила все пути маршрута.'
+  };
+  return ['Версия применена частично.',...Object.keys(reasons).filter(key=>receipt.issues?.includes(key)).map(key=>reasons[key])].join(' ');
+}
+function mountVersionOutcome(flow) {
+  if(new URLSearchParams(location.search).get('tab')!=='versions')return;
+  const marker=[...document.querySelectorAll('main span')].find(e=>/^(текущая|current)$/i.test(e.textContent.trim()));
+  const label=marker?.parentElement;
+  const number=label?.textContent && [...label.children].find(e=>/^v[0-9]+$/.test(e.textContent.trim()))?.textContent.trim();
+  if(!number)return;
+  opsMount(label.parentElement,'versionresult:'+flow+':'+number,box=>{
+    box.hidden=true;
+    const live=opsScope(box),unit='connection-units/'+encodeURIComponent(flow);
+    void (async()=>{
+      try{
+        const u=await opsGet(unit);
+        if(!live()||u.id!==flow||u.project_id!==project()||!u.active_version_id)return;
+        const {outcome}=await opsGet('flow-tools/apply-outcome/'+encodeURIComponent(flow)+'/'+encodeURIComponent(u.active_version_id));
+        if(!live()||!outcome||outcome.apply_version_id!==u.active_version_id||'v'+outcome.version_number!==number)return;
+        if(outcome.status==='partial'){
+          opsText(box,partialMessage(outcome));
+          box.hidden=false;
+        }
+      }catch{}
+    })();
+  });
+}
 function showApplyReceipt(dialog,flow) {
   const existing=dialog.querySelector('[data-ops-kind=receipt]');
-  const title=[...dialog.querySelectorAll('div,p,strong,h3,h4')].find(e=>!e.childElementCount&&e.textContent.trim()==='Не удалось применить Flow');
-  const content=title?.parentElement,details=content?.querySelector('details');
-  if(!content||!ambiguousApply(details?.textContent||'')){
-    existing?.remove();return;
-  }
   const workspace=project(),unit='connection-units/'+encodeURIComponent(flow);
   const a=submittedApply?.workspace===workspace&&submittedApply.flow===flow&&submittedApply.dialog===dialog?submittedApply:null;
+  const title=[...dialog.querySelectorAll('div,p,strong,h3,h4')].find(e=>!e.childElementCount&&e.textContent.trim()==='Не удалось применить Flow');
+  const nativePartial=a?.partial && [...dialog.querySelectorAll('details')].find(d=>d.textContent.includes('flow.apply_partial'));
+  const content=title?.parentElement||nativePartial?.parentElement,details=content?.querySelector('details');
+  if(!content||(!a?.partial && !ambiguousApply(details?.textContent||''))){
+    existing?.remove();return;
+  }
   opsMount(content,'receipt:'+flow+':'+(a?.id||'unknown')+':'+(a?.revision||'')+':'+(a?.sequence||0),box=>{
     const live=opsScope(box);
     box.setAttribute('role','status');
+    if(a?.partial){
+      box.dataset.partial='true';
+      opsText(box,'Версия v'+a.partial.version_number+' записана. '+partialMessage(a.partial));
+      const row=opsActions(box);
+      opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
+      opsLink(row,'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
+      return;
+    }
     if(a?.notForwarded){
       opsText(box,'Core не смог связаться с Engine до отправки плана. Черновик доступен. После восстановления панели можно повторить применение.');
       opsLink(opsActions(box),'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
@@ -281,9 +328,8 @@ function showApplyReceipt(dialog,flow) {
     const valid=()=>live()&&(!a||a===submittedApply)&&content.contains(title)&&ambiguousApply(content.querySelector('details')?.textContent||'');
     async function check(){
       if(running)return;
-      running=true;box.replaceChildren();
+      running=true;box.replaceChildren();delete box.dataset.partial;delete box.dataset.saved;
       const transport=details?.textContent.match(/HTTP\s+(502|503|504)/i)?.[0];
-      if(transport)opsText(box,'Панель получила '+transport+' при применении. Сверяем запись Engine.');
       const status=element('p','Сверяем результат с историей Flow…',diagText);box.append(status);
       if(a?.id && transport)box.dataset.checking='true';
       try{
@@ -297,10 +343,20 @@ function showApplyReceipt(dialog,flow) {
             if(!valid())return;
             const result=activeRevision(a,u,v,flow,workspace);
             if(result==='exact'||result==='recompiled'){
-              status.textContent=(result==='exact'?'План применён.':'Engine сохранил отправленную конфигурацию под новым ID плана.')+
-                ' Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'.';
-              // Leave native technical details available for investigation.
-              box.dataset.confirmed='true';
+              box.dataset.saved='true';
+              const log=await opsGet('flow-tools/apply-outcome/'+encodeURIComponent(flow)+'/'+encodeURIComponent(v.id)).catch(()=>null);
+              if(!valid())return;
+              const receipt=log?.outcome?.apply_version_id===v.id && log.outcome.compile_plan_id===v.compile_plan_id?log.outcome:null;
+              const active='Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'. ';
+              if(receipt&&['applied','partial'].includes(receipt.status)){
+                status.textContent=active+(receipt.status==='partial'?partialMessage(receipt):'Применение завершено, проверки пройдены.');
+                box.dataset[receipt.status==='partial'?'partial':'confirmed']='true';
+              }else{
+                status.textContent=active+'Конфигурация записана. Итог завершающих проверок пока не подтверждён.';
+                // A version is committed before the final checks. Keep polling
+                // for their outcome while the journal is available.
+                if(log && Date.now()<until)continue;
+              }
               break;
             }
             status.textContent=(v?.status==='applied'?'Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'. ':'')+
@@ -311,7 +367,7 @@ function showApplyReceipt(dialog,flow) {
         }
         if(!valid())return;
         const row=opsActions(box);
-        if(!box.dataset.confirmed)opsButton(row,'Сверить версию',check);
+        if(!box.dataset.confirmed&&!box.dataset.partial)opsButton(row,'Сверить версию',check);
         opsLink(row,'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
         opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
       }finally{delete box.dataset.checking;running=false;}
