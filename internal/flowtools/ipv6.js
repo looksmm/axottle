@@ -51,7 +51,7 @@ async function edgeIPv6(menu,action,flow,edge) {
     const block=id=>graph.blocks.find(b=>b.id===id);
     const from=block(link?.source_block_id),to=block(link?.target_block_id);
     if(!from||!['entry_node','transit_node'].includes(from.type)||to?.type!=='transit_node')throw Error('Выберите связь между двумя серверными блоками.');
-    singleHop(graph,to.id);
+
     const groups=new Map();
     async function members(b) {
       const gid=b.data.node_group_id;
@@ -64,15 +64,14 @@ async function edgeIPv6(menu,action,flow,edge) {
     const src=await members(from),targets=await members(to);
     if(!src.length||!targets.length)throw Error('Сначала назначьте ноды обоим блокам.');
     const gid=to.data.node_group_id,group=groups.get(gid);
-    if(group && (group.protected || group.flow_usage_count!==1 || graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1))
-      throw Error('Этот пул защищён или используется повторно. Создайте отдельный пул для изменения адреса этой связи.');
+    const shared=group && (group.protected || group.flow_usage_count!==1 || graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1);
     const {nodes}=await get('/api/v1/nodes'),names=new Map(nodes.map(n=>[n.id,n.name]));
     const networks=new Map();
     async function net(id) {
       if(!networks.has(id))networks.set(id,get('/api/v1/nodes/'+encodeURIComponent(id)+'/network').then(n=>n.node_id===id?n:null));
       return networks.get(id);
     }
-    const sources=await Promise.all(src.map(s=>net(s.id)));
+    const sources=await Promise.all(src.map(s=>net(s.id).catch(()=>null)));
     const sourceReady=sources.every(n=>transitChoices(n,[]).length);
     if(!live())return;
     status.remove();
@@ -84,11 +83,14 @@ async function edgeIPv6(menu,action,flow,edge) {
       options.replaceChildren();status.textContent='Подбираем адрес…';
       try{
         const chosen=targets.find(t=>t.block.id+'|'+t.id===target.value),b=chosen.block;
+        showIPv6Evidence(options,flow,edge,src,chosen,names);
+        singleHop(graph,to.id);
+        if(shared)throw Error('Для изменения общего или защищённого пула выделите отдельный пул на этой связи.');
         if(targets.filter(x=>x.block.id===b.id).length!==1 || b.data.assigned_node_ids.length!==1)
           throw Error('Блок назначен нескольким нодам. Для разных адресов используйте отдельные блоки в пуле.');
         if(group)singleHop(group.graph,b.id);
-        const addresses=transitChoices(await net(chosen.id),sources);
-        const dns=group?await get('/api/v1/flow-tools/transit-dns/'+encodeURIComponent(chosen.id)).catch(()=>({host:names.get(chosen.id),addresses:[]})):null;
+        const addresses=transitChoices(await net(chosen.id).catch(()=>null),sources);
+        const dns=group?await get('/api/v1/flow-tools/transit-dns/'+encodeURIComponent(chosen.id)).catch(()=>({host:names.get(chosen.id),addresses:[],unavailable:true})):null;
         const sameIP=(a,b)=>{try{return new URL('http://['+a+']/').hostname===new URL('http://['+b+']/').hostname;}catch{return false;}};
         const note=dns?'Пул подключается по '+dns.host+'. Участник будет принимать каскад только по IPv6.':'Исходящее соединение будет использовать выбранный IPv6.';
 
@@ -107,8 +109,8 @@ async function edgeIPv6(menu,action,flow,edge) {
           const same=b.data.address===ip.value&&b.data.advanced?.listen===ip.value&&b.data.sockopt?.v6only===true;
           const reachable=ip.value==='restore'||(sourceReady&&(!dns||(dns.addresses.some(a=>sameIP(a,ip.value)) && dns.addresses.filter(a=>a.includes(':')).every(a=>sameIP(a,ip.value)))));
           save.disabled=same||!reachable;
-          status.textContent=!reachable?(!sourceReady?'Проверьте IPv6 исходной ноды.':'Проверьте AAAA для '+dns.host+': записи должны вести на выбранный IPv6.'):ip.value==='restore'?'Будут восстановлены прежние параметры этой связи.':
-            (same?'Сохранено. ':'')+note+(!same?' Затем нажмите «Применить изменения».':'');
+          status.textContent=!reachable?(!sourceReady?'Проверьте IPv6 исходной ноды.':dns?.unavailable?'Панель не получила данные DNS. Откройте связь заново для повторной проверки.':'Проверьте AAAA для '+dns.host+': записи должны вести на выбранный IPv6.'):ip.value==='restore'?'Будут восстановлены прежние параметры этой связи.':
+            (same?'Выбрано в черновике. ':'')+note+(!same?' Затем нажмите «Применить изменения».':'');
         }
         ip.onchange=state;state();
         save.onclick=async()=>{

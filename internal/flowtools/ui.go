@@ -18,6 +18,10 @@ var diagnosticsScript []byte
 
 //go:embed ipv6.js
 var ipv6Script []byte
+
+//go:embed operations.js
+var operationsScript []byte
+
 var Build = "dev"
 var ChannelOnly string
 
@@ -34,6 +38,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(script)
 		_, _ = w.Write(diagnosticsScript)
 		_, _ = w.Write(ipv6Script)
+		_, _ = w.Write(operationsScript)
 	}
 }
 func Document(r *http.Request) bool {

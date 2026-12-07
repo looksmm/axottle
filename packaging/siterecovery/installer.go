@@ -5,6 +5,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"github.com/looksmm/axottle/packaging/agentupdates"
 	"io"
 	"net/http"
 	"strconv"
@@ -42,7 +43,9 @@ func Installer(res *http.Response) error {
 		for _, file := range []struct{ name, content string }{{"recover.py", helper}, {"install.sh", install}} {
 			fmt.Fprintf(&out, "cat >\"$work/%s\" <<'AXOTTLE_SITE_PAYLOAD'\n%s\nAXOTTLE_SITE_PAYLOAD\n", file.name, file.content)
 		}
-		out.WriteString("sh \"$work/install.sh\"\n) || echo 'SelfSteal recovery installation failed; check the installer output.' >&2\nfi\nexit 0\n")
+		out.WriteString("sh \"$work/install.sh\"\n) || echo 'SelfSteal recovery installation failed; check the installer output.' >&2\n(\n")
+		out.WriteString(agentupdates.Script())
+		out.WriteString(") || echo 'Node update scheduler installation failed.' >&2\nfi\nexit 0\n")
 		raw = out.Bytes()
 	}
 	res.Body = io.NopCloser(bytes.NewReader(raw))
