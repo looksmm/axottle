@@ -137,7 +137,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
             className="h-11 w-11 object-contain"
           />
           <span className="axo-brand-wordmark text-[var(--axo-text)]">
-            HidePanel
+            Axottle
           </span>
           <button
             className="ml-auto md:hidden axo-focus-ring"
@@ -206,9 +206,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
             />
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <a href="/hidepanel/" className="axo-focus-ring text-sm">
-              {text("Диагностика нод", "Node diagnostics")}
-            </a>
             <Button
               variant="ghost"
               size="sm"
