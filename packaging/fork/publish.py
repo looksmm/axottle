@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Build a release payload and sign it with the maintainer's local Keychain identity."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import keyring
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+parser=argparse.ArgumentParser()
+parser.add_argument("sequence", type=int)
+parser.add_argument("output", type=Path)
+args=parser.parse_args()
+if not 1<=args.sequence<=999999:
+    parser.error("sequence out of range")
+args.output.mkdir(exist_ok=True,parents=True)
+base="v2.0.5"
+rev=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+manifest=dict(repository="looksmm/axottle",sequence=args.sequence,base=base,commit=rev)
+package="github.com/axottle/axottle/internal/"
+for arch in ("amd64","arm64"):
+    name="axottle-core-linux-"+arch
+    binary=args.output/name
+    flags=f"-s -w -X {package}version.Version={base} -X {package}version.EngineRequired=true -X {package}version.Commit={rev} -X {package}flowtools.Build={args.sequence}"
+    if args.sequence == 1:
+        flags += f" -X {package}flowtools.ChannelOnly=true"
+    subprocess.run(["go","build","-mod=readonly","-trimpath","-ldflags",flags,"-o",str(binary),"./cmd/axottle-core"],
+                   env={**os.environ,"CGO_ENABLED":"0","GOOS":"linux","GOARCH":arch},check=True)
+    manifest["linux-"+arch]=hashlib.sha256(binary.read_bytes()).hexdigest()
+raw=(json.dumps(manifest,sort_keys=True)+"\n").encode()
+pem=keyring.get_password("looksmm/axottle release signing","stable-v1")
+key=serialization.load_pem_private_key(pem.encode(),password=None)
+public=Path(__file__).with_name("release.pub").read_bytes()
+if key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)!=public:
+    raise ValueError("release key does not match pinned public key")
+(args.output/"fork-manifest.json").write_bytes(raw)
+(args.output/"fork-manifest.sig").write_bytes(key.sign(raw,padding.PKCS1v15(),hashes.SHA256()))
