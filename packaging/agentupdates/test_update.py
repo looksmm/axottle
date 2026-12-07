@@ -94,13 +94,13 @@ class ManagerPackage(unittest.TestCase):
             root=Path(d)
             script=root/'update.py'
             script.write_bytes(b'old')
-            target='2026.12.8'
+            target='2026.12.9'
             policy={'manager_target':target,'manager_tag':'flow-12'}
             key=root/'test.key'
             pub=root/'test.pub'
             subprocess.run(['openssl','genrsa','-out',str(key),'2048'],check=True,capture_output=True)
             subprocess.run(['openssl','rsa','-in',str(key),'-pubout','-out',str(pub)],check=True,capture_output=True)
-            candidate=b"MANAGER_VERSION = '2026.12.8'\n"
+            candidate=b"MANAGER_VERSION = '2026.12.9'\n"
             signature=subprocess.run(['openssl','dgst','-sha256','-sign',str(key)],input=candidate,check=True,capture_output=True).stdout
             payload={'body':candidate}
             def fetch(url,hosts):
@@ -110,10 +110,43 @@ class ManagerPackage(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):u.update_manager(policy)
                 self.assertEqual(script.read_bytes(),b'old')
                 payload['body']=candidate
-                with self.assertRaises(ValueError):u.update_manager({**policy,'manager_target':'2026.12.9'})
+                with self.assertRaises(ValueError):u.update_manager({**policy,'manager_target':'2026.12.10'})
                 with patch.object(u,'document',return_value={}):
                     self.assertFalse(u.update_manager(policy))
                 self.assertEqual(script.read_bytes(),b'old')
                 with patch.object(u,'document',return_value=policy):
                     self.assertTrue(u.update_manager(policy))
                 self.assertEqual(script.read_bytes(),candidate)
+
+
+class WarpInterface(unittest.TestCase):
+    def test_only_managed_table_off_tunnel_gets_an_interface_override(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            conf=root/'cfg'
+            conf.mkdir()
+            proc=root/'proc'
+            for interface in ('all','default','ens3','warp'):
+                (proc/interface).mkdir(parents=True)
+                (proc/interface/'rp_filter').write_text('1\n')
+            managed='# axottle-managed-warp-native-v1\n[Interface]\nTable = off\n'
+            (conf/'warp.conf').write_text(managed)
+            original=Path.lstat
+            def owned(path):
+                st=original(path)
+                return SimpleNamespace(st_uid=0,st_mode=st.st_mode)
+            with patch.object(Path,'lstat',owned):
+                for invalid in ['../../ens3','all','default','ens3','']:
+                    u.prepare_warp_interface(invalid,conf,proc)
+                setting=proc/'warp'/'rp_filter'
+                for config,g,i,expected in [(managed,1,1,2),(managed,1,0,2),(managed,0,0,0),(managed,2,1,1),
+                                            (managed.replace('off','auto'),1,1,1),(managed.split('\n',1)[1],1,1,1)]:
+                    (conf/'warp.conf').write_text(config)
+                    (proc/'all'/'rp_filter').write_text(str(g))
+                    setting.write_text(str(i))
+                    u.prepare_warp_interface('warp',conf,proc)
+                    self.assertEqual(int(setting.read_text()),expected)
+                    self.assertEqual(int((proc/'all'/'rp_filter').read_text()),g)
+            self.assertEqual((proc/'ens3'/'rp_filter').read_text(),'1\n')
+            self.assertEqual((proc/'default'/'rp_filter').read_text(),'1\n')

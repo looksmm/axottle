@@ -40,7 +40,19 @@ RandomizedDelaySec=45s
 [Install]
 WantedBy=timers.target
 UNIT
+# Only marked Axottle Table=off interfaces are changed by the helper.
+hook_dir=/etc/systemd/system/wg-quick@.service.d
+install -d -m 755 "$hook_dir"
+hook=$(mktemp "$hook_dir/.axottle-warp.XXXXXXXX")
+trap 'rm -f -- "$staged" "$hook"' EXIT
+cat >"$hook" <<'UNIT'
+[Service]
+ExecStartPost=-/usr/bin/python3 -I /usr/local/lib/axottle-agent-schedule/update.py --warp-up %i
+UNIT
+chmod 644 "$hook"
+mv -f "$hook" "$hook_dir/60-axottle-managed-warp.conf"
 systemctl daemon-reload
+/usr/bin/python3 -I /usr/local/lib/axottle-agent-schedule/update.py --active-warp
 systemctl enable --now axottle-agent-schedule.timer
 systemctl is-active --quiet axottle-agent-schedule.timer
 systemctl start --no-block axottle-agent-schedule.service

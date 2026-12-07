@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import URLError
@@ -20,7 +21,7 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
-MANAGER_VERSION = '2026.12.7'
+MANAGER_VERSION = '2026.12.8'
 RUNTIME = 'v1.3.23'
 RUNTIME_SHA256 = {
     'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
@@ -65,6 +66,7 @@ def download(url, hosts, state=None, proof=None):
     if proof:
         headers['X-Axottle-Update-Proof'] = proof
         headers['X-Axottle-Manager-Version'] = MANAGER_VERSION
+        if WARP_HOOK.is_file(): headers['X-Axottle-Warp-Hook']='1'
     return build_opener(Redirect).open(Request(url,headers=headers),timeout=20)
 
 
@@ -207,6 +209,45 @@ def update_manager(policy):
     return True
 
 
+# wg-quick's Table=off deliberately preserves the node's main default route.
+# Strict reverse-path filtering would therefore reject replies received on warp.
+WARP_HOOK = Path('/etc/systemd/system/wg-quick@.service.d/60-axottle-managed-warp.conf')
+
+
+def prepare_warp_interface(name, config=Path('/etc/wireguard'), proc=Path('/proc/sys/net/ipv4/conf')):
+    if not re.fullmatch(r'[a-zA-Z0-9_=+.-]{1,15}', name) or name in ('.','..','all','default'):
+        return
+    conf = config / (name + '.conf')
+    try:
+        mode = conf.lstat()
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != 0 or mode.st_mode & 0o022:
+            return
+        lines = conf.read_text().splitlines()
+    except FileNotFoundError:
+        return
+    if '# axottle-managed-warp-native-v1' not in lines or not any(re.fullmatch(r'\s*Table\s*=\s*off\s*',line) for line in lines):
+        return
+    setting = proc / name / 'rp_filter'
+    try:
+        current = int(setting.read_text().strip())
+        global_mode = int((proc/'all'/'rp_filter').read_text().strip())
+        if max(current,global_mode) == 1:
+            setting.write_text('2\n')
+            if setting.read_text().strip() != '2':
+                raise RuntimeError('WARP interface filter write did not persist')
+            print('Set loose reverse path validation on managed WireGuard interface '+name,flush=True)
+    except FileNotFoundError:
+        return  # Interface disappeared while the system was changing.
+
+
+def reconcile_active_warp():
+    config = Path('/etc/wireguard')
+    if not config.is_dir():
+        return
+    for interface in Path('/proc/sys/net/ipv4/conf').iterdir():
+        prepare_warp_interface(interface.name)
+
+
 def run():
     journal, backup = LOCAL / 'pending.json', BINARY.with_name('.axottle-scheduled-previous')
     if journal.exists():
@@ -269,10 +310,21 @@ def run():
 
 
 if __name__ == '__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='--warp-up':
+        prepare_warp_interface(sys.argv[2])
+        sys.exit(0)
+    if len(sys.argv)==2 and sys.argv[1]=='--active-warp':
+        reconcile_active_warp()
+        sys.exit(0)
+    if len(sys.argv)!=1:
+        sys.exit('unexpected arguments')
     with (LOCAL/'schedule.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = 'failed'
         try:
+            # Older signed package installs may still lack the wg-quick start hook.
+            if not WARP_HOOK.is_file():
+                reconcile_active_warp()
             result = run() or 'busy'
         except ScheduleError as e:
             result=e.code

@@ -2,3 +2,5 @@
 [data-fork-agent-card]:has(> [data-ops-kind="agent"][data-package-ready="true"]) > :not([data-ops-kind="agent"]) { display: none; }
 [data-fork-agent-card] > [data-ops-kind="agent"] { border: 0; padding: 0; }
 div:has(> [data-ops-kind="receipt"][data-confirmed="true"]) > :not(details, [data-ops-kind="receipt"]) { display: none; }
+
+[data-ops-kind="warp"][hidden] { display: none; }

@@ -22,6 +22,7 @@ type nodePolicy struct {
 	Project   string     `json:"project"`
 	Node      string     `json:"node"`
 	Enabled   bool       `json:"enabled"`
+	WarpHook  bool       `json:"warp_hook,omitempty"`
 	Installed string     `json:"installed_manager,omitempty"`
 	Reported  *time.Time `json:"reported_at,omitempty"`
 	Requested string     `json:"manager_target,omitempty"`
@@ -122,7 +123,9 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 				state = "checking"
 			}
 			now := time.Now().UTC()
-			if p.Node != "" && (manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
+			hook := manager != "" && r.Header.Get("X-Axottle-Warp-Hook") == "1"
+			if p.Node != "" && (hook != p.WarpHook || manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
+				p.WarpHook = hook
 				p.Installed = manager
 				p.Reported = &now
 				if err := s.store(key, p); err != nil {
@@ -256,7 +259,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	if !poll.At.IsZero() {
 		last = &poll.At
 	}
-	response(w, 200, map[string]any{"enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
+	response(w, 200, map[string]any{"enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
 }
 
 // Retire consent when the native node or project is deleted.

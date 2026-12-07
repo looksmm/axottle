@@ -202,10 +202,18 @@ function rememberApply(input,init) {
   if(typeof init?.body==='string')record(init.body);
   else if(request&&!init?.body)void request.clone().text().then(record).catch(()=>{});
 }
-function watchNativeApply(){
+function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
-    try{rememberApply(input,init);}catch{}
+    let warp;
+    try{warp=nativeWarpStatus(input,init);rememberApply(input,init);}catch{}
+    if(warp)return waitWarpStatus(original.bind(this),init,warp).then(reply=>{
+      if(location.pathname.replace(/\/$/,'')==='/new/nodes/'+warp.node){
+        const history=document.querySelector('[data-ops-kind=warp]');
+        history?.dispatchEvent(new Event('axottle-warp-reviewed'));
+      }
+      return reply;
+    });
     return original.apply(this,arguments);
   };
 }
