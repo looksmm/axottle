@@ -177,38 +177,96 @@ function verifyPortPlan(before,after,row,port) {
   return prior.length===next.length && prior.filter(r=>!sameListener(r,row)).every(r=>next.some(n=>sameListener(n,r))&&
     (!hasTransitPeers(before,r)||hasTransitPeers(after,r)));
 }
-function matchesActivePlan(plan,unit,version,flow,workspace) {
-  return !!plan?.id && !!plan.revision && plan.bundle_id===flow && plan.project_id===workspace &&
-    unit?.active_version_id===version?.id && !!version?.id && version.bundle_id===flow &&
-    version.status==='applied' && version.compile_plan_id===plan.id &&
-    version.normalized_model?.compile_revision===plan.revision &&
-    version.normalized_model?.source_draft_version_id===plan.version_id;
+// Keep only the identity sent by the native Apply button. Reading /compile-plan
+// after an error can return a different draft, even for this same dialog.
+let submittedApply=null,applySequence=0;
+function rememberApply(input,init) {
+  const request=input instanceof Request?input:null;
+  if((init?.method||request?.method||'GET').toUpperCase()!=='POST')return;
+  const url=new URL(request?.url||input,location.href);
+  const flow=url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/apply$/)?.[1];
+  if(!flow||url.origin!==location.origin||location.pathname.match(flowPath)?.[1]!==flow)return;
+  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
+  if(!dialog)return;
+  const workspace=project(),attempt={workspace,flow,dialog,sequence:++applySequence};
+  submittedApply=attempt;
+  const record=raw=>{
+    try {
+      const body=JSON.parse(raw);
+      if(typeof body.expected_compile_plan_id==='string'&&typeof body.expected_compile_revision==='string'){
+        attempt.id=body.expected_compile_plan_id;
+        attempt.revision=body.expected_compile_revision;
+      }
+    }catch{}
+  };
+  if(typeof init?.body==='string')record(init.body);
+  else if(request&&!init?.body)void request.clone().text().then(record).catch(()=>{});
+}
+function watchNativeApply(){
+  const original=window.fetch;
+  window.fetch=function(input,init){
+    try{rememberApply(input,init);}catch{}
+    return original.apply(this,arguments);
+  };
+}
+function submittedVersion(a,u,v,flow,workspace){
+  return !!a?.id && !!a.revision && a.flow===flow && a.workspace===workspace &&
+    u?.project_id===workspace && u.id===flow && u.active_version_id===v?.id && !!v?.id &&
+    v.bundle_id===flow && v.status==='applied' && v.compile_plan_id===a.id &&
+    v.normalized_model?.compile_revision===a.revision;
+}
+function ambiguousApply(text){
+  if(/flow\.[a-z_]+/i.test(text.replace(/flow\.apply_failed/gi,'')))return false;
+  return !text.trim() || /HTTP\s+(502|503|504)\b|timed?\s*out|networkerror|failed to fetch|gateway timeout|network request failed/i.test(text) ||
+    !/message|correlation|HTTP\s+\d{3}|params/i.test(text);
 }
 function showApplyReceipt(dialog,flow) {
-  const title=[...dialog.querySelectorAll('div')].find(e=>!e.childElementCount&&e.textContent==='Не удалось применить Flow');
+  const existing=dialog.querySelector('[data-ops-kind=receipt]');
+  const title=[...dialog.querySelectorAll('div,p,strong,h3,h4')].find(e=>!e.childElementCount&&e.textContent.trim()==='Не удалось применить Flow');
   const content=title?.parentElement,details=content?.querySelector('details');
-  if(!details||!details.textContent.includes('flow.apply_failed')||!/(HTTP\s+(502|503|504)|timed?\s*out)/i.test(details.textContent))return;
-  opsMount(content,'receipt:'+flow,box=>{
-    const workspace=project(),unit='connection-units/'+encodeURIComponent(flow),live=opsScope(box);
+  if(!content||!ambiguousApply(details?.textContent||'')){
+    existing?.remove();return;
+  }
+  const workspace=project(),unit='connection-units/'+encodeURIComponent(flow);
+  const a=submittedApply?.workspace===workspace&&submittedApply.flow===flow&&submittedApply.dialog===dialog?submittedApply:null;
+  opsMount(content,'receipt:'+flow+':'+(a?.id||'unknown')+':'+(a?.revision||'')+':'+(a?.sequence||0),box=>{
+    const live=opsScope(box);
     box.setAttribute('role','status');
+    let running=false;
+    const valid=()=>live()&&(!a||a===submittedApply)&&content.contains(title)&&ambiguousApply(content.querySelector('details')?.textContent||'');
     async function check(){
-      const plan=await opsGet(unit+'/compile-plan');
-      const u=await opsGet(unit);
-      const v=u.active_version_id?await opsGet(unit+'/versions/'+encodeURIComponent(u.active_version_id)):null;
-      if(!live()||!content.contains(details))return;
-      box.replaceChildren();
-      if(matchesActivePlan(plan,u,v,flow,workspace)){
-        opsText(box,'План уже применён · активная версия v'+v.version_number+' · '+opsDate(v.applied_at)+'.');
-        // Keep the original HTTP failure available under technical details.
-        for(const child of content.children)if(child!==box&&child!==details)child.hidden=true;
-        const row=opsActions(box);opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
-        opsLink(row,'Открыть применённую версию','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
-      }else{
-        opsText(box,'Активная версия пока не подтверждает этот план.');
-        opsButton(opsActions(box),'Сверить версию',check);
-      }
+      if(running)return;
+      running=true;box.replaceChildren();
+      const transport=details?.textContent.match(/HTTP\s+(502|503|504)/i)?.[0];
+      if(transport)opsText(box,'Панель получила '+transport+' при применении. Сверяем запись Engine.');
+      const status=element('p','Сверяем результат с историей Flow…',diagText);box.append(status);
+      try{
+        for(const delay of (a?.id?[0,2000,5000,10000,20000,30000]:[0])){
+          if(delay)await pause(delay);
+          if(!valid())return;
+          try{
+            const u=await opsGet(unit);
+            const v=u.active_version_id?await opsGet(unit+'/versions/'+encodeURIComponent(u.active_version_id)):null;
+            if(!valid())return;
+            if(submittedVersion(a,u,v,flow,workspace)){
+              status.textContent='План уже применён · активная версия v'+v.version_number+' · '+opsDate(v.applied_at)+'.';
+              // Leave native technical details available for investigation.
+              box.dataset.confirmed='true';
+              break;
+            }
+            status.textContent=(v?.status==='applied'?'Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'. ':'')+
+              (a?.id?'Применение отправленного плана пока не подтверждено.':'Идентификатор отправленного плана неизвестен.')+
+              (u.state?.desired?.has_unapplied_changes?' Есть изменения в черновике.':'');
+          }catch{if(valid())status.textContent='Engine пока не ответил на проверку активной версии.';}
+        }
+        if(!valid())return;
+        const row=opsActions(box);
+        if(!box.dataset.confirmed)opsButton(row,'Сверить версию',check);
+        opsLink(row,'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
+        opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
+      }finally{running=false;}
     }
-    void check().catch(()=>{if(live())opsButton(box,'Сверить активную версию',check);});
+    void check();
   },true);
 }
 function mountTransitListeners(flow) {
@@ -226,6 +284,7 @@ function mountTransitListeners(flow) {
     };
     let stale=false,saving=false,sequence=0;
     function guard(e){
+      if(e.target.closest?.('button')?.textContent.trim()==='Проверить заново')submittedApply=null;
       if((stale||saving)&&e.target.closest?.('button')?.textContent.includes('Подтвердить и применить')){
         e.preventDefault();e.stopImmediatePropagation();
       }

@@ -20,6 +20,14 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
+MANAGER_VERSION = '2026.12.7'
+RUNTIME = 'v1.3.23'
+RUNTIME_SHA256 = {
+    'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
+    'arm64':'c4277e7500f94a8ec416f470230f2b6d7b3013400b2b00e3a4e61283dfaa09f5',
+}
+FORK_RELEASES = 'https://github.com/looksmm/axottle/releases/download/'
+PUBLIC_KEY = '/etc/axottle-agent/looksmm-release.pub'
 REPO = 'Axottle/axottle-agent-releases'
 API = 'https://api.github.com/repos/' + REPO + '/releases/'
 GITHUB = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
@@ -54,7 +62,9 @@ def download(url, hosts, state=None, proof=None):
         raise ValueError('unexpected download source')
     headers = {'User-Agent':'Axottle-node-update/1'}
     if state: headers['X-Axottle-Update-State'] = state
-    if proof: headers['X-Axottle-Update-Proof'] = proof
+    if proof:
+        headers['X-Axottle-Update-Proof'] = proof
+        headers['X-Axottle-Manager-Version'] = MANAGER_VERSION
     return build_opener(Redirect).open(Request(url,headers=headers),timeout=20)
 
 
@@ -75,11 +85,11 @@ def digest(path):
 
 
 def release(tag):
-    part = 'latest' if tag is None else 'tags/v' + '.'.join(map(str, version(tag)))
+    part = 'tags/v' + '.'.join(map(str, version(tag or RUNTIME)))
     data = document(API + part, GITHUB)
     v = data['tag_name']
     version(v)
-    if data['draft'] or data['prerelease'] or (tag and version(tag) != version(v)):
+    if data['draft'] or data['prerelease'] or version(tag or RUNTIME) != version(v):
         raise ValueError('not the requested stable release')
     name = 'axottle-agent-linux-' + ARCH
     url = 'https://github.com/' + REPO + '/releases/download/' + v + '/' + name
@@ -87,6 +97,8 @@ def release(tag):
     checksum = asset.get('digest') or ''
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', checksum) or not 0 < asset['size'] <= MAX:
         raise ValueError('missing release integrity metadata')
+    if v == RUNTIME and RUNTIME_SHA256.get(ARCH) != checksum[7:]:
+        raise ScheduleError('integrity','runtime checksum differs from fork approval')
     return v, checksum[7:], url, asset['size']
 
 
@@ -164,6 +176,37 @@ def recover(journal, backup):
     journal.unlink()
 
 
+def update_manager(policy):
+    target = policy.get('manager_target')
+    if not target or version(target) <= version(MANAGER_VERSION):
+        return False
+    tag = policy.get('manager_tag', '')
+    if not re.fullmatch(r'flow-[1-9][0-9]{0,5}', tag):
+        raise ValueError('unsupported manager release tag')
+    base = FORK_RELEASES + tag + '/looksmm-agent-manager.py'
+    installed = Path(__file__).resolve()
+    with tempfile.TemporaryDirectory(dir=installed.parent) as temp:
+        staged = Path(temp) / 'update.py'
+        signature = Path(temp) / 'update.sig'
+        for path, url, limit in ((staged, base, 256 << 10), (signature, base + '.sig', 1024)):
+            with download(url, GITHUB) as response:
+                raw = response.read(limit + 1)
+            if not raw or len(raw)>limit: raise ValueError('invalid manager asset size')
+            path.write_bytes(raw)
+        subprocess.run(['/usr/bin/openssl','dgst','-sha256','-verify',PUBLIC_KEY,
+                        '-signature',str(signature),str(staged)],check=True,capture_output=True,timeout=10)
+        source = staged.read_text()
+        if ("MANAGER_VERSION = '" + target + "'") not in source.splitlines():
+            raise ValueError('signed manager version mismatch')
+        compile(source,str(installed),'exec')
+        current = document(*identity())
+        if current.get('manager_target') != target or current.get('manager_tag') != tag:
+            return False
+        staged.chmod(0o644)
+        os.replace(staged,installed)
+    return True
+
+
 def run():
     journal, backup = LOCAL / 'pending.json', BINARY.with_name('.axottle-scheduled-previous')
     if journal.exists():
@@ -171,6 +214,8 @@ def run():
         return
     pair = identity()
     policy = document(*pair,state='checking')
+    if update_manager(policy):
+        return 'manager_staged'
     if policy.get('enabled') is not True:
         return 'disabled'
     if not ARCH or native_busy() or not running_binary():

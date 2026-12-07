@@ -7,7 +7,12 @@ test -x /opt/axottle-agent/bin/axottle-agent
 test -x /usr/bin/python3
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 install -d -m 755 /usr/local/lib/axottle-agent-schedule
-install -m 644 "$here/update.py" /usr/local/lib/axottle-agent-schedule/update.py
+test -x /usr/bin/openssl
+install -m 644 -o root -g root "$here/release.pub" /etc/axottle-agent/looksmm-release.pub
+staged=$(mktemp /usr/local/lib/axottle-agent-schedule/.install.XXXXXXXX)
+trap 'rm -f -- "$staged"' EXIT
+install -m 644 -o root -g root "$here/update.py" "$staged"
+mv -f "$staged" /usr/local/lib/axottle-agent-schedule/update.py
 cat >/etc/systemd/system/axottle-agent-schedule.service <<'UNIT'
 [Unit]
 Description=Check updates selected for this Axottle node
@@ -22,7 +27,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
-ReadWritePaths=/opt/axottle-agent/bin
+ReadWritePaths=/opt/axottle-agent/bin /usr/local/lib/axottle-agent-schedule
 TimeoutStartSec=10min
 UNIT
 cat >/etc/systemd/system/axottle-agent-schedule.timer <<'UNIT'
@@ -38,3 +43,4 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now axottle-agent-schedule.timer
 systemctl is-active --quiet axottle-agent-schedule.timer
+systemctl start --no-block axottle-agent-schedule.service
