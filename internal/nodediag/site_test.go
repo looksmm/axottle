@@ -29,8 +29,8 @@ func TestSiteChecksExactVersion(t *testing.T) {
 		{"no access", "v7", "decoy.verify", "8.8.8.8", true, true, 403, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("POST", "/hidepanel/api/nodes/test/site-check", nil)
-			r.Header.Set("X-HidePanel-Check", "site")
+			r := httptest.NewRequest("POST", "/api/v1/node-diagnostics/nodes/test/site-check", nil)
+			r.Header.Set("X-Axottle-Check", "site")
 			read := func(_ *http.Request, path string, out any) int {
 				if tc.denied {
 					return 403
@@ -120,7 +120,7 @@ func TestSiteTargetRestrictions(t *testing.T) {
 	} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		r.Header.Set("X-HidePanel-Check", tc.header)
+		r.Header.Set("X-Axottle-Check", tc.header)
 		checkSite(w, r, "test", nil, nil)
 		if w.Code != tc.want {
 			t.Error(w.Code)

@@ -145,15 +145,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if r.URL.Path == "/hidepanel" {
-		http.Redirect(w, r, "/hidepanel/", http.StatusTemporaryRedirect)
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/hidepanel/") {
-		if !strings.HasPrefix(r.URL.Path, "/hidepanel/api/") {
-			nodediag.Page(w, r)
-			return
-		}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/node-diagnostics/") {
 		if s.engine == nil {
 			http.Error(w, "Diagnostics require a connected Engine", http.StatusServiceUnavailable)
 			return
@@ -162,7 +154,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 			return
 		}
-		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/hidepanel/api/nodes/"), "/site-check"); ok {
+		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-check"); ok {
 			nodediag.CheckSite(w, request, node, s.engine.ReadJSON)
 			return
 		}

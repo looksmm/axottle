@@ -1,46 +1,15 @@
-// Package nodediag serves the fork's node diagnostics alongside the Engine UI.
+// Package nodediag provides scoped node diagnostics for Axottle.
 package nodediag
 
 import (
 	"bytes"
-	"embed"
+
 	"encoding/json"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
 )
-
-//go:embed assets/*
-var assets embed.FS
-
-func Page(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	name := strings.TrimPrefix(r.URL.Path, "/hidepanel/")
-	types := map[string]string{"": "text/html; charset=utf-8", "panel.js": "text/javascript; charset=utf-8", "panel.css": "text/css; charset=utf-8"}
-	mime, ok := types[name]
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	if name == "" {
-		name = "index.html"
-	}
-	data, err := assets.ReadFile("assets/" + name)
-	if err != nil {
-		http.Error(w, "Missing panel asset", 500)
-		return
-	}
-	w.Header().Set("Content-Type", mime)
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method == http.MethodGet {
-		_, _ = w.Write(data)
-	}
-}
 
 var id = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
@@ -73,7 +42,7 @@ type task struct {
 // Prepare translates exactly two operations to the native authenticated task API.
 // The client supplies only the port. The task kind and transport are fixed here.
 func Prepare(w http.ResponseWriter, r *http.Request) bool {
-	items := strings.Split(strings.TrimPrefix(r.URL.Path, "/hidepanel/api/"), "/")
+	items := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/"), "/")
 	if (len(items) != 3 && len(items) != 4) || items[0] != "nodes" || !id.MatchString(items[1]) || items[2] != "listeners" {
 		http.NotFound(w, r)
 		return false

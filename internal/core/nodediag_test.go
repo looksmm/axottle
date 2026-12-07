@@ -37,7 +37,7 @@ func TestDiagnosticsUsesScopedEngineAndProjectsOnlyListenerFields(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	path := "/hidepanel/api/nodes/ne1/listeners"
+	path := "/api/v1/node-diagnostics/nodes/ne1/listeners"
 	for _, tc := range []struct {
 		method, path, body string
 		auth               bool
@@ -66,21 +66,6 @@ func TestDiagnosticsUsesScopedEngineAndProjectsOnlyListenerFields(t *testing.T) 
 	}
 }
 
-func TestNodeDiagnosticsPage(t *testing.T) {
-	srv, err := New(Config{Version: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	for path, want := range map[string]int{"/hidepanel/": 200, "/hidepanel": 307, "/hidepanel/panel.js": 200, "/hidepanel/missing.js": 404, "/hidepanel/api/nodes/ne1/listeners": 503} {
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
-		if w.Code != want {
-			t.Errorf("%s: %d", path, w.Code)
-		}
-	}
-}
-
 func TestSiteCheckUsesSessionAndProjectOnEngineSocket(t *testing.T) {
 	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/api/v1/nodes/ne1/selfsteal" || r.Header.Get("Cookie") != "session=example" || r.Header.Get("X-Axottle-Project") != "project-1" {
@@ -93,10 +78,10 @@ func TestSiteCheckUsesSessionAndProjectOnEngineSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	r := httptest.NewRequest("POST", "/hidepanel/api/nodes/ne1/site-check", nil)
+	r := httptest.NewRequest("POST", "/api/v1/node-diagnostics/nodes/ne1/site-check", nil)
 	r.Header.Set("Cookie", "session=example")
 	r.Header.Set("X-Axottle-Project", "project-1")
-	r.Header.Set("X-HidePanel-Check", "site")
+	r.Header.Set("X-Axottle-Check", "site")
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, r)
 	if w.Code != 403 || strings.Contains(w.Body.String(), "internal engine message") {

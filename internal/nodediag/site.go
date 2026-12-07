@@ -149,7 +149,7 @@ func checkSite(w http.ResponseWriter, r *http.Request, node string, read engineR
 		w.WriteHeader(405)
 		return
 	}
-	if r.Header.Get("X-HidePanel-Check") != "site" {
+	if r.Header.Get("X-Axottle-Check") != "site" {
 		http.Error(w, "Missing check header", 400)
 		return
 	}
