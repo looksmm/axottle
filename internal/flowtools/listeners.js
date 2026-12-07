@@ -227,11 +227,19 @@ function watchNativeRequests(){
     try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
       const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
-      headers.set('X-Axottle-Apply-Receipt','1');
+      headers.set('X-Axottle-Apply-Receipt','2');
       const response=await original.call(this,input,{...init,headers});
-      if(response.status===409 && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){
-        const data=await response.clone().json().catch(()=>null);
+      if((response.ok||response.status===409) && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){
+        let data;
+        try{
+          const warning=response.headers.get('X-Axottle-Apply-Warning');
+          data=warning?JSON.parse(warning):await response.clone().json();
+        }catch{}
         if(data?.code==='flow.apply_partial' && data.result?.status==='partial')attempt.partial=data.result;
+        if(response.ok && data?.status==='partial' && data.apply_version_id && Number.isInteger(data.version_number)){
+          attempt.completedWarning=data;
+          opsSchedule();
+        }
       }
       attempt.notForwarded=response.status===503 && response.headers.get('X-Axottle-Apply-State')==='not-forwarded';
       return response;
@@ -274,6 +282,21 @@ function partialMessage(receipt) {
     runtime_routes:'Проверка ещё не подтвердила все пути маршрута.'
   };
   return ['Версия применена частично.',...Object.keys(reasons).filter(key=>receipt.issues?.includes(key)).map(key=>reasons[key])].join(' ');
+}
+function mountApplyWarning(flow){
+  const a=submittedApply, out=a?.completedWarning,main=document.querySelector('main');
+  if(!main)return;
+  if(!out||a.flow!==flow||a.workspace!==project()){
+    main.querySelector(':scope > [data-ops-kind=applywarning]')?.remove();
+    return;
+  }
+  opsMount(main,'applywarning:'+flow+':'+out.apply_version_id,box=>{
+    box.setAttribute('role','status');
+    opsText(box,'Сохранена v'+out.version_number+'. '+partialMessage(out));
+    const actions=opsActions(box);
+    opsLink(actions,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
+    opsButton(actions,'Закрыть',()=>{delete a.completedWarning;box.remove();});
+  },true);
 }
 function mountVersionOutcome(flow) {
   if(new URLSearchParams(location.search).get('tab')!=='versions')return;

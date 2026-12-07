@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -96,7 +97,8 @@ func Inject(resp *http.Response) error {
 	_ = body.Close()
 	i := bytes.LastIndex(prefix, []byte("</body>"))
 	if i >= 0 {
-		marker := []byte(`<link rel="stylesheet" href="/axottle-assets/operations.css"><script type="module" src="/axottle-assets/flow-tools.js"></script>`)
+		versionQuery := "?v=" + url.QueryEscape(Build)
+		marker := []byte(`<link rel="stylesheet" href="/axottle-assets/operations.css` + versionQuery + `"><script type="module" src="/axottle-assets/flow-tools.js` + versionQuery + `"></script>`)
 		prefix = bytes.Join([][]byte{prefix[:i], marker, prefix[i:]}, nil)
 		for _, key := range []string{"ETag", "Last-Modified", "Content-MD5", "Accept-Ranges", "Digest"} {
 			resp.Header.Del(key)

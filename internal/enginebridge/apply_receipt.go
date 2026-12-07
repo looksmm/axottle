@@ -7,9 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/looksmm/axottle/internal/applyreceipt"
@@ -17,51 +17,246 @@ import (
 
 const receiptHeader = "X-Axottle-Apply-Receipt"
 
-func stampApply(r *http.Request) bool {
-	if r.Header.Get(receiptHeader) != "1" || r.Header.Get("X-Axottle-Project") == "" {
-		return false
+type applyContextKey struct{}
+
+type flowState struct {
+	ID      string
+	Project string `json:"project_id"`
+	Active  string `json:"active_version_id"`
+	Draft   string `json:"draft_version_id"`
+}
+
+type applyAttempt struct {
+	mode, id, flow, revision string
+	before                   flowState
+	start                    time.Time
+}
+
+// A tab loaded before the fork's receipt support sends an ordinary same-origin
+// session request. Enrol it at dispatch, even if the editor never ran our JS.
+func editorMode(r *http.Request) string {
+	switch r.Header.Get(receiptHeader) {
+	case "1", "2":
+		return r.Header.Get(receiptHeader)
+	}
+	if r.Header.Get("Cookie") == "" {
+		return ""
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return ""
+	}
+	scheme := r.URL.Scheme
+	if scheme == "" {
+		scheme = "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+	}
+	origin := r.Header.Get("Origin")
+	if origin == scheme+"://"+r.Host || (origin == "" && r.Header.Get("Sec-Fetch-Site") == "same-origin") {
+		return "legacy"
+	}
+	return ""
+}
+
+// Older Engines may assign an internal request ID. For ordinary saves retain
+// the submitted revision, without changing, truncating or logging the body.
+func ordinaryRevision(r *http.Request) string {
+	const limit = 16 << 10
+	if r.Body == nil || r.ContentLength == 0 || r.ContentLength > limit {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+	if err != nil || len(body) > limit || (r.ContentLength >= 0 && int64(len(body)) != r.ContentLength) {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return ""
+	}
+	var plan, revision string
+	for k, value := range fields {
+		switch k {
+		case "expected_compile_plan_id":
+			if json.Unmarshal(value, &plan) != nil {
+				return ""
+			}
+		case "expected_compile_revision":
+			if json.Unmarshal(value, &revision) != nil {
+				return ""
+			}
+		case "enable_remnawave_serve_json_at_base_subscription", "force_recreate_remnawave_resources", "confirm_unresolved_dns", "force_apply":
+			if string(value) != "false" {
+				return ""
+			}
+		default:
+			return ""
+		}
+	}
+	if plan == "" {
+		return ""
+	}
+	return revision
+}
+
+func (c *Client) prepareApply(r *http.Request, a *applyAttempt) *http.Request {
+	mode := editorMode(r)
+	if mode == "" || c.ApplyReceipt == nil {
+		return r
 	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
-		return false
+		return r
 	}
-	// Never correlate a write with an ID supplied by the browser.
-	r.Header.Set("X-Request-ID", "axo-apply-"+hex.EncodeToString(id[:]))
-	return true
+	r = r.Clone(r.Context())
+	a.mode, a.id, a.start = mode, "axo-apply-"+hex.EncodeToString(id[:]), time.Now()
+	r.Header.Set("X-Request-ID", a.id)
+	a.revision = ordinaryRevision(r)
+	if a.revision != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		c.ReadJSON(r.WithContext(ctx), "/api/v1/connection-units/"+a.flow, &a.before)
+		cancel()
+	}
+	return r.WithContext(context.WithValue(r.Context(), applyContextKey{}, a))
 }
 
-func partialReply(out *applyreceipt.Result) []byte {
-	body, _ := json.Marshal(struct {
-		Code    string               `json:"code"`
-		Message string               `json:"message"`
-		Result  *applyreceipt.Result `json:"result"`
-	}{"flow.apply_partial", "Версия записана. Часть проверок Flow не прошла.", out})
-	return body
+// A version match describes one ordinary save. A second apply crossing
+// this proxy invalidates version-only inference for both requests. Exact
+// request-ID receipts are still safe to use in that case.
+type applyGroup struct {
+	inFlight int
+	overlap  bool
 }
 
-func (c *Client) lookupRequest(ctx context.Context, r *http.Request) (*applyreceipt.Result, error) {
-	flow := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")
-	return c.ApplyReceipt(ctx, r.Header.Get("X-Axottle-Project"), flow, r.Header.Get("X-Request-ID"), "")
+func (c *Client) trackApply(flow string) func() {
+	c.applyMu.Lock()
+	if c.activeApplies == nil {
+		c.activeApplies = make(map[string]*applyGroup)
+	}
+	group := c.activeApplies[flow]
+	if group == nil {
+		group = &applyGroup{}
+		c.activeApplies[flow] = group
+	}
+	group.inFlight++
+	if group.inFlight > 1 {
+		group.overlap = true
+	}
+	c.applyMu.Unlock()
+	return func() {
+		c.applyMu.Lock()
+		defer c.applyMu.Unlock()
+		group.inFlight--
+		if group.inFlight == 0 {
+			delete(c.activeApplies, flow)
+		}
+	}
 }
 
-// Older Engine builds can also send HTTP 200 for a partial result. Only the
-// opt-in editor requests the explicit warning and can render its receipt.
+func (c *Client) overlapped(a *applyAttempt) bool {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	group := c.activeApplies[a.flow]
+	return group == nil || group.overlap
+}
+
+func (a *applyAttempt) reply(out *applyreceipt.Result) (int, []byte) {
+	// flow-15 renders its warning from a structured 409. Older tabs and the
+	// current editor consume the same successful status as the native Engine
+	// for a committed version. The body retains the partial outcome.
+	if a.mode == "1" && out.Status == "partial" {
+		body, _ := json.Marshal(map[string]any{"code": "flow.apply_partial", "message": "Версия записана. Часть проверок Flow не прошла.", "result": out})
+		return http.StatusConflict, body
+	}
+	body, _ := json.Marshal(out)
+	return http.StatusOK, body
+}
+
+func (a *applyAttempt) matchedVersion(c *Client, r *http.Request, u flowState) *applyreceipt.Result {
+	if c.overlapped(a) || a.revision == "" || a.before.ID != u.ID || a.before.Project != u.Project || a.before.Draft == "" ||
+		u.Active == "" || a.before.Active == u.Active {
+		return nil
+	}
+	var version struct {
+		ID      string
+		Bundle  string `json:"bundle_id"`
+		Plan    string `json:"compile_plan_id"`
+		Status  string
+		Actor   string    `json:"created_by"`
+		Applied time.Time `json:"applied_at"`
+		Model   struct {
+			Revision string `json:"compile_revision"`
+			Source   string `json:"source_draft_version_id"`
+		} `json:"normalized_model"`
+	}
+	if c.ReadJSON(r, "/api/v1/connection-units/"+a.flow+"/versions/"+u.Active, &version) != 200 ||
+		version.ID != u.Active || version.Bundle != a.flow || version.Status != "applied" || version.Actor == "" ||
+		version.Plan == "" || version.Applied.Before(a.start) || version.Model.Source != a.before.Draft || version.Model.Revision != a.revision {
+		return nil
+	}
+	var user struct{ Username string }
+	if c.ReadJSON(r, "/api/v1/auth/me", &user) != 200 || user.Username != version.Actor {
+		return nil
+	}
+	out, err := c.ApplyReceipt(r.Context(), u.Project, a.flow, "", u.Active)
+	if err != nil || out == nil || out.Version != u.Active || out.Plan != version.Plan || c.overlapped(a) {
+		return nil
+	}
+	return out
+}
+
+func (a *applyAttempt) readFlow(c *Client, r *http.Request) (flowState, bool) {
+	var u flowState
+	code := c.ReadJSON(r, "/api/v1/connection-units/"+a.flow, &u)
+	wanted := r.Header.Get("X-Axottle-Project")
+	return u, code == 200 && u.ID == a.flow && u.Project != "" && (wanted == "" || wanted == u.Project)
+}
+
 func (c *Client) projectApplyResult(resp *http.Response) {
 	r := resp.Request
-	if resp.StatusCode != 200 || r == nil || r.Header.Get(receiptHeader) != "1" || c.ApplyReceipt == nil {
+	if r == nil || resp.StatusCode != 200 {
 		return
 	}
+	a, _ := r.Context().Value(applyContextKey{}).(*applyAttempt)
+	if a == nil || a.mode == "legacy" {
+		return
+	} // retain the original successful native reply
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	out, err := c.lookupRequest(ctx, r)
+	project := r.Header.Get("X-Axottle-Project")
+	if project == "" {
+		project = a.before.Project
+	}
+	out, err := c.ApplyReceipt(ctx, project, a.flow, a.id, "")
+	if err == nil && out == nil && a.revision != "" {
+		read := readerRequest(r, ctx)
+		if u, ok := a.readFlow(c, read); ok {
+			out = a.matchedVersion(c, read, u)
+		}
+	}
 	if err != nil || out == nil || out.Status != "partial" {
 		return
 	}
-	body := partialReply(out)
+	if a.mode == "2" {
+		// Native callers may use fields in the original successful response.
+		// Attach the bounded warning separately when that response survived.
+		warning, _ := json.Marshal(out)
+		if len(warning) <= 3072 {
+			resp.Header.Set(receiptHeader, "verified")
+			resp.Header.Set("X-Axottle-Apply-Warning", string(warning))
+			resp.Header.Set("Cache-Control", "private, no-store")
+			return
+		}
+	}
+	code, body := a.reply(out)
 	resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.StatusCode = http.StatusConflict
-	resp.Status = "409 Conflict"
+	resp.StatusCode = code
+	resp.Status = strconv.Itoa(code) + " " + http.StatusText(code)
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	resp.Header.Del("Content-Encoding")
@@ -70,47 +265,48 @@ func (c *Client) projectApplyResult(resp *http.Response) {
 	resp.Header.Set(receiptHeader, "verified")
 }
 
-// The signed Engine can finish an apply and close its HTTP connection before
-// the result reaches Core. Read its final audit event as the same operator.
-// Reading the journal never dispatches another apply or grants audit access.
+// ReverseProxy's error and response callbacks receive the outward Unix
+// request. Restore the verified public scheme for same-session readback.
+func readerRequest(r *http.Request, ctx context.Context) *http.Request {
+	r = r.Clone(ctx)
+	if r.Header.Get("X-Forwarded-Proto") == "https" {
+		r.URL.Scheme = "https"
+	}
+	return r
+}
+
 func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	r = r.WithContext(ctx)
-	flow := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")
-	project := r.Header.Get("X-Axottle-Project")
-	if c.ApplyReceipt == nil || project == "" {
+	a, _ := r.Context().Value(applyContextKey{}).(*applyAttempt)
+	if a == nil {
 		return false
 	}
-	// The receipt requires our private per-dispatch ID and a fresh scoped
-	// Engine read using the credentials of this same HTTP request.
-	var unit struct {
-		ID      string
-		Project string `json:"project_id"`
-	}
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto == "https" {
-		u := *r.URL
-		u.Scheme = proto
-		r.URL = &u
-	}
-	if c.ReadJSON(r, "/api/v1/connection-units/"+flow, &unit) != 200 || unit.ID != flow || unit.Project != project {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	r = readerRequest(r, ctx)
+	u, ok := a.readFlow(c, r)
+	if !ok {
+		log.Printf("flow apply receipt unavailable: editor=%s stage=flow-access", a.mode)
 		return false
 	}
 	for i := 0; i < 3; i++ {
-		out, err := c.lookupRequest(ctx, r)
+		out, err := c.ApplyReceipt(ctx, u.Project, a.flow, a.id, "")
 		if err != nil {
+			log.Printf("flow apply receipt unavailable: editor=%s stage=audit-read", a.mode)
 			return false
 		}
+		match := "request"
+		if out == nil && i == 2 {
+			out = a.matchedVersion(c, r, u)
+			match = "version"
+		}
 		if out != nil {
+			code, body := a.reply(out)
 			w.Header().Set(receiptHeader, "verified")
 			w.Header().Set("Cache-Control", "private, no-store")
 			w.Header().Set("Content-Type", "application/json")
-			if out.Status == "partial" {
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write(partialReply(out))
-			} else {
-				_ = json.NewEncoder(w).Encode(out)
-			}
+			w.WriteHeader(code)
+			_, _ = w.Write(body)
+			log.Printf("flow apply receipt: editor=%s match=%s version=%d outcome=%s", a.mode, match, out.Number, out.Status)
 			return true
 		}
 		if i < 2 {
@@ -121,5 +317,6 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 			}
 		}
 	}
+	log.Printf("flow apply receipt unavailable: editor=%s stage=no-final-match", a.mode)
 	return false
 }
