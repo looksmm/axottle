@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
+	"time"
 )
 
 // Proxy keeps the original Host, URL, cookies and streaming responses. Only the
@@ -16,7 +18,7 @@ func (c *Client) Proxy() http.Handler {
 // ProjectedProxy applies an optional response projection after Engine authorization.
 func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler {
 	target := &url.URL{Scheme: "http", Host: "engine"}
-	return &httputil.ReverseProxy{
+	ordinary := &httputil.ReverseProxy{
 		Transport:      c.transport,
 		ModifyResponse: project,
 		FlushInterval:  -1,
@@ -35,4 +37,18 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 			http.Error(w, "Axottle engine is unavailable", http.StatusServiceUnavailable)
 		},
 	}
+	// Applying a Flow waits on several remote agents before Engine commits its
+	// active revision. Canceling the request between those steps leaves drift.
+	apply := *ordinary
+	apply.Transport = c.applyTransport
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/v1/connection-units/")
+		id, action, split := strings.Cut(path, "/")
+		if r.Method == http.MethodPost && ok && split && id != "" && !strings.Contains(id, "%") && action == "apply" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(c.applyTransport.ResponseHeaderTimeout + 30*time.Second))
+			apply.ServeHTTP(w, r)
+			return
+		}
+		ordinary.ServeHTTP(w, r)
+	})
 }

@@ -78,8 +78,9 @@ func ListenUnix(path string) (net.Listener, error) {
 }
 
 type Client struct {
-	transport *http.Transport
-	identity  *http.Client
+	transport      *http.Transport
+	applyTransport *http.Transport
+	identity       *http.Client
 }
 
 func NewClient(socket string) (*Client, error) {
@@ -95,14 +96,19 @@ func NewClient(socket string) (*Client, error) {
 		IdleConnTimeout:       60 * time.Second,
 		ResponseHeaderTimeout: 90 * time.Second,
 	}
-	return &Client{transport: transport, identity: &http.Client{
+	applyTransport := transport.Clone()
+	applyTransport.ResponseHeaderTimeout = 8 * time.Minute
+	return &Client{transport: transport, applyTransport: applyTransport, identity: &http.Client{
 		Transport:     transport,
 		Timeout:       2 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
 
-func (c *Client) Close() { c.transport.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.transport.CloseIdleConnections()
+	c.applyTransport.CloseIdleConnections()
+}
 
 func (c *Client) Identity(ctx context.Context) (Identity, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://engine"+IdentityPath, nil)
