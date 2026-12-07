@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/axottle/axottle/internal/enginebridge"
+	"github.com/axottle/axottle/internal/flowtools"
 	"github.com/axottle/axottle/internal/nodediag"
 )
 
@@ -145,6 +146,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if r.URL.Path == "/axottle-assets/flow-tools.js" {
+		flowtools.Script(w, r)
+		return
+	}
+	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/links/") {
+			flowtools.Link(w, request, s.engine.ReadJSON)
+			return
+		}
+		if r.URL.Path == "/api/v1/flow-tools/update" {
+			flowtools.Update(w, request, s.engine.ReadJSON)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/node-diagnostics/") {
 		if s.engine == nil {
 			http.Error(w, "Diagnostics require a connected Engine", http.StatusServiceUnavailable)
@@ -183,5 +200,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 		return
 	}
-	s.proxy.ServeHTTP(w, s.proxyRequest(r))
+	if flowtools.Document(request) {
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Del("If-None-Match")
+		request.Header.Del("If-Modified-Since")
+		s.engine.ProjectedProxy(flowtools.Inject).ServeHTTP(w, request)
+		return
+	}
+	s.proxy.ServeHTTP(w, request)
 }

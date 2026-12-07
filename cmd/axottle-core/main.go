@@ -54,10 +54,10 @@ func run() error {
 		}
 		return delegate(ctx, engine, os.Args[1:])
 	}
-	if engine == "" && version.EngineRequired == "true" {
+	socket := os.Getenv("AXOTTLE_ENGINE_SOCKET")
+	if engine == "" && socket == "" && version.EngineRequired == "true" {
 		return fmt.Errorf("this paired distribution requires axottle-engine alongside the core binary")
 	}
-	socket := os.Getenv("AXOTTLE_ENGINE_SOCKET")
 	if engine != "" && socket == "" {
 		data := os.Getenv("AXOTTLE_DATA_DIR")
 		if data == "" {
