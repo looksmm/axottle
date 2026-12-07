@@ -22,6 +22,9 @@ var ipv6Script []byte
 //go:embed operations.js
 var operationsScript []byte
 
+//go:embed listeners.js
+var listenersScript []byte
+
 var Build = "dev"
 var ChannelOnly string
 
@@ -38,6 +41,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(script)
 		_, _ = w.Write(diagnosticsScript)
 		_, _ = w.Write(ipv6Script)
+		_, _ = w.Write(listenersScript)
 		_, _ = w.Write(operationsScript)
 	}
 }

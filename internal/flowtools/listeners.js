@@ -1,0 +1,270 @@
+// Look up both endpoints in the native compiler's tag-to-block maps. Members of
+// the same pool can share a profile and a port while running on different nodes.
+function transitListeners(plan) {
+  const blocks=new Map((plan.resolved_graph_snapshot?.blocks||[]).map(b=>[b.id,b]));
+  const rows=[];
+  for(const p of plan.profiles||[])for(const i of p.body?.inbounds||[]){
+    const id=p.inbound_block_ids?.[i.tag],nodes=p.inbound_node_ids?.[i.tag];
+    if(blocks.get(id)?.type!=='transit_node'||nodes?.length!==1||!Number.isInteger(i.port))continue;
+    if(!['vless','vmess','trojan'].includes(i.protocol)||!['tcp','raw','grpc','xhttp','splithttp','ws','httpupgrade'].includes(i.streamSettings?.network||'tcp'))continue;
+    const node=nodes[0],rules=(plan.firewall_preflight?.rules||[]).filter(r=>r.node_id===node&&r.block_ids?.includes(id)&&r.port===i.port&&r.protocol==='tcp');
+    rows.push({id,node,tag:i.tag,port:i.port,listen:i.listen||'0.0.0.0',name:rules[0]?.node_name||blocks.get(id).label||node,rules});
+  }
+  return rows;
+}
+function hasTransitPeers(plan,row) {
+  let matches=0;
+  for(const p of plan.profiles||[])for(const [tag,id] of Object.entries(p.outbound_block_ids||{})){
+    if(id!==row.id)continue;
+    const ids=p.outbound_node_ids?.[tag],o=p.body?.outbounds?.find(x=>x.tag===tag);
+    const peers=o?.settings?.vnext;
+    if(ids?.length!==1||ids[0]!==row.node||!peers?.length||!peers.every(v=>v.port===row.port))return false;
+    matches++;
+  }
+  return matches>0;
+}
+function portIP(value) {
+  if(typeof value!=='string')return '';
+  if(value.includes(':')){try{return new URL('http://['+value+']/').hostname.slice(1,-1);}catch{return '';}}
+  return value;
+}
+function socketIP(socket) {
+  const addr=socket.local_addr||'';
+  return portIP(addr.slice(0,addr.lastIndexOf(':')).replace(/^\[|\]$/g,''));
+}
+function ownersKey(t) {
+  const owners=(t.owners||[]).map(o=>[o.process,o.pid,o.container].join('/')).sort();
+  return JSON.stringify([owners,(t.sockets||[]).map(socketIP).sort()]);
+}
+function portMismatch(row,t,errorText) {
+  if(t.free)return false;
+  const reported=errorText.includes('flow.listener_port_conflict')&&errorText.includes(row.id)&&errorText.includes(row.node);
+  const target=portIP(row.listen),specific=!['','::','0.0.0.0','*'].includes(target);
+  const addresses=(t.sockets||[]).map(socketIP);
+  const wildcard=addr=>addr==='*'||addr===(target.includes(':')?'::':'0.0.0.0');
+  const oldBind=specific&&addresses.some(wildcard);
+  const other=(t.owners||[]).some(o=>o.process&&!['rw-core','xray'].includes(o.process));
+  return reported || oldBind || (other&&addresses.some(a=>a===target||wildcard(a)));
+}
+function sameListener(a,b) {
+  return a.id===b.id&&a.node===b.node&&a.tag===b.tag&&a.port===b.port&&portIP(a.listen)===portIP(b.listen);
+}
+async function inspectTCP(node,port,live) {
+  const path='node-diagnostics/nodes/'+encodeURIComponent(node)+'/listeners';
+  live();
+  let task=await opsWrite(path,'POST',{port});
+  const id=task.id;
+  for(let i=0;i<32;i++){
+    live();
+    if(task.status==='succeeded'){
+      const t=task.result?.targets?.find(t=>t.port===port&&t.protocol==='tcp');
+      if(!t?.supported||typeof t.free!=='boolean')break;
+      return t;
+    }
+    if(!id||!['queued','pending','running','dispatched','assigned','in_progress','sent','processing','claimed','leased'].includes(task.status))break;
+    await pause(900);live();task=await opsGet(path+'/'+encodeURIComponent(id));
+  }
+  throw Error('Агент не подтвердил состояние TCP/'+port+'. Повторите проверку.');
+}
+function editableTransit(graph,group,row) {
+  const [parent,member,...rest]=row.id.split('/pool/');
+  const main=graph.blocks.find(b=>b.id===parent);
+  if(!main||rest.length)throw Error('Не удалось однозначно определить блок маршрута.');
+  if(member){
+    if(!group||!main.data.node_group_id||group.id!==main.data.node_group_id||group.protected!==false||group.flow_usage_count!==1||
+       graph.blocks.filter(b=>b.data?.node_group_id===group.id).length!==1||
+       !group.members.some(m=>m.node_id===row.node&&m.enabled&&!m.drained))
+      throw Error('Пул общий, защищён или состав изменился. Для независимого переноса выделите ноде отдельный блок или пул.');
+  }else if(main.data?.node_group_id)throw Error('Выберите конкретного участника пула.');
+  const b=member?group.graph.blocks.find(b=>b.id===member):main;
+  if(b?.type!=='transit_node'||b.data.assigned_node_ids?.length!==1||b.data.assigned_node_ids[0]!==row.node||
+     (b.data.advanced?.port!=null&&Number(b.data.advanced.port)!==row.port)||
+     (b.data.advanced?.listen&&portIP(b.data.advanced.listen)!==portIP(row.listen)))
+    throw Error('Настройки блока изменились или блок общий для нескольких нод. Обновите план.');
+  return b;
+}
+function reservedPorts(plan,row) {
+  const busy=new Set();
+  for(const p of plan.profiles||[])for(const i of p.body?.inbounds||[]){
+    const nodes=p.inbound_node_ids?.[i.tag]||p.node_ids;
+    if(!nodes?.length||nodes.includes(row.node))busy.add(i.port);
+  }
+  return busy;
+}
+async function newTransitPort(plan,row,live) {
+  const reserved=reservedPorts(plan,row);
+  const first=(row.port>=1024&&row.port<65531)?row.port+1:2054;
+  for(let port=first;port<first+4;port++){
+    if(!reserved.has(port)&&(await inspectTCP(row.node,port,live)).free)return port;
+  }
+  throw Error('Соседние порты заняты. Выберите другой порт в настройках участника пула.');
+}
+function exactUfwRule(r,source,dest,port) {
+  const from=(r.from||'').replace(/\/128$/,'');
+  const to=(r.to||'').replace(/\s*\(v6\)\s*$/i,'').trim().split(/\s+/);
+  return r.action==='ALLOW IN'&&portIP(from)===portIP(source)&&to.length===2&&
+    portIP(to[0].replace(/\/128$/,''))===portIP(dest)&&to[1]===port+'/tcp';
+}
+async function portFirewall(box,row,plan,readPlan,live) {
+  const src=new Set(row.rules.map(r=>r.source_node_id));
+  if(!row.listen.includes(':')||src.size!==1||!row.rules.every(r=>r.source_mode==='upstream_node')||!src.values().next().value)return;
+  const source=src.values().next().value;
+  const task=async(kind,payload)=>{
+    live();
+    const res=await opsWrite('nodes/'+encodeURIComponent(row.node)+'/agent/tasks/sync','POST',{kind,payload});
+    if(!res.ok||!res.result)throw Error('Агент не подтвердил '+kind+'. Проверьте раздел UFW этой ноды.');
+    return res.result;
+  };
+  async function review(){
+    live();
+    const fresh=await readPlan();
+    if(fresh.revision!==plan.revision||!transitListeners(fresh).some(r=>sameListener(r,row)&&r.rules.every(v=>v.source_node_id===source)))throw Error('Маршрут изменился. Откройте свежий план.');
+    live();
+    const [a,b]=await Promise.all([source,row.node].map(id=>opsGet('nodes/'+encodeURIComponent(id)+'/network')));
+    const ips=transitChoices(a,[]),dest=transitChoices(b,[]).find(ip=>portIP(ip)===portIP(row.listen));
+    if(a.node_id!==source||b.node_id!==row.node||ips.length!==1||!dest)throw Error('Источник или адрес назначения IPv6 неоднозначен. Проверьте адреса нод.');
+    const ufw=await task('ufw.status',{});
+    if(ufw.enabled!==true||!Array.isArray(ufw.rules))throw Error('Активный UFW не подтверждён. Проверьте сетевой экран ноды и хостера.');
+    const payload={action:'allow_port',port:row.port,protocol:'tcp',source:ips[0],destination:dest,direction:'in',protected_ports:[22]};
+    return {payload,found:ufw.rules.some(r=>exactUfwRule(r,ips[0],dest,row.port))};
+  }
+  const action=opsActions(box);
+  opsButton(action,'Проверить доступ в UFW по IPv6',async()=>{
+    const result=await review();live();action.replaceChildren();
+    if(result.found){opsText(action,'В UFW есть адресное правило IPv6 для этой связи.');return;}
+    const p=result.payload,expected='ufw allow in from '+p.source+' to '+p.destination+' port '+p.port+' proto tcp';
+    const preview=async()=>{
+      const v=await task('ufw.preview',p);
+      if(v.requires_enhanced_confirmation!==false||v.action!=='allow_port'||v.commands?.length!==1||v.commands[0]!==expected)throw Error('Проверьте предложенное правило во вкладке UFW ноды.');
+    };
+    await preview();live();
+    opsText(action,'Адресное правило для '+p.source+' → ['+p.destination+']:'+p.port+' не найдено.');
+    opsButton(action,'Разрешить TCP/'+p.port+' от '+row.rules[0].source_name,async()=>{
+      const again=await review();live();
+      if(JSON.stringify(again.payload)!==JSON.stringify(p))throw Error('Адрес ноды изменился. Повторите проверку.');
+      if(!again.found){
+        await preview();live();
+        await task('ufw.apply_rule',{...p,confirmed:true,enhanced_confirmed:false});
+      }
+      if(!(await review()).found)throw Error('Правило не подтверждено повторным чтением UFW. Проверьте вкладку UFW.');
+      live();action.replaceChildren();opsText(action,'UFW подтвердил правило для этой связи.');
+    });
+  });
+}
+async function portDraft(unit,plan,row) {
+  const graph=await opsGet(unit+'/graph');
+  const main=graph.blocks.find(b=>b.id===row.id.split('/pool/')[0]);
+  const groupPath=main?.data?.node_group_id?'node-groups/'+encodeURIComponent(main.data.node_group_id):null;
+  const group=groupPath?await opsGet(groupPath):null;
+  const block=editableTransit(graph,group,row);
+  if(!hasTransitPeers(plan,row))throw Error('Компилятор не подтвердил порт у обеих сторон каскада. Проверьте связь в холсте.');
+  return {graph,group,block,path:groupPath||unit+'/graph'};
+}
+async function writePort(draft,port,live) {
+  const {group,graph,block,path}=draft;
+  const edited=nativeGraph(group?group.graph:graph);
+  const target=edited.blocks.find(b=>b.id===block.id);
+  target.data.advanced={...target.data.advanced,port};
+  live();
+  if(group){
+    await opsWrite(path,'PUT',{name:group.name,type:group.type,policy:group.policy,members:group.members,graph:edited,expected_revision:group.revision});
+  }else{
+    await query('/api/v1/'+path,'PUT',{'Content-Type':'application/json','X-Axottle-Graph-Stamp':graph.id+'@'+graph.updated_at},JSON.stringify(edited));
+  }
+}
+function verifyPortPlan(before,after,row,port) {
+  const next=transitListeners(after),desired={...row,port};
+  if(!next.some(r=>sameListener(r,desired))||!hasTransitPeers(after,desired))return false;
+  const prior=transitListeners(before);
+  return prior.length===next.length && prior.filter(r=>!sameListener(r,row)).every(r=>next.some(n=>sameListener(n,r))&&
+    (!hasTransitPeers(before,r)||hasTransitPeers(after,r)));
+}
+function mountTransitListeners(flow) {
+  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
+  const root=dialog?.querySelector('[class*="overflow-y-auto"]');
+  if(!root||!project())return;
+  opsMount(root,'listener:'+flow,box=>{
+    const unit='connection-units/'+encodeURIComponent(flow),scope=opsScope(box);
+    const live=()=>{if(!scope())throw Error('План закрыт или выбран другой проект.');};
+    const readPlan=async()=>{
+      live();const p=await opsGet(unit+'/compile-plan');live();
+      if(p.bundle_id!==flow||p.project_id!==project()||!p.revision)throw Error('Откройте свежий план этого маршрута.');
+      return p;
+    };
+    let stale=false,saving=false,sequence=0;
+    function guard(e){
+      if((stale||saving)&&e.target.closest?.('button')?.textContent.includes('Подтвердить и применить')){
+        e.preventDefault();e.stopImmediatePropagation();
+      }
+    }
+    dialog.addEventListener('click',guard,true);
+    const controls=opsActions(box),out=element('div','','grid gap-2');out.setAttribute('role','status');box.append(out);
+    function reopen(){
+      location.reload();
+    }
+    async function check(){
+      const number=++sequence,valid=()=>{live();if(number!==sequence)throw Error('Проверка обновлена.');};
+      out.replaceChildren();
+      const p=await readPlan(),rows=transitListeners(p),errorText=dialog.innerText;
+      const implicated=rows.find(r=>errorText.includes(r.id)&&errorText.includes(r.node));
+      if(!rows.length){opsText(out,'В плане нет назначенных нодам транзитных TCP-входов.');return;}
+      async function display(row){
+        valid();
+        const card=element('div','','grid gap-1');out.append(card);
+        const status=element('p',row.name+' · TCP/'+row.port+' · опрашиваем агента…',diagText);card.append(status);
+        const stillHere=()=>{valid();if(!card.isConnected)throw Error('Выбор ноды изменился.');};
+        try{
+          const socket=await inspectTCP(row.node,row.port,stillHere);stillHere();
+          const owners=(socket.owners||[]).map(o=>(o.process||'процесс')+(o.pid?' (PID '+o.pid+')':'')).join(', ');
+          const addrs=[...new Set((socket.sockets||[]).map(socketIP).filter(Boolean))].join(', ');
+          status.textContent=row.name+' · TCP/'+row.port+(socket.free?' свободен.':' · '+(owners||'владелец неизвестен')+(addrs?' · слушает '+addrs:'')+'.')+' В плане — '+row.listen+'.';
+          if(!portMismatch(row,socket,errorText)){
+            if(!socket.free&&addrs)opsText(card,(socket.sockets||[]).some(s=>socketIP(s)===portIP(row.listen))?'Адрес слушателя совпадает с планом.':'Для этого входа конфликт адресов не подтверждён.');
+            await portFirewall(card,row,p,readPlan,stillHere);return;
+          }
+          const draft=await portDraft(unit,p,row);stillHere();
+          const port=await newTransitPort(p,row,stillHere);stillHere();
+          opsText(card,'Свободен TCP/'+port+'. Перенос обновит вход '+row.name+' и подключение к нему в черновике.');
+          opsButton(card,'Перенести на '+port+' в черновике',async()=>{
+            if(saving||stale)return;
+            saving=true;let attempted=false;
+            try{
+              const fresh=await readPlan(),current=transitListeners(fresh).find(r=>sameListener(r,row));
+              if(!current||p.revision!==fresh.revision)throw Error('План изменился. Проверьте его заново.');
+              const latest=await portDraft(unit,fresh,current);
+              if(latest.path!==draft.path||latest.graph.id!==draft.graph.id||latest.graph.updated_at!==draft.graph.updated_at||
+                latest.group?.revision!==draft.group?.revision)throw Error('Черновик изменился. Повторите проверку.');
+              const owner=await inspectTCP(row.node,row.port,stillHere);
+              if(owner.free||ownersKey(socket)!==ownersKey(owner)||!(await inspectTCP(row.node,port,stillHere)).free)
+                throw Error('Состояние портов изменилось. Повторите проверку.');
+              stillHere();attempted=true;await writePort(latest,port,stillHere);
+              stillHere();const compiled=await opsWrite(unit+'/compile','POST',{});
+              if(compiled.bundle_id!==flow||compiled.project_id!==project()||!verifyPortPlan(fresh,compiled,row,port))
+                throw Error('Обе стороны переноса не подтверждены компилятором. Проверьте порт в черновике.');
+              stillHere();out.replaceChildren();opsText(out,'Черновик сохранён. Компилятор подтвердил TCP/'+port+' у входа и на предыдущем узле.');
+              await portFirewall(out,{...row,port,rules:transitListeners(compiled).find(r=>sameListener(r,{...row,port})).rules},compiled,readPlan,live);
+            }catch(e){if(scope())opsText(out,e.message);}
+            finally{
+              saving=false;
+              if(attempted&&scope()){
+                stale=true;controls.replaceChildren();
+                const confirm=[...dialog.querySelectorAll('button')].find(b=>b.textContent.includes('Подтвердить и применить'));
+                if(confirm)confirm.disabled=true;
+                opsButton(controls,'Обновить холст',reopen);
+                opsText(out,'После проверки обновите холст и откройте «Применить изменения» для нового плана.');
+              }
+            }
+          });
+        }catch(e){if(scope()&&card.isConnected)opsText(card,e.message);}
+      }
+      if(implicated){await display(implicated);return;}
+      if(rows.length<=4){for(const row of rows)await display(row);return;}
+      const choose=picker(out,'Нода',rows.map((r,i)=>[String(i),r.name+' · TCP/'+r.port]));
+      const initial=Array.from(out.children);
+      choose.onchange=async()=>{if(saving||stale)return;for(const child of [...out.children])if(!initial.includes(child))child.remove();await display(rows[Number(choose.value)]);};
+      await display(rows[Number(choose.value)]);
+    }
+    const checkButton=opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
+    if(dialog.innerText.includes('flow.listener_port_conflict'))checkButton.click();
+  });
+}
