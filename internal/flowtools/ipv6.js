@@ -10,7 +10,7 @@ function transitChoices(data, networks) {
   return candidates(data);
 }
 function ipv6Fields(data,ip) {
-  const backup=data.axottle_transit_v1 || {address:data.address??null,listen:data.advanced?.listen??null,v6only:data.sockopt?.v6only??null};
+  const backup=data.axottle_transit_v1 || {port:data.advanced?.port??null,address:data.address??null,listen:data.advanced?.listen??null,v6only:data.sockopt?.v6only??null};
   return {...data,axottle_transit_v1:backup,address:ip,advanced:{...data.advanced,listen:ip},sockopt:{...data.sockopt,v6only:true}};
 }
 function restoreTransit(data) {
