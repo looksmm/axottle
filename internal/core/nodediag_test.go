@@ -80,3 +80,26 @@ func TestNodeDiagnosticsPage(t *testing.T) {
 		}
 	}
 }
+
+func TestSiteCheckUsesSessionAndProjectOnEngineSocket(t *testing.T) {
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/v1/nodes/ne1/selfsteal" || r.Header.Get("Cookie") != "session=example" || r.Header.Get("X-Axottle-Project") != "project-1" {
+			t.Fatalf("unexpected engine request %s %s", r.Method, r.URL.Path)
+		}
+		http.Error(w, "internal engine message", http.StatusForbidden)
+	})
+	srv, err := New(Config{Version: "v1.2.3", EngineSocket: engineFixture(t, "v1.2.3", backend)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	r := httptest.NewRequest("POST", "/hidepanel/api/nodes/ne1/site-check", nil)
+	r.Header.Set("Cookie", "session=example")
+	r.Header.Set("X-Axottle-Project", "project-1")
+	r.Header.Set("X-HidePanel-Check", "site")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 403 || strings.Contains(w.Body.String(), "internal engine message") {
+		t.Errorf("%d %s", w.Code, w.Body.String())
+	}
+}

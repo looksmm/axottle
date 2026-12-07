@@ -2,14 +2,14 @@ const el = (id) => document.getElementById(id);
 const project = el("project");
 const node = el("node");
 const button = el("check").querySelector("button");
-let nodeLoad, siteLoad, portCheck;
+let nodeLoad, siteLoad, portCheck, siteProbe;
 
-async function request(url, signal, body) {
-  const headers = {};
+async function request(url, signal, body, options = {}) {
+  const headers = { ...options.headers };
   if (project.value) headers["X-Axottle-Project"] = project.value;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(url, {
-    method: body === undefined ? "GET" : "POST",
+    method: options.method || (body === undefined ? "GET" : "POST"),
     headers,
     signal,
     credentials: "same-origin",
@@ -50,6 +50,9 @@ function report(controller, element, error) {
 }
 function resetNode() {
   siteLoad?.abort();
+  siteProbe?.abort();
+  el("probe-site").disabled = true;
+  el("site-result").replaceChildren();
   portCheck?.abort();
   button.disabled = false;
   el("listener").replaceChildren();
@@ -84,6 +87,7 @@ async function loadSite() {
   siteLoad?.abort();
   const controller = (siteLoad = new AbortController());
   const box = el("site");
+  el("probe-site").disabled = true;
   box.textContent = "Получение последней проверки…";
   try {
     const state = await request(
@@ -96,13 +100,17 @@ async function loadSite() {
       box.textContent = "Заглушка для ноды не настроена.";
       return;
     }
+    el("probe-site").disabled =
+      !d.domain ||
+      !state.validation?.domain_bound ||
+      (siteProbe && !siteProbe.signal.aborted);
     const v = state.validation || {},
       meta = d.metadata || {};
     const values = [
       [
         "Проверка файлов",
         meta.post_install_verification_required
-          ? "Ожидает проверки после установки"
+          ? "Установка помечена как требующая проверки"
           : meta.active_version &&
               meta.verified_active_version === meta.active_version
             ? "Подтверждена текущая версия"
@@ -132,6 +140,63 @@ async function loadSite() {
     report(controller, box, error);
   }
 }
+const siteMessages = {
+  verified: "Страница совпадает с index.html проверенной версии.",
+  different_content:
+    "Сервер отдал другую страницу. Проверьте server_name, root и версию сайта.",
+  unverified_content:
+    "Сервер ответил. Сравнение с файлом текущей версии недоступно.",
+  page_too_large: "Размер страницы превышает лимит сравнения 2 МиБ.",
+  read_error: "Не удалось дочитать ответ HTTPS.",
+  connection_error:
+    "Панель не смогла выполнить HTTPS-запрос к IP ноды. Проверьте порт 443 и доступ с панели.",
+  tls_error: "Ошибка TLS. Проверьте сертификат и домен виртуального хоста.",
+  unavailable_target:
+    "Для проверки требуются привязанный домен и публичный IP ноды.",
+};
+
+async function checkSite() {
+  siteProbe?.abort();
+  const controller = (siteProbe = new AbortController());
+  const output = el("site-result");
+  el("probe-site").disabled = true;
+  output.textContent = "Проверка HTTPS с панели…";
+  try {
+    const result = await request(
+      "/hidepanel/api/nodes/" + encodeURIComponent(node.value) + "/site-check",
+      controller.signal,
+      undefined,
+      { method: "POST", headers: { "X-HidePanel-Check": "site" } },
+    );
+    if (controller.signal.aborted) return;
+    let message = siteMessages[result.state] || "Проверка не завершена.";
+    if (result.state === "http_error") {
+      if (result.http_status === 403)
+        message =
+          "Веб-сервер запретил доступ. Проверьте журнал Nginx, права рабочего процесса на проход по каталогам и чтение index.html.";
+      else if (result.http_status === 404)
+        message =
+          "Страница не найдена. Проверьте root и наличие index.html в текущей версии.";
+      else if (result.http_status >= 300 && result.http_status < 400)
+        message =
+          "Сервер вернул перенаправление. Проверьте конечный HTTPS-виртуальный хост.";
+      else message = "Веб-сервер вернул ошибку.";
+    }
+    details(output, [
+      ["HTTPS на IP ноды", result.http_status || "Нет ответа HTTP"],
+      ["Результат", message],
+      ["Версия при проверке", result.version],
+    ]);
+  } catch (error) {
+    report(controller, output, error);
+  } finally {
+    if (siteProbe === controller && !controller.signal.aborted) {
+      siteProbe = undefined;
+      el("probe-site").disabled = false;
+    }
+  }
+}
+
 async function inspectPort(event) {
   event.preventDefault();
   portCheck?.abort();
@@ -207,7 +272,13 @@ node.onchange = () => {
   resetNode();
   if (node.value) loadSite();
 };
-el("refresh").onclick = loadSite;
+el("refresh").onclick = () => {
+  siteProbe?.abort();
+  siteProbe = undefined;
+  el("site-result").replaceChildren();
+  loadSite();
+};
+el("probe-site").onclick = checkSite;
 el("check").onsubmit = inspectPort;
 try {
   const { projects } = await request("/api/v1/projects");
