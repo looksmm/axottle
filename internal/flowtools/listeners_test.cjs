@@ -75,3 +75,17 @@ test('a lost apply response is reconciled against the request body, never the la
   for(const error of ['flow.listener_port_conflict','flow.apply_failed message access denied','HTTP 409'])
     assert.equal(lib.ambiguousApply(error),false);
 });
+test('Engine may recompile the submitted draft before committing its active version',()=>{
+  const a={flow:'f',workspace:'p',id:'preview',revision:'r',ordinary:true,previous:'v35',draft:'d'};
+  const u={id:'f',project_id:'p',active_version_id:'v36'};
+  const v={id:'v36',bundle_id:'f',compile_plan_id:'rebuilt',status:'applied',
+    normalized_model:{compile_revision:'r',source_draft_version_id:'d'}};
+  const classify=(attempt=a,unit=u,version=v)=>lib.activeRevision(attempt,unit,version,'f','p');
+  assert.equal(classify(),'recompiled');
+  for(const delta of [{ordinary:false},{previous:'v36'},{previous:undefined},{draft:'other'}])
+    assert.equal(classify({...a,...delta}),'same');
+  for(const delta of [{revision:'another'},{flow:'other'},{workspace:'other'}])
+    assert.equal(classify({...a,...delta}),'pending');
+  assert.equal(classify(a,{...u,active_version_id:'v37'}),'pending');
+  assert.equal(classify(a,u,{...v,status:'failed'}),'pending');
+});

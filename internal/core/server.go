@@ -4,8 +4,10 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/looksmm/axottle/internal/authhttp"
+	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -81,7 +83,9 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 	if time.Now().Before(s.statusUntil) {
 		return s.statusErr, s.statusDatabase
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	// This probe is shared by other requests for its entire TTL. A browser
+	// closing its own request must not publish a canceled result for everyone.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	var err error
 	database := false
@@ -229,7 +233,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Axottle core is running; the engine is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	if err, _ := s.readiness(r.Context()); err != nil {
+	err, _ := s.readiness(r.Context())
+	apply := enginebridge.IsFlowApply(request)
+	if apply && errors.Is(err, context.DeadlineExceeded) {
+		// Only the read-only identity check is retried, before dispatch.
+		select {
+		case <-time.After(time.Second):
+			err, _ = s.readiness(r.Context())
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if err != nil {
+		if apply {
+			w.Header().Set("X-Axottle-Apply-State", "not-forwarded")
+			log.Printf("flow apply not forwarded: Engine readiness: %v", err)
+		}
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 		return
 	}

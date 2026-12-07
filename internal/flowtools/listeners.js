@@ -196,17 +196,40 @@ function rememberApply(input,init) {
       if(typeof body.expected_compile_plan_id==='string'&&typeof body.expected_compile_revision==='string'){
         attempt.id=body.expected_compile_plan_id;
         attempt.revision=body.expected_compile_revision;
+        attempt.ordinary=Object.entries(body).every(([key,value])=>
+          ['expected_compile_plan_id','expected_compile_revision'].includes(key) || value===false);
       }
     }catch{}
   };
   if(typeof init?.body==='string')record(init.body);
   else if(request&&!init?.body)void request.clone().text().then(record).catch(()=>{});
+  return attempt;
+}
+async function beforeApply(a,fetcher){
+  // A new plan ID can be generated inside Apply. Record the active version
+  // before sending the POST so an old or concurrent receipt cannot confirm it.
+  try{
+    const r=await fetcher('/api/v1/connection-units/'+encodeURIComponent(a.flow),{
+      headers:{'X-Axottle-Project':a.workspace},cache:'no-store',signal:AbortSignal.timeout(2500)
+    });
+    if(!r.ok)return;
+    const u=await r.json();
+    if(u.id===a.flow && u.project_id===a.workspace && u.draft_version_id){
+      a.previous=u.active_version_id||null;
+      a.draft=u.draft_version_id;
+    }
+  }catch{}
 }
 function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
-    let warp;
-    try{warp=nativeWarpStatus(input,init);rememberApply(input,init);}catch{}
+    let warp,attempt;
+    try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
+    if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
+      const response=await original.call(this,input,init);
+      attempt.notForwarded=response.status===503 && response.headers.get('X-Axottle-Apply-State')==='not-forwarded';
+      return response;
+    });
     if(warp)return waitWarpStatus(original.bind(this),init,warp).then(reply=>{
       if(location.pathname.replace(/\/$/,'')==='/new/nodes/'+warp.node){
         const history=document.querySelector('[data-ops-kind=warp]');
@@ -222,6 +245,15 @@ function submittedVersion(a,u,v,flow,workspace){
     u?.project_id===workspace && u.id===flow && u.active_version_id===v?.id && !!v?.id &&
     v.bundle_id===flow && v.status==='applied' && v.compile_plan_id===a.id &&
     v.normalized_model?.compile_revision===a.revision;
+}
+function activeRevision(a,u,v,flow,workspace){
+  if(submittedVersion(a,u,v,flow,workspace))return a.ordinary===false && a.previous===v.id?'same':'exact';
+  if(!a?.id||!a.revision||a.flow!==flow||a.workspace!==workspace||u?.project_id!==workspace||
+     u.id!==flow||!v?.id||u.active_version_id!==v.id||v.bundle_id!==flow||v.status!=='applied'||
+     v.normalized_model?.compile_revision!==a.revision)return 'pending';
+  if(a.ordinary && a.draft && a.previous!==undefined && v.id!==a.previous &&
+     v.normalized_model.source_draft_version_id===a.draft)return 'recompiled';
+  return 'same';
 }
 function ambiguousApply(text){
   if(/flow\.[a-z_]+/i.test(text.replace(/flow\.apply_failed/gi,'')))return false;
@@ -240,6 +272,11 @@ function showApplyReceipt(dialog,flow) {
   opsMount(content,'receipt:'+flow+':'+(a?.id||'unknown')+':'+(a?.revision||'')+':'+(a?.sequence||0),box=>{
     const live=opsScope(box);
     box.setAttribute('role','status');
+    if(a?.notForwarded){
+      opsText(box,'Core не смог связаться с Engine до отправки плана. Черновик доступен. После восстановления панели можно повторить применение.');
+      opsLink(opsActions(box),'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
+      return;
+    }
     let running=false;
     const valid=()=>live()&&(!a||a===submittedApply)&&content.contains(title)&&ambiguousApply(content.querySelector('details')?.textContent||'');
     async function check(){
@@ -248,31 +285,36 @@ function showApplyReceipt(dialog,flow) {
       const transport=details?.textContent.match(/HTTP\s+(502|503|504)/i)?.[0];
       if(transport)opsText(box,'Панель получила '+transport+' при применении. Сверяем запись Engine.');
       const status=element('p','Сверяем результат с историей Flow…',diagText);box.append(status);
+      if(a?.id && transport)box.dataset.checking='true';
       try{
-        for(const delay of (a?.id?[0,2000,5000,10000,20000,30000]:[0])){
-          if(delay)await pause(delay);
+        const until=Date.now()+8.5*60*1000;
+        for(let delay=0;;delay=delay?Math.min(delay*2,30000):2000){
+          if(delay)await pause(Math.min(delay,Math.max(0,until-Date.now())));
           if(!valid())return;
           try{
             const u=await opsGet(unit);
             const v=u.active_version_id?await opsGet(unit+'/versions/'+encodeURIComponent(u.active_version_id)):null;
             if(!valid())return;
-            if(submittedVersion(a,u,v,flow,workspace)){
-              status.textContent='План уже применён · активная версия v'+v.version_number+' · '+opsDate(v.applied_at)+'.';
+            const result=activeRevision(a,u,v,flow,workspace);
+            if(result==='exact'||result==='recompiled'){
+              status.textContent=(result==='exact'?'План применён.':'Engine сохранил отправленную конфигурацию под новым ID плана.')+
+                ' Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'.';
               // Leave native technical details available for investigation.
               box.dataset.confirmed='true';
               break;
             }
             status.textContent=(v?.status==='applied'?'Активна v'+v.version_number+' от '+opsDate(v.applied_at)+'. ':'')+
-              (a?.id?'Применение отправленного плана пока не подтверждено.':'Идентификатор отправленного плана неизвестен.')+
-              (u.state?.desired?.has_unapplied_changes?' Есть изменения в черновике.':'');
+              (result==='same'?'В этой версии уже есть отправленная конфигурация. Завершение этой операции пока не подтверждено.':
+               a?.id?'Ожидаем запись отправленной конфигурации в Engine.':'Идентификатор отправленного плана неизвестен.');
           }catch{if(valid())status.textContent='Engine пока не ответил на проверку активной версии.';}
+          if(!a?.id||Date.now()>=until)break;
         }
         if(!valid())return;
         const row=opsActions(box);
         if(!box.dataset.confirmed)opsButton(row,'Сверить версию',check);
         opsLink(row,'Версии Flow','/new/connection-units/'+encodeURIComponent(flow)+'?tab=versions');
         opsLink(row,'Здоровье маршрута','/new/health#flow-'+encodeURIComponent(flow));
-      }finally{running=false;}
+      }finally{delete box.dataset.checking;running=false;}
     }
     void check();
   },true);
