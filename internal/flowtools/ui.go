@@ -25,6 +25,9 @@ var operationsScript []byte
 //go:embed warp.js
 var warpScript []byte
 
+//go:embed pointjson.js
+var pointJSONScript []byte
+
 //go:embed listeners.js
 var listenersScript []byte
 
@@ -61,6 +64,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(ipv6Script)
 		_, _ = w.Write(warpScript)
 		_, _ = w.Write(listenersScript)
+		_, _ = w.Write(pointJSONScript)
 		_, _ = w.Write(operationsScript)
 	}
 }

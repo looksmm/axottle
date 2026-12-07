@@ -93,7 +93,7 @@ func run() error {
 	if trusted != "" {
 		proxies = strings.Split(trusted, ",")
 	}
-	coreConfig := core.Config{Version: version.Current(), EngineSocket: socket, TrustedProxies: proxies}
+	coreConfig := core.Config{Version: version.Current(), EngineSocket: socket, TrustedProxies: proxies, DatabaseURL: os.Getenv("AXOTTLE_DB_URL")}
 	if socket == "" {
 		databaseURL := os.Getenv("AXOTTLE_DB_URL")
 		if databaseURL == "" {

@@ -1,0 +1,167 @@
+// Package pointjson manages the client subscription template of a published Flow host.
+package pointjson
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var uuid = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
+
+type problem struct {
+	code int
+	msg  string
+}
+
+func (e problem) Error() string       { return e.msg }
+func fail(code int, msg string) error { return problem{code, msg} }
+
+type upstream struct{ base, token string }
+
+var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func (a upstream) call(ctx context.Context, method, path string, payload, result any) error {
+	u, err := url.Parse(a.base)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || a.token == "" {
+		return fail(503, "Проверьте HTTPS-подключение Remnawave в проекте.")
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/api") + "/api" + path
+	var body []byte
+	if payload != nil {
+		if body, err = json.Marshal(payload); err != nil {
+			return err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.token)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return fail(502, "Remnawave не ответил. Обновите состояние точки перед повтором.")
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fail(502, fmt.Sprintf("Remnawave вернул HTTP %d при обращении к %s.", res.StatusCode, strings.Split(strings.TrimPrefix(path, "/"), "/")[0]))
+	}
+	if result == nil {
+		return nil
+	}
+	const max = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(res.Body, max+1))
+	if err != nil || len(raw) > max {
+		return fail(502, "Не удалось прочитать ответ Remnawave.")
+	}
+	var env struct{ Response json.RawMessage }
+	if json.Unmarshal(raw, &env) != nil || len(env.Response) == 0 || json.Unmarshal(env.Response, result) != nil {
+		return fail(502, "Неизвестный формат ответа Remnawave.")
+	}
+	return nil
+}
+
+type template struct {
+	ID       string          `json:"uuid"`
+	Name     string          `json:"name"`
+	Type     string          `json:"templateType"`
+	Document json.RawMessage `json:"templateJson,omitempty"`
+}
+type host struct {
+	ID       string `json:"uuid"`
+	Name     string `json:"remark"`
+	Template string `json:"xrayJsonTemplateUuid"`
+	Hidden   bool   `json:"isHidden"`
+}
+
+func (a upstream) templates(ctx context.Context) ([]template, error) {
+	var r struct{ Templates []template }
+	err := a.call(ctx, "GET", "/subscription-templates", nil, &r)
+	if err != nil {
+		return nil, err
+	}
+	var out []template
+	for _, t := range r.Templates {
+		if t.Type == "XRAY_JSON" && uuid.MatchString(t.ID) {
+			t.Document = nil
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fail(409, "В Remnawave нет шаблонов Xray JSON.")
+	}
+	return out, nil
+}
+func (a upstream) template(ctx context.Context, id string) (template, error) {
+	var t template
+	if !uuid.MatchString(id) {
+		return t, fail(400, "Некорректный UUID шаблона.")
+	}
+	if err := a.call(ctx, "GET", "/subscription-templates/"+id, nil, &t); err != nil {
+		return t, err
+	}
+	if t.ID != id || t.Type != "XRAY_JSON" {
+		return t, fail(409, "Выбранный шаблон не относится к Xray JSON.")
+	}
+	return t, nil
+}
+func (a upstream) host(ctx context.Context, id string) (host, error) {
+	var h host
+	if !uuid.MatchString(id) {
+		return h, fail(400, "Некорректный UUID точки.")
+	}
+	if err := a.call(ctx, "GET", "/hosts/"+id, nil, &h); err != nil {
+		return h, err
+	}
+	if h.ID != id || h.Hidden {
+		return h, fail(409, "Точка скрыта или была пересоздана. Обновите список.")
+	}
+	return h, nil
+}
+func (a upstream) bind(ctx context.Context, id, target string) error {
+	h, err := a.host(ctx, id)
+	if err != nil {
+		return err
+	}
+	if h.Template == target {
+		return nil
+	}
+	var value any
+	if target != "" {
+		if _, err = a.template(ctx, target); err != nil {
+			return err
+		}
+		value = target
+	}
+	if err = a.call(ctx, "PATCH", "/hosts", map[string]any{"uuid": id, "xrayJsonTemplateUuid": value}, nil); err != nil {
+		return err
+	}
+	h, err = a.host(ctx, id)
+	if err != nil {
+		return err
+	}
+	if h.Template != target {
+		return fail(409, "Remnawave не подтвердил привязку шаблона.")
+	}
+	return nil
+}
+func canonical(doc json.RawMessage) ([]byte, error) {
+	var v map[string]any
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	if !json.Valid(doc) || dec.Decode(&v) != nil || v == nil {
+		return nil, errors.New("Ожидается объект JSON конфигурации Xray.")
+	}
+	return json.Marshal(v)
+}
