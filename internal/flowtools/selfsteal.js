@@ -273,7 +273,10 @@ function diagnosticControls() {
   const flow=location.pathname.match(flowPath)?.[1];
   if(flow){
     const apply=[...document.querySelectorAll('main button')].find(b=>b.textContent.trim()==='Применить изменения');
-    if(apply)mountButton(apply.parentElement,'ports','Проверить порты',b=>showPorts(b,flow),apply);
+    if(apply){
+      const button=mountButton(apply.parentElement,'ports','Проверить порты',b=>showPorts(b,flow),apply);
+      transitNotice(button,flow);
+    }
   }
 }
 let diagFrame=0;

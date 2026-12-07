@@ -15,6 +15,9 @@ var script []byte
 
 //go:embed selfsteal.js
 var diagnosticsScript []byte
+
+//go:embed ipv6.js
+var ipv6Script []byte
 var Build = "dev"
 var ChannelOnly string
 
@@ -30,6 +33,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "const flowLinksEnabled = "+strconv.FormatBool(ChannelOnly != "true")+";\n")
 		_, _ = w.Write(script)
 		_, _ = w.Write(diagnosticsScript)
+		_, _ = w.Write(ipv6Script)
 	}
 }
 func Document(r *http.Request) bool {
