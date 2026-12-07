@@ -19,16 +19,17 @@ import (
 // Each policy belongs to one enrollment. Node-side readers can obtain only the
 // opt-in flag and its stable starting version, never panel or node credentials.
 type nodePolicy struct {
-	Project   string     `json:"project"`
-	Node      string     `json:"node"`
-	Enabled   bool       `json:"enabled"`
-	WarpHook  bool       `json:"warp_hook,omitempty"`
-	Installed string     `json:"installed_manager,omitempty"`
-	Reported  *time.Time `json:"reported_at,omitempty"`
-	Requested string     `json:"manager_target,omitempty"`
-	Baseline  string     `json:"baseline"`
-	Proof     string     `json:"poll_proof"`
-	Changed   time.Time  `json:"changed_at"`
+	Project     string     `json:"project"`
+	Node        string     `json:"node"`
+	Enabled     bool       `json:"enabled"`
+	RegionCheck bool       `json:"region_check,omitempty"`
+	WarpHook    bool       `json:"warp_hook,omitempty"`
+	Installed   string     `json:"installed_manager,omitempty"`
+	Reported    *time.Time `json:"reported_at,omitempty"`
+	Requested   string     `json:"manager_target,omitempty"`
+	Baseline    string     `json:"baseline"`
+	Proof       string     `json:"poll_proof"`
+	Changed     time.Time  `json:"changed_at"`
 }
 type AgentPolicies struct {
 	Dir  string
@@ -124,7 +125,9 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			}
 			now := time.Now().UTC()
 			hook := manager != "" && r.Header.Get("X-Axottle-Warp-Hook") == "1"
-			if p.Node != "" && (hook != p.WarpHook || manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
+			region := manager != "" && r.Header.Get("X-Axottle-Region-Check") == "1"
+			if p.Node != "" && (region != p.RegionCheck || hook != p.WarpHook || manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
+				p.RegionCheck = region
 				p.WarpHook = hook
 				p.Installed = manager
 				p.Reported = &now
@@ -259,7 +262,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	if !poll.At.IsZero() {
 		last = &poll.At
 	}
-	response(w, 200, map[string]any{"enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
+	response(w, 200, map[string]any{"enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "region_check": p.RegionCheck, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
 }
 
 // Retire consent when the native node or project is deleted.

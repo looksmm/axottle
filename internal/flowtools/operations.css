@@ -49,3 +49,12 @@ div:has(> [data-ops-kind="receipt"]:is([data-confirmed="true"], [data-partial="t
 .xj-edit { display: block; text-align: left; border: 0; background: transparent; padding-left: 0; }
 .xj-choices input[type="search"] { flex-basis: 100%; }
 .xj-option[hidden] { display: none; }
+
+.axo-region { gap: 10px; padding: 14px; }
+.axo-region .xj-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+.axo-region p:empty,.axo-region-results:empty { display:none; }
+.axo-region-results { overflow-x:auto; }
+.axo-region table { width:100%; border-collapse:collapse; text-align:start; font-size:12px; }
+.axo-region th,.axo-region td { text-align:start; padding:7px 10px; white-space:nowrap; border-bottom:1px solid var(--axo-border); }
+.axo-region thead th { color:var(--axo-text-muted); font-weight:500; }
+.axo-region tbody th { font-weight:550; }

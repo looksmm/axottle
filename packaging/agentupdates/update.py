@@ -21,7 +21,7 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
-MANAGER_VERSION = '2026.12.8'
+MANAGER_VERSION = '2026.12.9'
 RUNTIME = 'v1.3.23'
 RUNTIME_SHA256 = {
     'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
@@ -66,6 +66,7 @@ def download(url, hosts, state=None, proof=None):
     if proof:
         headers['X-Axottle-Update-Proof'] = proof
         headers['X-Axottle-Manager-Version'] = MANAGER_VERSION
+        if Path('/etc/systemd/system/timers.target.wants/axottle-region.timer').is_file(): headers['X-Axottle-Region-Check']='1'
         if WARP_HOOK.is_file(): headers['X-Axottle-Warp-Hook']='1'
     return build_opener(Redirect).open(Request(url,headers=headers),timeout=20)
 

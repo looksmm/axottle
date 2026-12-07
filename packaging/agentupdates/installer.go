@@ -18,6 +18,9 @@ var install string
 //go:embed update.py
 var helper string
 
+//go:embed region.py
+var regionProbe string
+
 type Package struct {
 	Version string `json:"version"`
 	Tag     string `json:"tag"`
@@ -37,7 +40,7 @@ var Release = func() Package {
 
 func Script() string {
 	var script = "#!/bin/sh\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n"
-	for _, f := range []struct{ name, content string }{{"release.pub", fork.PublicKey}, {"update.py", helper}, {"install.sh", install}} {
+	for _, f := range []struct{ name, content string }{{"release.pub", fork.PublicKey}, {"update.py", helper}, {"region.py", regionProbe}, {"install.sh", install}} {
 		script += fmt.Sprintf("cat >\"$work/%s\" <<'AXOTTLE_LOCAL_PAYLOAD'\n%s\nAXOTTLE_LOCAL_PAYLOAD\n", f.name, strings.TrimSuffix(f.content, "\n"))
 	}
 	return script + "sh \"$work/install.sh\"\n"
