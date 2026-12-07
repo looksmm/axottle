@@ -36,6 +36,14 @@ with tarfile.open(archive, "w:gz") as target:
     for name in ("install.sh", "channel.py", "start.sh", "upgrade.sh"):
         target.add(Path(__file__).with_name(name), arcname=name)
 manifest["bootstrap_sha256"]=hashlib.sha256(archive.read_bytes()).hexdigest()
+agent_dir=Path(__file__).resolve().parents[1]/"agentupdates"
+agent_release=json.loads((agent_dir/"release.json").read_text())
+agent=(agent_dir/"update.py").read_bytes()
+if ("MANAGER_VERSION = '"+agent_release["version"]+"'").encode() not in agent.splitlines() or ("RUNTIME = '"+agent_release["runtime"]+"'").encode() not in agent.splitlines():
+    raise ValueError("node package metadata does not match the manager")
+installer=subprocess.check_output(["go","run","./cmd/axottle-agent-package"])
+manifest["agent_manager"]=dict(**agent_release, sha256=hashlib.sha256(agent).hexdigest(),
+                               installer_sha256=hashlib.sha256(installer).hexdigest())
 raw=(json.dumps(manifest,sort_keys=True)+"\n").encode()
 pem=keyring.get_password("looksmm/axottle release signing","stable-v1")
 key=serialization.load_pem_private_key(pem.encode(),password=None)
@@ -44,3 +52,8 @@ if key.public_key().public_bytes(serialization.Encoding.PEM,serialization.Public
     raise ValueError("release key does not match pinned public key")
 (args.output/"fork-manifest.json").write_bytes(raw)
 (args.output/"fork-manifest.sig").write_bytes(key.sign(raw,padding.PKCS1v15(),hashes.SHA256()))
+
+if agent_release["tag"] == "flow-"+str(args.sequence):
+    (args.output/"looksmm-agent-manager.py").write_bytes(agent)
+    (args.output/"looksmm-agent-manager.py.sig").write_bytes(key.sign(agent,padding.PKCS1v15(),hashes.SHA256()))
+    (args.output/"looksmm-agent-install.sh").write_bytes(installer)

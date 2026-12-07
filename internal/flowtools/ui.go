@@ -25,6 +25,21 @@ var operationsScript []byte
 //go:embed listeners.js
 var listenersScript []byte
 
+//go:embed operations.css
+var stylesheet []byte
+
+func Styles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.WriteHeader(405)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	if r.Method == "GET" {
+		_, _ = w.Write(stylesheet)
+	}
+}
+
 var Build = "dev"
 var ChannelOnly string
 
@@ -73,7 +88,7 @@ func Inject(resp *http.Response) error {
 	_ = body.Close()
 	i := bytes.LastIndex(prefix, []byte("</body>"))
 	if i >= 0 {
-		marker := []byte(`<script type="module" src="/axottle-assets/flow-tools.js"></script>`)
+		marker := []byte(`<link rel="stylesheet" href="/axottle-assets/operations.css"><script type="module" src="/axottle-assets/flow-tools.js"></script>`)
 		prefix = bytes.Join([][]byte{prefix[:i], marker, prefix[i:]}, nil)
 		for _, key := range []string{"ETag", "Last-Modified", "Content-MD5", "Accept-Ranges", "Digest"} {
 			resp.Header.Del(key)

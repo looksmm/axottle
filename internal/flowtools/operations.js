@@ -205,85 +205,78 @@ function opsMayUpdate(agent,release,jobs) {
 }
 const opsJobLabels={pending:'в очереди',in_progress:'устанавливается',succeeded:'установка завершена',failed:'ошибка',skipped:'пропущено',rolled_back:'выполнен откат',cancelled:'отменено',canceled:'отменено'};
 function opsAgentPanel(box,node) {
-  const path='nodes/'+encodeURIComponent(node)+'/agent',live=opsScope(box);
-  const title=element('strong','Обновления агента'),summary=element('p','Получаем версию агента…',diagText);
-  summary.setAttribute('role','status');box.append(title,summary);
-  const jobsLine=element('p','',diagText);box.append(jobsLine);
-  const actions=opsActions(box),policy=element('div','','grid gap-1');box.append(policy);
-  let gen=0,timer,pendingVersion='',pendingAt=0,saving=false,last;
-  async function read(){
-    const [n,r,j]=await Promise.all([opsGet(path),opsGet('agent/releases/latest'),opsGet(path+'/update-jobs?limit=10')]);
-    if(n.agent && n.agent.node_id!==node)throw Error('Карточка ноды изменилась.');
-    return {agent:n.agent,release:r,jobs:j.jobs===null?[]:j.jobs};
-  }
-  async function show(refresh=false) {
-    const seq=++gen;clearTimeout(timer);actions.replaceChildren();summary.textContent='Получаем версии…';
+  const path='flow-tools/agent-policy/'+encodeURIComponent(node),live=opsScope(box);
+  const title=element('strong','Обновление агента · looksmm/axottle');
+  const body=element('div','','grid gap-2');body.setAttribute('role','status');
+  box.append(title,body);
+  let generation=0,timer;
+  async function show(){
+    const seq=++generation;
+    clearTimeout(timer);
     try{
-      if(refresh)await opsWrite('agent/releases/refresh','POST',{});
-      const data=await read();
-      if(!live()||seq!==gen)return;
-      last=data;
-      const {agent,release,jobs}=data,reason=opsMayUpdate(agent,release,jobs);
-      summary.textContent='На ноде '+(agent?.agent_version||'—')+' · доступна '+(release?.version||'—')+' · '+(reason||'Доступно обновление.');
-      const job=jobs?.[0];
-      jobsLine.textContent=job?'Последнее задание · '+job.target_version+' · '+(opsJobLabels[job.status]||job.status)+' · '+opsDate(job.updated_at):'';
-      if(pendingVersion){
-        if(agent?.status==='online'&&agent.agent_version===pendingVersion){jobsLine.textContent='Агент вышел на связь с версией '+pendingVersion+'.';pendingVersion='';}
-        else if(job?.target_version===pendingVersion&&['failed','rolled_back','skipped','cancelled','canceled'].includes(job.status))pendingVersion='';
-        else if(Date.now()-pendingAt>900000){jobsLine.textContent+=' Агент пока не подтвердил установку. Проверьте очередь и связь с нодой.';pendingVersion='';}
-        else jobsLine.textContent+=' Ожидаем подтверждение версии от ноды.';
+      const p=await opsGet(path);
+      if(!live()||seq!==generation)return;
+      const pkg=p.package,next=opsVersion(pkg?.version),installed=opsVersion(p.installed_manager);
+      if(!next||!/^flow-[1-9]\d*$/.test(pkg.tag)||!/^\d{4}-\d{2}-\d{2}$/.test(pkg.release_date))throw Error('Панель не подтвердила релиз форка.');
+      const openSections=[...body.querySelectorAll('details')].filter(d=>d.open).map(d=>d.firstElementChild?.textContent);
+      body.replaceChildren();
+      const fresh=p.last_poll&&Date.now()-Date.parse(p.last_poll)<35*60000;
+      const last=p.last_poll?' · связь '+opsDate(p.last_poll):'';
+      const compare=installed?next.findIndex((v,i)=>v!==installed[i]):-1;
+      const newer=installed&&compare>=0&&next[compare]>installed[compare];
+      opsText(body,'Пакет управления на ноде · '+(installed?p.installed_manager+last:'установка не подтверждена'));
+      const date=pkg.release_date.split('-').reverse().join('.');
+      opsText(body,'Релиз форка · '+pkg.version+' от '+date+(installed&&compare===-1&&fresh?' · актуален':''));
+      opsText(body,'Базовый Axottle Agent · '+(p.runtime_version||'версия неизвестна'));
+      const actions=opsActions(body);
+      opsButton(actions,'Проверить обновления',show);
+      opsLink(actions,'Релиз на GitHub','https://github.com/looksmm/axottle/releases/tag/'+pkg.tag);
+      if(installed&&fresh&&newer){
+        if(p.manager_target===pkg.version)opsText(body,'Обновление заказано для этой ноды. Ожидаем подтверждения версии.');
+        else opsButton(actions,'Установить '+pkg.version,async()=>{
+          await opsWrite(path,'PUT',{agent:p.agent,manager_target:pkg.version,installed_manager:p.installed_manager});
+          if(live())await show();
+        });
       }
-      opsButton(actions,'Проверить обновления',()=>show(true));
-      if(!reason&&!pendingVersion)opsButton(actions,'Установить '+release.version,async()=>{
-        if(saving||!live())return;
-        saving=true;const wanted=last.release.version;
-        try{
-          const again=await read();if(!live())return;
-          if(again.release.version!==wanted||opsMayUpdate(again.agent,again.release,again.jobs)){await show();return;}
-          pendingVersion=wanted;pendingAt=Date.now();
-          await opsWrite(path+'/update','POST',{version:wanted,force_downgrade:false});
-        }catch(e){if(e.status>=400&&e.status<500)pendingVersion='';if(live())opsText(box,e.message+' Проверьте очередь перед повторной установкой.');}
-        finally{saving=false;if(live())await show();}
+      if(!installed){
+        const d=element('details'),label=element('summary','Установить пакет форка на эту ноду',diagStyle);d.append(label);body.append(d);
+        opsText(d,'Один раз выполните в консоли выбранной ноды от root. После установки нода сообщит версию панели.');
+        if(!/^[a-f0-9]{64}$/.test(p.installer_sha256))throw Error('Нет контрольной суммы установщика.');
+        const command="(set -eu; f=$(mktemp); trap 'rm -f -- \"$f\"' EXIT; curl -fsSLo \"$f\" "+location.origin+"/install/axottle-agent-schedule.sh; printf '%s  %s\\n' "+p.installer_sha256+" \"$f\" | sha256sum -c -; sh \"$f\")";
+        d.append(element('code',command,'break-all text-[12px]'));
+        opsButton(d,'Скопировать команду',async b=>{await navigator.clipboard.writeText(command);b.textContent='Скопировано';});
+      }
+      opsButton(actions,p.enabled?'Выключить автообновления':'Включить автообновления',async()=>{
+        await opsWrite(path,'PUT',{agent:p.agent,expected:p.enabled,enabled:!p.enabled});
+        if(live())await show();
       });
-      if(pendingVersion || (job && !['failed','succeeded','rolled_back','skipped','cancelled','canceled'].includes(job.status)))
-        timer=setTimeout(()=>{if(live())void show();},10000);
-    }catch(e){if(live()&&seq===gen){summary.textContent=e.message;opsButton(actions,'Повторить проверку',()=>show());}}
+      const states={busy:'агент занят',restored:'восстановлена предыдущая версия',failed:'ошибка установки',disk_space:'недостаточно места',integrity:'не совпала контрольная сумма',previous_failure:'предыдущая установка не удалась',unverified_local:'версия бинарника не подтверждена',network_error:'ошибка связи с источником обновлений',manager_staged:'обновление установлено, ждём запуска новой версии'};
+      opsText(body,'Автообновления '+(p.enabled?'включены':'выключены')+' для этой ноды.'+(p.enabled&&!installed?' Для запуска нужен пакет форка.':'')+(states[p.helper_state]?' '+states[p.helper_state]+'.':''));
+      if(p.runtime_version&&p.runtime_version!==pkg.runtime){
+        const target=pkg.runtime,base='nodes/'+encodeURIComponent(node)+'/agent';
+        const d=element('details');d.append(element('summary','Базовый агент · версия форка '+target,diagStyle));body.append(d);
+        const runtime=async()=>{
+          const [a,r,j]=await Promise.all([opsGet(base),opsGet('agent/releases/latest'),opsGet(base+'/update-jobs?limit=10')]);
+          if(a.agent?.node_id!==node||r.version!==target)return 'Для выбранной версии базового агента требуется проверка совместимости.';
+          return opsMayUpdate(a.agent,r,j.jobs===null?[]:j.jobs);
+        };
+        opsButton(d,'Проверить базовый агент',async b=>{
+          const reason=await runtime();if(!live()||!b.isConnected)return;
+          if(reason){opsText(d,reason);return;}
+          b.remove();opsButton(d,'Установить базовый агент '+target,async()=>{
+            const changed=await runtime();if(changed)throw Error(changed);
+            if(!live())return;
+            await opsWrite(base+'/update','POST',{version:target,force_downgrade:false});
+            if(live())await show();
+          });
+        });
+      }
+      for(const d of body.querySelectorAll('details'))d.open=openSections.includes(d.firstElementChild?.textContent);
+      box.dataset.packageReady='true';
+      timer=setTimeout(()=>{if(live())void show();},60000);
+    }catch(e){if(live()&&seq===generation){body.replaceChildren();opsText(body,e.message);opsButton(body,'Повторить проверку',show);}}
   }
-  void show();
-  void opsAutoPolicy(policy,node);
-}
-const opsPolicyWatch=new WeakMap();
-async function opsAutoPolicy(box,node) {
-  const current=opsScope(box),path='flow-tools/agent-policy/'+encodeURIComponent(node);
-  const old=opsPolicyWatch.get(box);clearTimeout(old?.timer);
-  const request={};opsPolicyWatch.set(box,request);
-  const live=()=>current()&&request===opsPolicyWatch.get(box);
-  box.replaceChildren();
-  try{
-    const p=await opsGet(path);
-    if(!live())return;
-    if(typeof p.enabled!=='boolean')throw Error('Нет данных о расписании этой ноды.');
-    const row=opsActions(box);
-    opsButton(row,p.enabled?'Выключить автообновления':'Включить автообновления',async()=>{
-      await opsWrite(path,'PUT',{agent:p.agent,expected:p.enabled,enabled:!p.enabled});
-      if(live())await opsAutoPolicy(box,node);
-    });
-    opsButton(row,'Статус расписания',()=>opsAutoPolicy(box,node));
-    const states={current:'установлена актуальная версия',disabled:'автообновления выключены',checking:'идёт проверка',busy:'агент занят',updated:'новый процесс агента прошёл проверку запуска',restored:'восстановлена предыдущая версия',failed:'ошибка установки, откройте журнал axottle-agent-schedule.service',disk_space:'освободите место на диске ноды для загрузки релиза',integrity:'контрольная сумма загрузки не совпала, скачивание будет повторено',previous_failure:'этот релиз уже не прошёл проверку запуска, предыдущий бинарник сохранён',unverified_local:'версия установленного бинарника не подтверждена, проверьте агент во вкладке «Установка»',network_error:'проверьте HTTPS с ноды до GitHub и панели'};
-    const fresh=p.last_poll && Date.now()-Date.parse(p.last_poll)<35*60000;
-    let message='Автообновления этой ноды '+(p.enabled?'включены.':'выключены.');
-    if(p.last_poll)message+=' Последний опрос '+opsDate(p.last_poll)+' · '+(states[p.helper_state]||'получен ответ')+'.';
-    if(p.enabled&&(!fresh || Date.parse(p.last_poll)<Date.parse(p.changed_at)))message+=' Ждём подтверждения от планировщика. Интервал проверки 15 минут.';
-    opsText(box,message);
-    if(p.enabled||!fresh)request.timer=setTimeout(()=>{if(live())void opsAutoPolicy(box,node);},60000);
-    if(!fresh){
-      const instructions=element('details'),label=element('summary','Подключить планировщик на ранее установленной ноде',diagStyle);instructions.append(label);box.append(instructions);
-      opsText(instructions,'Выполните один раз в консоли этой ноды от root. Команда устанавливает таймер и проверяет его запуск.');
-      const command='curl -fsSLo /root/axottle-agent-schedule.sh '+location.origin+'/install/axottle-agent-schedule.sh && sh /root/axottle-agent-schedule.sh';
-      instructions.append(element('code',command,'break-all text-[12px]'));
-      opsButton(instructions,'Скопировать команду',async b=>{await navigator.clipboard.writeText(command);b.textContent='Скопировано';});
-    }
-  }catch(e){if(live()){opsText(box,e.message);opsButton(box,'Проверить расписание',()=>opsAutoPolicy(box,node));}}
+  opsText(body,'Получаем версии…');void show();
 }
 function opsMount(parent,key,init,first=false) {
   if(!parent||!project())return;
@@ -329,10 +322,17 @@ function opsControls(){
   const node=url.match(/^\/new\/nodes\/([\w-]+)\/?$/)?.[1];
   const tab=document.querySelector('main [role=tab][aria-selected=true]');
   const container=tab?.closest('[role=tablist]')?.parentElement?.nextElementSibling;
-  if(node&&tab?.textContent.trim()==='Установка'&&container){
+  const tabName=tab?.textContent.trim();
+  if(node&&container&&tabName==='Агент'){
+    const native=[...container.querySelectorAll('div[class*="rounded-"]')].find(card=>
+      card.firstElementChild?.textContent.trim().startsWith('Обновление агента')&&
+      card.textContent.includes('Управление версией Axottle Agent'));
+    if(native){native.dataset.forkAgentCard='';opsMount(native,'agent:'+node,box=>opsAgentPanel(box,node));}
+  }else if(node&&tabName==='Установка'&&container){
     opsMount(container,'agent:'+node,box=>opsAgentPanel(box,node),true);
   }else document.querySelector('[data-ops-kind=agent]')?.remove();
 }
+watchNativeApply();
 let opsFrame=0;
 function opsSchedule(){
   if(!opsFrame)opsFrame=requestAnimationFrame(()=>{opsFrame=0;opsControls();});

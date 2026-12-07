@@ -160,6 +160,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		agentupdates.Serve(w, r)
 		return
 	}
+	if r.URL.Path == "/axottle-assets/operations.css" {
+		flowtools.Styles(w, r)
+		return
+	}
 	if r.URL.Path == "/axottle-assets/flow-tools.js" {
 		flowtools.Script(w, r)
 		return

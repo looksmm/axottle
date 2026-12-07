@@ -2,8 +2,14 @@
 package agentupdates
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
+
+	"github.com/looksmm/axottle/packaging/fork"
 )
 
 //go:embed install.sh
@@ -12,9 +18,33 @@ var install string
 //go:embed update.py
 var helper string
 
-func Script() string {
-	return "#!/bin/sh\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\ncat >\"$work/update.py\" <<'AXOTTLE_LOCAL_AGENT_PY'\n" + helper + "\nAXOTTLE_LOCAL_AGENT_PY\ncat >\"$work/install.sh\" <<'AXOTTLE_LOCAL_AGENT_SH'\n" + install + "\nAXOTTLE_LOCAL_AGENT_SH\nsh \"$work/install.sh\"\n"
+type Package struct {
+	Version string `json:"version"`
+	Tag     string `json:"tag"`
+	Date    string `json:"release_date"`
+	Runtime string `json:"runtime"`
 }
+
+//go:embed release.json
+var metadata []byte
+var Release = func() Package {
+	var r Package
+	if err := json.Unmarshal(metadata, &r); err != nil {
+		panic(err)
+	}
+	return r
+}()
+
+func Script() string {
+	var script = "#!/bin/sh\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n"
+	for _, f := range []struct{ name, content string }{{"release.pub", fork.PublicKey}, {"update.py", helper}, {"install.sh", install}} {
+		script += fmt.Sprintf("cat >\"$work/%s\" <<'AXOTTLE_LOCAL_PAYLOAD'\n%s\nAXOTTLE_LOCAL_PAYLOAD\n", f.name, strings.TrimSuffix(f.content, "\n"))
+	}
+	return script + "sh \"$work/install.sh\"\n"
+}
+
+var InstallerSHA = fmt.Sprintf("%x", sha256.Sum256([]byte(Script())))
+
 func Serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		w.Header().Set("Allow", "GET, HEAD")

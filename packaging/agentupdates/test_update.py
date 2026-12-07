@@ -73,3 +73,47 @@ class Schedule(unittest.TestCase):
         with patch.object(u,'document',side_effect=[{'enabled':True,'baseline':self.current},{'enabled':False}]):
             u.run()
         self.assertEqual(self.calls,[])
+
+
+class ManagerPackage(unittest.TestCase):
+    def test_default_runtime_is_pinned_by_the_fork(self):
+        arch='amd64'
+        link='https://github.com/'+u.REPO+'/releases/download/'+u.RUNTIME+'/axottle-agent-linux-'+arch
+        artifact={'name':'axottle-agent-linux-'+arch,'browser_download_url':link,
+                  'digest':'sha256:'+u.RUNTIME_SHA256[arch],'size':123456}
+        released={'tag_name':u.RUNTIME,'prerelease':False,'draft':False,'assets':[artifact]}
+        with patch.object(u,'ARCH',arch),patch.object(u,'document',return_value=released) as fetch:
+            self.assertEqual(u.release(None)[1],u.RUNTIME_SHA256[arch])
+            fetch.assert_called_once_with(u.API+'tags/'+u.RUNTIME,u.GITHUB)
+            artifact['digest']='sha256:'+'1'*64
+            with self.assertRaises(u.ScheduleError):u.release(None)
+
+    def test_requires_fork_signature_version_and_current_node_consent(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            script=root/'update.py'
+            script.write_bytes(b'old')
+            target='2026.12.8'
+            policy={'manager_target':target,'manager_tag':'flow-12'}
+            key=root/'test.key'
+            pub=root/'test.pub'
+            subprocess.run(['openssl','genrsa','-out',str(key),'2048'],check=True,capture_output=True)
+            subprocess.run(['openssl','rsa','-in',str(key),'-pubout','-out',str(pub)],check=True,capture_output=True)
+            candidate=b"MANAGER_VERSION = '2026.12.8'\n"
+            signature=subprocess.run(['openssl','dgst','-sha256','-sign',str(key)],input=candidate,check=True,capture_output=True).stdout
+            payload={'body':candidate}
+            def fetch(url,hosts):
+                return io.BytesIO(signature if url.endswith('.sig') else payload['body'])
+            with patch.object(u,'__file__',str(script)),patch.object(u,'PUBLIC_KEY',str(pub)),patch.object(u,'download',fetch),patch.object(u,'identity',return_value=('url',{},'proof')):
+                payload['body']+=b'# modified'
+                with self.assertRaises(subprocess.CalledProcessError):u.update_manager(policy)
+                self.assertEqual(script.read_bytes(),b'old')
+                payload['body']=candidate
+                with self.assertRaises(ValueError):u.update_manager({**policy,'manager_target':'2026.12.9'})
+                with patch.object(u,'document',return_value={}):
+                    self.assertFalse(u.update_manager(policy))
+                self.assertEqual(script.read_bytes(),b'old')
+                with patch.object(u,'document',return_value=policy):
+                    self.assertTrue(u.update_manager(policy))
+                self.assertEqual(script.read_bytes(),candidate)
