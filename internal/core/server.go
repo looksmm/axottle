@@ -21,6 +21,7 @@ import (
 	"github.com/looksmm/axottle/internal/enginebridge"
 	"github.com/looksmm/axottle/internal/flowtools"
 	"github.com/looksmm/axottle/internal/nodediag"
+	"github.com/looksmm/axottle/internal/pointjson"
 	"github.com/looksmm/axottle/packaging/agentupdates"
 	"github.com/looksmm/axottle/packaging/siterecovery"
 )
@@ -28,6 +29,7 @@ import (
 type Config struct {
 	Version        string
 	EngineSocket   string
+	DatabaseURL    string
 	TrustedProxies []string
 	Application    http.Handler
 	Readiness      func(context.Context) error
@@ -43,6 +45,7 @@ type Server struct {
 	statusErr      error
 	statusDatabase bool
 	agentPolicies  flowtools.AgentPolicies
+	pointJSON      *pointjson.Service
 }
 
 func New(cfg Config) (*Server, error) {
@@ -66,11 +69,17 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		s.engine, s.proxy = client, client.Proxy()
+		s.pointJSON, err = pointjson.New(cfg.DatabaseURL)
+		if err != nil {
+			client.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
 func (s *Server) Close() {
+	s.pointJSON.Close()
 	if s.engine != nil {
 		s.engine.Close()
 	}
@@ -180,6 +189,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/xray-json/") {
+			flowtools.PointJSON(w, request, s.engine.ReadJSON, s.pointJSON)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/links/") {
 			flowtools.Link(w, request, s.engine.ReadJSON)
 			return
