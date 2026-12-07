@@ -29,7 +29,7 @@ func Script(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func Document(r *http.Request) bool {
-	return r.Method == "GET" && strings.Contains(r.Header.Get("Accept"), "text/html") && r.Header.Get("RSC") == "" && r.Header.Get("Range") == "" && (r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/new/") || r.URL.Path == "/new")
+	return r.Method == "GET" && strings.Contains(r.Header.Get("Accept"), "text/html") && r.Header.Get("RSC") == "" && r.Header.Get("Range") == "" && (r.URL.Path == "/" || r.URL.Path == "/login" || r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/new/") || r.URL.Path == "/new")
 }
 func Inject(resp *http.Response) error {
 	typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))

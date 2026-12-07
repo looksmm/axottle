@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import keyring
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -20,7 +21,7 @@ args.output.mkdir(exist_ok=True,parents=True)
 base="v2.0.5"
 rev=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
 manifest=dict(repository="looksmm/axottle",sequence=args.sequence,base=base,commit=rev)
-package="github.com/axottle/axottle/internal/"
+package="github.com/looksmm/axottle/internal/"
 for arch in ("amd64","arm64"):
     name="axottle-core-linux-"+arch
     binary=args.output/name
@@ -30,6 +31,11 @@ for arch in ("amd64","arm64"):
     subprocess.run(["go","build","-mod=readonly","-trimpath","-ldflags",flags,"-o",str(binary),"./cmd/axottle-core"],
                    env={**os.environ,"CGO_ENABLED":"0","GOOS":"linux","GOARCH":arch},check=True)
     manifest["linux-"+arch]=hashlib.sha256(binary.read_bytes()).hexdigest()
+archive=args.output/"fork-bootstrap.tar.gz"
+with tarfile.open(archive, "w:gz") as target:
+    for name in ("install.sh", "channel.py", "start.sh", "upgrade.sh"):
+        target.add(Path(__file__).with_name(name), arcname=name)
+manifest["bootstrap_sha256"]=hashlib.sha256(archive.read_bytes()).hexdigest()
 raw=(json.dumps(manifest,sort_keys=True)+"\n").encode()
 pem=keyring.get_password("looksmm/axottle release signing","stable-v1")
 key=serialization.load_pem_private_key(pem.encode(),password=None)

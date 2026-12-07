@@ -1,6 +1,6 @@
 #!/usr/bin/python3
-"""Root-owned updater for the signed Core of looksmm/axottle. Engine is managed upstream."""
-import contextlib
+"""Root-owned updater for the signed Core of looksmm/axottle. The installed Engine is a pinned dependency."""
+import stat
 import fcntl
 import hashlib
 import json
@@ -20,7 +20,18 @@ TRIGGER = Path("/run/axottle-fork/request")
 BASE = "v2.0.5"
 RELEASES = "https://github.com/looksmm/axottle/releases"
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
-ADDRESS = "http://127.0.0.1:8080"
+
+def local_address():
+    env_file = Path("/etc/axottle/axottle.env")
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            if line.startswith("AXOTTLE_PORT="):
+                port = line.partition("=")[2].strip().strip(chr(34) + chr(39))
+                if port.isdecimal() and 0 < int(port) <= 65535:
+                    return "http://127.0.0.1:" + port
+    return "http://127.0.0.1:8080"
+
+ADDRESS = local_address()
 
 def atomic(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
@@ -97,11 +108,32 @@ def finish(number,previous):
         state(number,"current")
     (STATE/"transaction.json").unlink()
 
+def requested_build():
+    try:
+        fd = os.open(TRIGGER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None  # An explicit administrator CLI apply targets latest.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("invalid update request")
+        data = os.read(fd, 16)
+        if not data:
+            return None  # Compatibility with the build 1/2 button.
+        if not re.fullmatch(rb"[1-9][0-9]{0,5}", data):
+            raise ValueError("invalid target build")
+        return int(data)
+    finally:
+        os.close(fd)
+
 def main(action):
     with (STATE/"lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        requested = None
         if action=="apply":
-            TRIGGER.unlink(missing_ok=True)
+            try:
+                requested = requested_build()
+            finally:
+                TRIGGER.unlink(missing_ok=True)
         tx=STATE/"transaction.json"
         if tx.exists():
             rec=json.loads(tx.read_bytes())
@@ -117,6 +149,9 @@ def main(action):
                 raise
             if number<=current:
                 state(current,"current")
+                return
+            if requested is not None and requested != number:
+                state(number, "available")
                 return
             if action=="check":
                 state(number,"available");return

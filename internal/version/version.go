@@ -3,7 +3,7 @@
 //
 // Version is injected at build time via -ldflags:
 //
-//	go build -ldflags="-X github.com/axottle/axottle/internal/version.Version=v1.2.3" \
+//	go build -ldflags="-X github.com/looksmm/axottle/internal/version.Version=v1.2.3" \
 //	    -o axottle ./cmd/control
 //
 // When unset (e.g. `go run` / dev builds) it stays "dev", which is also the

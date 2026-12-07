@@ -95,55 +95,29 @@ function addEdgeAction(menu){
   action.style.color='var(--axo-text)';action.type='button';action.dataset.flowToolsAction=edge;action.setAttribute('aria-expanded','false');
   action.onclick=e=>{e.stopPropagation();openProbe(menu,action,flow,edge);};native.at(-1).before(action);
 }
+// Engine chrome includes a static project link. Only canonical repository home
+// links are changed; third-party links and links to specific issues stay intact.
+function repositoryLink(link){
+  if(link.origin!=='https://github.com'||link.pathname.replace(/\/$/,'').toLowerCase()!=='/axottle/axottle')return;
+  if(link.closest('article,[contenteditable=true],.prose'))return;
+  link.href='https://github.com/looksmm/axottle';
+  for(const node of link.childNodes){
+    if(node.nodeType===Node.TEXT_NODE&&node.textContent.trim().toLowerCase()==='axottle/axottle')node.textContent='looksmm/axottle';
+  }
+}
 function visit(root){
   if(!(root instanceof Element))return;
   if(root.matches('.axo-edge-menu'))addEdgeAction(root);
   root.querySelectorAll('.axo-edge-menu').forEach(addEdgeAction);
-  if(location.pathname.startsWith('/new/settings')) queueUpdates();
+  if(root.matches('a[href]')) repositoryLink(root);
+  root.querySelectorAll('a[href]').forEach(repositoryLink);
 }
-const observer=new MutationObserver(records=>{for(const r of records)for(const n of r.addedNodes)visit(n)});
-
-
-let updatesQueued;
-function queueUpdates(){
-  if(updatesQueued)return;
-  updatesQueued=true;
-  queueMicrotask(()=>{updatesQueued=false;mountUpdates();});
-}
-function mountUpdates(){
-  const native=[...document.querySelectorAll('main button')].find(e=>/^(Проверить обновления|Check (for )?updates)$/i.test(e.textContent.trim()));
-  if(!native)return;
-  const header=native.parentElement?.parentElement;
-  if(!header||header.parentElement.querySelector('[data-fork-update]'))return;
-  const row=element('div','','flex items-center justify-between gap-4 mb-4');
-  row.dataset.forkUpdate='';
-  const desc=element('span','','text-[13px] text-[var(--axo-text-muted)]');
-  desc.setAttribute('role','status');
-  const btn=element('button','Обновить',native.className);btn.type='button';btn.hidden=true;
-  row.append(desc,btn);header.after(row);
-  const channel='/api/v1/flow-tools/update';
-  async function refresh(){
-    const s=await api(channel);
-    if(!row.isConnected)return s;
-    desc.textContent='looksmm/axottle · сборка '+s.installed+({
-      available:' → '+s.latest,updating:' · обновляется',failed:' · обновление не удалось',offline:' · GitHub недоступен',rolled_back:' · выполнен откат'
-    }[s.status]||'');
-    btn.hidden=s.status!=='available';return s;
+const observer=new MutationObserver(records=>{
+  for(const record of records){
+    if(record.type==='attributes'&&record.target.matches('a[href]'))repositoryLink(record.target);
+    for(const node of record.addedNodes)visit(node);
   }
-  refresh().catch(()=>{row.hidden=true;});
-  btn.onclick=async()=>{
-    btn.disabled=true;
-    try{
-      const before=await refresh();await api(channel,{});
-      desc.textContent='Устанавливается сборка '+before.latest+'…';
-      for(let i=0;i<60&&row.isConnected;i++){
-        await new Promise(resolve=>setTimeout(resolve,2000));
-        let s;try{s=await refresh();}catch{continue;}
-        if(String(s.installed)===String(before.latest)){location.reload();return;}
-        if(['failed','rolled_back'].includes(s.status))return;
-      }
-    }catch(e){desc.textContent=e.message;}finally{btn.disabled=false;}
-  };
-}
+});
 
-observer.observe(document.body,{childList:true,subtree:true});visit(document.body);
+
+observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href']});visit(document.body);

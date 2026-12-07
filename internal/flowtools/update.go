@@ -1,9 +1,8 @@
 package flowtools
 
 import (
-	"encoding/json"
 	"net/http"
-	"os"
+
 	"slices"
 )
 
@@ -35,13 +34,8 @@ func Update(w http.ResponseWriter, r *http.Request, read Reader) {
 		w.WriteHeader(403)
 		return
 	}
-	var state struct {
-		Latest int    `json:"latest"`
-		Status string `json:"status"`
-		Base   string `json:"base"`
-	}
-	data, err := os.ReadFile("/var/lib/axottle-fork/status.json")
-	if err != nil || json.Unmarshal(data, &state) != nil {
+	state, err := diskState()
+	if err != nil {
 		w.WriteHeader(503)
 		return
 	}
@@ -53,15 +47,9 @@ func Update(w http.ResponseWriter, r *http.Request, read Reader) {
 		response(w, 409, map[string]string{"error": "no_update"})
 		return
 	}
-	f, err := os.OpenFile("/run/axottle-fork/request", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if os.IsExist(err) {
-		response(w, 202, map[string]string{"status": "queued"})
-		return
-	}
-	if err != nil {
+	if queueUpdate(state.Latest) != nil {
 		w.WriteHeader(503)
 		return
 	}
-	_ = f.Close()
 	response(w, 202, map[string]string{"status": "queued"})
 }

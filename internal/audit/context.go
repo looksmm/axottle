@@ -3,7 +3,7 @@ package audit
 import (
 	"context"
 
-	"github.com/axottle/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 // Category values for the panel's three-way split of the audit journal.

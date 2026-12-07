@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/axottle/axottle/internal/db"
-	"github.com/axottle/axottle/internal/projects"
+	"github.com/looksmm/axottle/internal/db"
+	"github.com/looksmm/axottle/internal/projects"
 )
 
 // Entry is one audit-journal record. The first six fields are the original

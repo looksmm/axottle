@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/axottle/axottle/internal/audit"
-	"github.com/axottle/axottle/internal/auth"
-	"github.com/axottle/axottle/internal/authhttp"
-	"github.com/axottle/axottle/internal/projects"
+	"github.com/looksmm/axottle/internal/audit"
+	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/authhttp"
+	"github.com/looksmm/axottle/internal/projects"
 )
 
 // A project-scoped account manager must select one of their own projects.

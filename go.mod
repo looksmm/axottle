@@ -1,4 +1,4 @@
-module github.com/axottle/axottle
+module github.com/looksmm/axottle
 
 go 1.26.10
 
