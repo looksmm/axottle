@@ -49,6 +49,18 @@ function portMismatch(row,t,errorText) {
 function sameListener(a,b) {
   return a.id===b.id&&a.node===b.node&&a.tag===b.tag&&a.port===b.port&&portIP(a.listen)===portIP(b.listen);
 }
+function conflictingTransitDraft(plan,rows) {
+  const found=[];
+  for(const issue of plan.issues||[]){
+    if(issue.params?.lint_code!=='NODE_LISTENER_CONFLICT')continue;
+    const row=rows.find(r=>r.id===issue.block_id);
+    if(!row)continue;
+    const peer=rows.find(r=>r.id!==row.id&&r.node===row.node&&r.port===row.port&&
+      (portIP(r.listen)===portIP(row.listen)||issue.message?.includes('"'+r.tag+'"')));
+    if(peer&&!found.some(pair=>pair.includes(row)&&pair.includes(peer)))found.push([row,peer]);
+  }
+  return found;
+}
 async function inspectTCP(node,port,live) {
   const path='node-diagnostics/nodes/'+encodeURIComponent(node)+'/listeners';
   live();
@@ -427,6 +439,16 @@ function mountTransitListeners(flow) {
       const number=++sequence,valid=()=>{live();if(number!==sequence)throw Error('Проверка обновлена.');};
       out.replaceChildren();
       const p=await readPlan(),rows=transitListeners(p),errorText=dialog.textContent;
+      const duplicates=conflictingTransitDraft(p,rows);
+      if(duplicates.length){
+        const pools=new Map((p.node_group_resolutions||[]).map(g=>[g.block_id,g]));
+        for(const [a,b] of duplicates){
+          const names=[a,b].map(r=>pools.get(r.id.split('/pool/')[0])?.group_name||r.tag);
+          opsText(out,a.name+' · TCP/'+a.port+' · '+names.join(' и ')+'. Обе ветки создают вход на '+a.listen+'.');
+          opsText(out,'Оставьте один транзитный блок для этой ноды и направьте ветки к нему. Условия выхода задайте на связях после общего входа.');
+        }
+        return;
+      }
       const implicated=rows.find(r=>errorText.includes(r.id)&&errorText.includes(r.node));
       if(!rows.length){opsText(out,'В плане нет назначенных нодам транзитных TCP-входов.');return;}
       async function display(row){
@@ -503,7 +525,7 @@ function mountTransitListeners(flow) {
     opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
   });
   const box=root.querySelector('[data-ops-kind=listener]');
-  const conflict=dialog.textContent.includes('flow.listener_port_conflict')||dialog.innerText.includes('Порт уже используется');
+  const conflict=dialog.textContent.includes('flow.listener_port_conflict')||dialog.textContent.includes('NODE_LISTENER_CONFLICT')||dialog.innerText.includes('Порт уже используется');
   if(box&&conflict&&!box.dataset.portConflict){
     box.dataset.portConflict='1';
     const button=[...box.querySelectorAll('button')].find(b=>b.textContent==='Проверить порты каскада');

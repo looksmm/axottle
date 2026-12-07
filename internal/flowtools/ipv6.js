@@ -9,9 +9,19 @@ function transitChoices(data, networks) {
   if(networks.some(n=>!candidates(n).length))return [];
   return candidates(data);
 }
-function ipv6Fields(data,ip) {
-  const backup=data.axottle_transit_v1 || {port:data.advanced?.port??null,address:data.address??null,listen:data.advanced?.listen??null,v6only:data.sockopt?.v6only??null};
-  return {...data,axottle_transit_v1:backup,address:ip,advanced:{...data.advanced,listen:ip},sockopt:{...data.sockopt,v6only:true}};
+function ipv6Fields(data,ip,sources=[]) {
+  const backup={...(data.axottle_transit_v1 || {port:data.advanced?.port??null,address:data.address??null,listen:data.advanced?.listen??null,v6only:data.sockopt?.v6only??null})};
+  const advanced={...data.advanced,listen:ip};
+  for(const key of ['sendThrough','send_through']){
+    const bind=advanced[key];
+    if(typeof bind!=='string'||!/^\d+\.\d+\.\d+\.\d+$/.test(bind))continue;
+    const candidates=sources.length===1?transitChoices(sources[0],[]):[];
+    if(candidates.length!==1||!sources[0].addresses.some(a=>a.family==='v4'&&a.present&&a.ip===bind))
+      throw Error('У входа задан исходящий IPv4 '+bind+'. Выберите исходящий IPv6 в настройках транспорта.');
+    backup.bindings={...backup.bindings,[key]:{previous:bind,selected:candidates[0]}};
+    advanced[key]=candidates[0];
+  }
+  return {...data,axottle_transit_v1:backup,address:ip,advanced,sockopt:{...data.sockopt,v6only:true}};
 }
 function restoreTransit(data) {
   const prior=data.axottle_transit_v1;
@@ -19,9 +29,33 @@ function restoreTransit(data) {
   for(const [object,key] of [[result,'address'],[result.advanced,'listen'],[result.sockopt,'v6only']]){
     if(prior[key]===null)delete object[key];else object[key]=prior[key];
   }
+  for(const key of ['sendThrough','send_through']){
+    const bind=prior.bindings?.[key];
+    if(bind&&result.advanced[key]===bind.selected)result.advanced[key]=bind.previous;
+  }
   delete result.axottle_transit_v1;
   if(!Object.keys(result.sockopt).length)delete result.sockopt;
   return result;
+}
+// Compare the current draft, including independently edited pool graphs.
+// The same port on another physical node is a valid, common configuration.
+async function draftIPv6Peer(graph,loadGroup,own,node,ip,port) {
+  const parents=graph.blocks.filter(b=>['entry_node','transit_node'].includes(b.type));
+  const groups=new Map();
+  await Promise.all([...new Set(parents.map(b=>b.data.node_group_id).filter(Boolean))].map(async id=>groups.set(id,await loadGroup(id))));
+  for(const parent of parents){
+    const group=groups.get(parent.data.node_group_id);
+    if(group&&!group.members.some(m=>m.node_id===node&&m.enabled&&!m.drained))continue;
+    for(const b of group?group.graph.blocks:[parent]){
+      if(!['entry_node','transit_node'].includes(b.type)||!(b.data.assigned_node_ids||[b.data.assigned_node_id]).includes(node))continue;
+      const id=group?parent.id+'/pool/'+b.id:b.id;
+      const udp=['udp','hysteria','hysteria2','tuic','quic','kcp','mkcp','wireguard'];
+      if(id===own||[b.data.transport,b.data.protocol].some(v=>udp.includes(String(v).toLowerCase())))continue;
+      const listen=b.data.advanced?.listen,otherPort=Number(b.data.advanced?.port??b.data.port);
+      if(otherPort===Number(port)&&(listen==='::'||listen==='*'||portIP(listen)===portIP(ip)))return group?.name||b.data.name||b.id;
+    }
+  }
+  return '';
 }
 function nativeGraph(g) {
   const strip=({graph_id,bundle_id,...value})=>structuredClone(value);
@@ -99,6 +133,14 @@ async function edgeIPv6(menu,action,flow,edge) {
           if(!sourceReady)throw Error('У исходной ноды нет подтверждённого публичного IPv6. Обновите сетевые данные ноды.');
           if(!addresses.length)throw Error('У выхода нет подтверждённого публичного IPv6. Обновите сетевые данные ноды.');
         }
+        const own=group?to.id+'/pool/'+b.id:b.id,port=b.data.advanced?.port??b.data.port;
+        const loadGroup=id=>get('/api/v1/node-groups/'+encodeURIComponent(id));
+        const conflicts=new Map();
+        await Promise.all(addresses.map(async a=>conflicts.set(a,await draftIPv6Peer(graph,async id=>{
+          if(!groups.has(id))groups.set(id,loadGroup(id));
+          return groups.get(id);
+        },own,chosen.id,a,port))));
+        if(!live()||token!==epoch)return;
         const choices=addresses.map(a=>[a,a]);
         if(b.data.axottle_transit_v1)choices.push(['restore','Вернуть прежнюю настройку']);
         const ip=picker(options,'IPv6',choices);
@@ -106,11 +148,20 @@ async function edgeIPv6(menu,action,flow,edge) {
         const save=element('button','Сохранить IPv6',action.className);
         save.type='button';options.append(save);
         function state(){
-          const same=b.data.address===ip.value&&b.data.advanced?.listen===ip.value&&b.data.sockopt?.v6only===true;
+          let bindChange=false,problem='';
+          if(ip.value!=='restore'){
+            try{
+              const next=ipv6Fields(b.data,ip.value,sources);
+              bindChange=['sendThrough','send_through'].some(k=>next.advanced[k]!==b.data.advanced?.[k]);
+            }catch(e){problem=e.message;}
+          }
+          const peer=conflicts.get(ip.value);
+          if(peer)problem='В '+peer+' уже настроен вход ['+ip.value+']:'+port+' на этой ноде. Откройте план Flow, чтобы посмотреть обе ветки.';
+          const same=!bindChange&&b.data.address===ip.value&&b.data.advanced?.listen===ip.value&&b.data.sockopt?.v6only===true;
           const reachable=ip.value==='restore'||(sourceReady&&(!dns||(dns.addresses.some(a=>sameIP(a,ip.value)) && dns.addresses.filter(a=>a.includes(':')).every(a=>sameIP(a,ip.value)))));
-          save.disabled=same||!reachable;
-          status.textContent=!reachable?(!sourceReady?'Проверьте IPv6 исходной ноды.':dns?.unavailable?'Панель не получила данные DNS. Откройте связь заново для повторной проверки.':'Проверьте AAAA для '+dns.host+': записи должны вести на выбранный IPv6.'):ip.value==='restore'?'Будут восстановлены прежние параметры этой связи.':
-            (same?'Выбрано в черновике. ':'')+note+(!same?' Затем нажмите «Применить изменения».':'');
+          save.disabled=!!problem||same||!reachable;
+          status.textContent=problem||(!reachable?(!sourceReady?'Проверьте IPv6 исходной ноды.':dns?.unavailable?'Панель не получила данные DNS. Откройте связь заново для повторной проверки.':'Проверьте AAAA для '+dns.host+': записи должны вести на выбранный IPv6.'):ip.value==='restore'?'Будут восстановлены прежние параметры этой связи.':
+            (same?'Выбрано в черновике. ':'')+note+(bindChange?' Исходящий адрес также сменится на IPv6.':'')+(!same?' Затем нажмите «Применить изменения».':''));
         }
         ip.onchange=state;state();
         save.onclick=async()=>{
@@ -120,11 +171,13 @@ async function edgeIPv6(menu,action,flow,edge) {
             const fresh=await get(unit+'/graph');
             if(fresh.id!==graph.id||fresh.updated_at!==graph.updated_at)throw Error('Маршрут изменился. Откройте связь заново.');
             if(ip.value!=='restore'){
+              const peer=await draftIPv6Peer(fresh,loadGroup,own,chosen.id,ip.value,port);
+              if(peer)throw Error('Этот IPv6 и порт уже назначены входу в '+peer+'. Обновите холст.');
               const n=await get('/api/v1/nodes/'+encodeURIComponent(chosen.id)+'/network');
               if(n.node_id!==chosen.id||!transitChoices(n,[]).includes(ip.value))throw Error('Адрес ноды изменился. Откройте связь заново.');
             }
             const edited=nativeGraph(group?group.graph:graph);
-            const wanted=ip.value==='restore'?restoreTransit(b.data):ipv6Fields(b.data,ip.value);
+            const wanted=ip.value==='restore'?restoreTransit(b.data):ipv6Fields(b.data,ip.value,sources);
             edited.blocks.find(part=>part.id===b.id).data=wanted;
             let path=unit+'/graph',body=edited;
             const headers={'Content-Type':'application/json','X-Axottle-Graph-Stamp':graph.id+'@'+graph.updated_at};
@@ -140,7 +193,8 @@ async function edgeIPv6(menu,action,flow,edge) {
             if(!res.ok)throw Error(res.status===409?'Черновик изменился. Откройте связь заново.':'Сохранение не подтверждено · HTTP '+res.status);
             const saved=await get(path);
             const data=(group?saved.graph:saved).blocks.find(x=>x.id===b.id)?.data;
-            if(!data||data.address!==wanted.address||data.advanced?.listen!==wanted.advanced?.listen||data.sockopt?.v6only!==wanted.sockopt?.v6only)throw Error('Панель не подтвердила параметры. Откройте связь заново.');
+            if(!data||data.address!==wanted.address||data.advanced?.listen!==wanted.advanced?.listen||data.sockopt?.v6only!==wanted.sockopt?.v6only||
+              ['sendThrough','send_through'].some(k=>data.advanced?.[k]!==wanted.advanced?.[k]))throw Error('Панель не подтвердила параметры. Откройте связь заново.');
             let message='Черновик сохранён.';
             if(ip.value!=='restore' && src.length===1){
               try{
@@ -156,7 +210,7 @@ async function edgeIPv6(menu,action,flow,edge) {
             sessionStorage.setItem('axo.transit.notice',JSON.stringify({flow,workspace,message,time:Date.now()}));
             location.reload();
           }catch(e){if(live())status.textContent=e.message;}
-          finally{save.disabled=target.disabled=ip.disabled=false;}
+          finally{target.disabled=ip.disabled=false;state();}
         };
       }catch(e){if(live()&&token===epoch)status.textContent=e.message;}
     }
