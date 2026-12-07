@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -80,6 +81,8 @@ func ListenUnix(path string) (net.Listener, error) {
 }
 
 type Client struct {
+	applyMu        sync.Mutex
+	activeApplies  map[string]*applyGroup
 	ApplyReceipt   applyreceipt.Reader
 	transport      *http.Transport
 	applyTransport *http.Transport

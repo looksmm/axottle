@@ -3,7 +3,6 @@ package enginebridge
 import (
 	"context"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
@@ -63,20 +62,22 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 	}
 	apply.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		if !errors.Is(err, context.Canceled) {
+			if c.recoverApply(w, r) {
+				return
+			}
 			log.Printf("flow apply: Engine response unavailable: %v", err)
-		}
-		if r.Header.Get(receiptHeader) == "1" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && c.recoverApply(w, r) {
-			return
 		}
 		w.Header().Set("X-Axottle-Apply-State", "unconfirmed")
 		ordinary.ErrorHandler(w, r, err)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if IsFlowApply(r) {
-			r = r.Clone(r.Context())
-			if !stampApply(r) {
-				r.Header.Del(receiptHeader)
-			}
+			// Register before the preflight read so overlaps during that read
+			// count as well. Native API clients also count for the lifetime of the request.
+			slot := &applyAttempt{flow: strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")}
+			finish := c.trackApply(slot.flow)
+			defer finish()
+			r = c.prepareApply(r, slot)
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(c.applyTransport.ResponseHeaderTimeout + 30*time.Second))
 			apply.ServeHTTP(w, r)
 			return
