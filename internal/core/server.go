@@ -158,6 +158,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			flowtools.Link(w, request, s.engine.ReadJSON)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/site-access/") {
+			flowtools.SiteAccess(w, request, s.engine.ReadJSON)
+			return
+		}
 		if r.URL.Path == "/api/v1/flow-tools/update" {
 			flowtools.Update(w, request, s.engine.ReadJSON)
 			return

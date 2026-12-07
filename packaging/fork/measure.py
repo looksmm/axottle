@@ -5,6 +5,7 @@ import json
 import signal
 import socket
 import ssl
+import subprocess
 import sys
 import time
 
@@ -39,8 +40,19 @@ def measure(request, allowed):
 if __name__ == "__main__":
     signal.alarm(10)
     try:
-        with open("/etc/axottle-flow-targets.json", encoding="utf-8") as f:
-            output = measure(json.loads(sys.stdin.buffer.readline(1025)), json.load(f))
-    except (ValueError, KeyError, TypeError, OSError):
+        raw = sys.stdin.buffer.read(32769)
+        if len(raw) > 32768:
+            raise ValueError()
+        request = json.loads(raw)
+        if request.get("mode") == "site-access":
+            run = subprocess.run(
+                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "/usr/local/lib/axottle-flow-probe/site_access.py"],
+                input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=7, check=False,
+            )
+            output = json.loads(run.stdout) if run.returncode == 0 else {"state": "unchecked"}
+        else:
+            with open("/etc/axottle-flow-targets.json", encoding="utf-8") as f:
+                output = measure(request, json.load(f))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         output = {"error": "invalid_request"}
     print(json.dumps(output))

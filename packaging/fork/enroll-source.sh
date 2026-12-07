@@ -21,7 +21,7 @@ if ! id axo-probe >/dev/null 2>&1; then
 fi
 [ "$(getent passwd axo-probe | cut -d: -f6)" = "$home" ]
 install -d -o root -g root -m 755 "$home" "$home/.ssh" /usr/local/lib/axottle-flow-probe
-install -m 755 "$here/measure.py" /usr/local/lib/axottle-flow-probe/measure.py
+sh "$here/install-checks.sh"
 install -m 644 "$3" /etc/axottle-flow-targets.json.new
 mv -f /etc/axottle-flow-targets.json.new /etc/axottle-flow-targets.json
 printf 'from="%s",restrict,command="/usr/bin/python3 -I /usr/local/lib/axottle-flow-probe/measure.py" %s\n' "$origin" "$key" > "$home/.ssh/authorized_keys.new"
