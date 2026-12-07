@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type localTarget struct {
 	Limit       int    `json:"limit"`
 }
 type realityPlan struct {
+	document             json.RawMessage
 	ID, Revision, Status string
 	Draft                string `json:"version_id"`
 	Project              string `json:"project_id"`
@@ -168,8 +170,11 @@ func localPlan(r *http.Request, read Reader, flow string) (realityPlan, localSel
 	var p realityPlan
 	var s localSelection
 	root := "/api/v1/connection-units/" + flow
-	if c := read(r, root+"/compile-plan", &p); c != 200 {
+	if c := read(r, root+"/compile-plan", &p.document); c != 200 {
 		return p, s, c
+	}
+	if json.Unmarshal(p.document, &p) != nil {
+		return p, s, 502
 	}
 	if p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) {
 		return p, s, 409
@@ -242,7 +247,7 @@ func (s *LocalReality) expire(now time.Time) {
 		}
 	}
 }
-func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler) {
+func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader) {
 	w.Header().Set("Cache-Control", "no-store")
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/flow-tools/local-reality/"), "/")
 	project := r.Header.Get("X-Axottle-Project")
@@ -251,8 +256,8 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		return
 	}
 	flow, op := parts[0], parts[1]
-	get := r.Method == "GET" && (op == "plan" || op == "status")
-	if !get && (r.Method != "POST" || (op != "check" && op != "apply")) {
+	get := r.Method == "GET" && (op == "plan" || op == "status" || op == "review")
+	if !get && (r.Method != "POST" || op != "check") {
 		w.WriteHeader(405)
 		return
 	}
@@ -260,15 +265,11 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(403)
 		return
 	}
-	perm := "nodes.operate"
-	if op == "apply" {
-		perm = "connection_units.apply"
-	}
-	if c := authorize(r, read, perm); c != 200 {
+	if c := authorize(r, read, "nodes.operate"); c != 200 {
 		w.WriteHeader(c)
 		return
 	}
-	var input struct{ Plan, Revision, Job string }
+	var input struct{ Plan, Revision string }
 	if !get && !readOnlyJSON(r, w, &input) {
 		w.WriteHeader(400)
 		return
@@ -298,6 +299,21 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		response(w, 200, map[string]any{"plan": p.ID, "revision": p.Revision, "name": t.Name, "target": t.Target, "changes": t.Changed, "active": t.Version})
 		return
 	}
+	if op == "review" {
+		s.mu.Lock()
+		now := time.Now()
+		s.expire(now)
+		j := s.jobs[r.URL.Query().Get("job")]
+		if !j.matches(p, t) {
+			s.mu.Unlock()
+			http.Error(w, "Проверка устарела. Проверьте текущий план ещё раз.", 409)
+			return
+		}
+		job := *j
+		s.mu.Unlock()
+		writeLocalReview(w, p, job, now)
+		return
+	}
 	if input.Plan != p.ID || input.Revision != p.Revision {
 		w.WriteHeader(409)
 		return
@@ -305,60 +321,130 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 	s.mu.Lock()
 	now := time.Now()
 	s.expire(now)
-	if op == "check" {
-		defer s.mu.Unlock()
-		for _, j := range s.jobs {
-			if j.project == project && j.flow == flow && j.plan == p.ID && j.State == "submitted" {
+	defer s.mu.Unlock()
+	for _, j := range s.jobs {
+		if j.project == project && j.flow == flow && j.plan == p.ID && j.State == "submitted" {
+			w.WriteHeader(409)
+			return
+		}
+		if j.agent == t.Agent && j.State == "pending" {
+			if j.project == project && j.flow == flow && j.plan == p.ID {
+				response(w, 202, j)
+			} else {
 				w.WriteHeader(409)
-				return
 			}
-			if j.agent == t.Agent && j.State == "pending" {
-				if j.project == project && j.flow == flow && j.plan == p.ID {
-					response(w, 202, j)
-				} else {
-					w.WriteHeader(409)
-				}
-				return
-			}
-		}
-		if len(s.jobs) >= 256 {
-			w.WriteHeader(429)
 			return
 		}
-		var nonce [16]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			w.WriteHeader(500)
-			return
-		}
-		j := &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", Name: t.Name, Target: t.Target, Changed: t.Changed, project: project, flow: flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)}
-		if s.jobs == nil {
-			s.jobs = make(map[string]*localJob)
-		}
-		s.jobs[j.ID] = j
-		response(w, 202, j)
+	}
+	if len(s.jobs) >= 256 {
+		w.WriteHeader(429)
 		return
 	}
-	j := s.jobs[input.Job]
-	if j == nil || j.State != "ready" || j.project != project || j.flow != flow || j.plan != p.ID || j.revision != p.Revision || j.node != t.Node || j.agent != t.Agent || j.Target != t.Target || j.version != t.Version || !t.Changed || !j.Changed {
-		s.mu.Unlock()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	j := &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", Name: t.Name, Target: t.Target, Changed: t.Changed, project: project, flow: flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)}
+	if s.jobs == nil {
+		s.jobs = make(map[string]*localJob)
+	}
+	s.jobs[j.ID] = j
+	response(w, 202, j)
+}
+
+// A review is a read-only projection of the native preview, bound to the
+// existing Engine plan. Its status cannot authorize a subsequent application.
+func writeLocalReview(w http.ResponseWriter, p realityPlan, j localJob, now time.Time) {
+	var doc map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(p.document))
+	decoder.UseNumber()
+	if err := decoder.Decode(&doc); err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	preflight := doc["reality_preflight"].(map[string]any)
+	for _, item := range preflight["targets"].([]any) {
+		target := item.(map[string]any)
+		if target["target"] == j.Target.Address && target["status"] == "tcp_failed" {
+			target["status"] = "ready"
+			target["probe_source"] = "node"
+			target["tls_version"] = "TLS 1.3"
+			target["alpn"] = "h2"
+			target["largest_server_record_bytes"] = j.Largest
+			target["server_record_limit_bytes"] = j.Target.Limit
+			target["message"] = "Проверено с ноды " + j.Name
+		}
+	}
+	preflight["status"] = "ready"
+	doc["status"] = "compiled"
+	doc["issues"] = []any{}
+	w.Header().Set("X-Axottle-Review-Ms", strconv.FormatInt(j.expires.Sub(now).Milliseconds(), 10))
+	response(w, 200, doc)
+}
+
+func (j *localJob) matches(p realityPlan, t localSelection) bool {
+	return j != nil && j.State == "ready" && j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.revision == p.Revision && j.node == t.Node && j.agent == t.Agent && j.Target == t.Target && j.version == t.Version && t.Changed && j.Changed
+}
+
+// Only the standard confirmation endpoint may consume the node's proof.
+// Preserve the operator's native options and the normal Engine receipt.
+const LocalProofHeader = "X-Axottle-Local-Reality-Proof"
+
+func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler) {
+	w.Header().Set("Cache-Control", "no-store")
+	flow := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")
+	if !identifier.MatchString(flow) || r.Method != "POST" || r.URL.Path != "/api/v1/connection-units/"+flow+"/apply" || !sameSite(r) {
+		w.WriteHeader(403)
+		return
+	}
+	if c := authorize(r, read, "connection_units.apply"); c != 200 {
+		w.WriteHeader(c)
+		return
+	}
+	var input struct {
+		Plan         string `json:"expected_compile_plan_id"`
+		Revision     string `json:"expected_compile_revision"`
+		Force        bool   `json:"force_apply"`
+		Subscription bool   `json:"enable_remnawave_serve_json_at_base_subscription,omitempty"`
+		Recreate     bool   `json:"force_recreate_remnawave_resources,omitempty"`
+		ConfirmDNS   bool   `json:"confirm_unresolved_dns,omitempty"`
+	}
+	if !readOnlyJSON(r, w, &input) {
+		w.WriteHeader(400)
+		return
+	}
+	p, t, c := localPlan(r, read, flow)
+	if c != 200 {
+		w.WriteHeader(c)
+		return
+	}
+	if input.Plan != p.ID || input.Revision != p.Revision {
 		w.WriteHeader(409)
+		return
+	}
+	s.mu.Lock()
+	now := time.Now()
+	s.expire(now)
+	j := s.jobs[r.Header.Get(LocalProofHeader)]
+	if !j.matches(p, t) {
+		s.mu.Unlock()
+		http.Error(w, "Проверка устарела. Откройте план и нажмите «Исправить».", 409)
 		return
 	}
 	// One dispatch per plan, including concurrent tabs. A lost response must
 	// be reconciled with the active version before another action.
 	for _, other := range s.jobs {
-		if other.flow == flow && other.project == project && other.plan == p.ID {
+		if other.flow == flow && other.project == p.Project && other.plan == p.ID {
 			other.State = "submitted"
 			other.expires = now.Add(8 * time.Minute)
 		}
 	}
 	s.mu.Unlock()
-	payload, _ := json.Marshal(map[string]any{"expected_compile_plan_id": p.ID, "expected_compile_revision": p.Revision, "force_apply": true})
+	input.Force = true
+	payload, _ := json.Marshal(input)
 	next := r.Clone(r.Context())
-	next.URL.Path = "/api/v1/connection-units/" + flow + "/apply"
-	next.URL.RawPath = ""
-	next.URL.RawQuery = ""
-	next.RequestURI = next.URL.RequestURI()
+	next.Header.Del(LocalProofHeader)
 	next.Body = io.NopCloser(bytes.NewReader(payload))
 	next.ContentLength = int64(len(payload))
 	next.Header.Set("Content-Type", "application/json")

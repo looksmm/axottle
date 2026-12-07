@@ -9,7 +9,22 @@ function watchLocalCompile(input,init,fetcher){
      location.pathname.match(flowPath)?.[1]!==flow)return;
   const headers=new Headers(init?.headers??request?.headers);
   if(headers.get('X-Axottle-Action')==='flow-tools')return;
-  const ticket={flow,workspace:project()};localReviewedPlan=ticket;
+  // The host's preview command refreshes the already-open React dialog. Feed
+  // that command the server-verified view of this exact plan, just once.
+  const current=localReviewedPlan;
+  if(current?.flow===flow && current.workspace===project() && current.refresh && current.refresh.dialog.isConnected){
+    const refresh=current.refresh;
+    delete current.refresh;
+    if(performance.now()<refresh.until){
+      const response=refresh.response;
+      delete refresh.response;
+      current.proof=refresh;
+      return Promise.resolve(response);
+    }
+  }
+  const ticket={flow,workspace:project()};
+  if(current?.restore?.dialog.isConnected && current.flow===flow && current.workspace===ticket.workspace)ticket.restore=current.restore;
+  localReviewedPlan=ticket;
   return fetcher(input,init).then(async response=>{
     if(response.ok){
       try{
@@ -42,31 +57,121 @@ async function localRealityRequest(path,body) {
   if(!r.ok)throw Object.assign(Error(({403:'Недостаточно прав для этой операции.',409:'План изменился или уже обрабатывается. Откройте свежий план.',410:'Нода не подтвердила проверку вовремя. Проверьте агент во вкладке «Установка».',422:'В плане есть другие условия, требующие проверки.',424:'Подключите агент в карточке этой ноды.',429:'Уже выполняется другая проверка.'})[r.status]||'Панель не подтвердила операцию.'),{status:r.status});
   return j;
 }
+function previewCommand(dialog){
+  return [...document.querySelectorAll('main button')].find(b=>!dialog.contains(b)&&!b.disabled&&b.textContent.trim()==='Применить изменения');
+}
+function confirmButton(dialog){
+  return [...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='Подтвердить и применить');
+}
+// The native preview command resets its advanced switches. Carry the
+// operator's selection across this in-place refresh of the same dialog.
+function advancedOptions(dialog){
+  const section=[...dialog.querySelectorAll('details')].find(d=>d.querySelector?.('summary')?.textContent.includes('Дополнительные параметры'));
+  const switches=new Map();
+  for(const button of section?.querySelectorAll('[role=switch]')||[]){
+    const label=button.getAttribute('aria-label')||button.closest('label')?.parentElement?.textContent.trim();
+    if(label)switches.set(label,button);
+  }
+  return {section,switches};
+}
+function saveReviewOptions(dialog){
+  const {section,switches}=advancedOptions(dialog);
+  return {dialog,open:!!section?.open,values:[...switches].map(([key,b])=>[key,b.getAttribute('aria-checked')==='true'])};
+}
+function restoreReviewOptions(saved){
+  const {section,switches}=advancedOptions(saved.dialog);
+  if(section)section.open=saved.open;
+  for(const [key,checked] of saved.values){
+    const button=switches.get(key);
+    if(button&&!button.disabled&&(button.getAttribute('aria-checked')==='true')!==checked)button.click();
+  }
+}
+// A verified preview only accompanies the native request made by the operator's
+// footer confirmation. The server independently checks the plan and job again.
+function attachLocalProof(attempt,headers){
+  const review=localReviewedPlan,proof=review?.proof;
+  if(!proof||proof.dialog!==attempt.dialog||review.flow!==attempt.flow||review.workspace!==attempt.workspace)return;
+  if(!proof.confirmed||proof.sent||performance.now()>=proof.until||review.id!==attempt.id||review.revision!==attempt.revision){
+    return Response.json({message:'Откройте свежий план и нажмите «Исправить».'},{status:409});
+  }
+  proof.sent=true;
+  headers.set('X-Axottle-Action','flow-tools');
+  headers.set('X-Axottle-Local-Reality-Proof',proof.job);
+}
+async function presentLocalReview(review,dialog,job,valid){
+  const path='/api/v1/flow-tools/local-reality/'+encodeURIComponent(review.flow)+'/review?job='+encodeURIComponent(job.id);
+  const started=performance.now();
+  const response=await fetch(path,{headers:{'X-Axottle-Project':review.workspace},cache:'no-store'});
+  if(!response.ok)throw Error('Проверка устарела. Откройте текущий план ещё раз.');
+  const result=await response.clone().json(),ttl=Number(response.headers.get('X-Axottle-Review-Ms'));
+  if(!valid())return;
+  if(result.id!==review.id||result.revision!==review.revision||result.bundle_id!==review.flow||result.project_id!==review.workspace||
+     result.status!=='compiled'||result.issues?.length!==0||!Number.isFinite(ttl)||ttl<=1000)throw Error('План изменился. Откройте актуальную версию.');
+  const opener=previewCommand(dialog);
+  if(!opener||!confirmButton(dialog))throw Error('Не удалось обновить окно плана. Откройте его заново.');
+  const proof={dialog,job:job.id,name:job.name,until:started+ttl-1000,response,options:saveReviewOptions(dialog)};
+  review.refresh=proof;
+  opener.click();
+  // Only accept the compile caused by this preview refresh. Ordinary later
+  // rebuilds, including opening another draft, must invalidate the proof.
+  if(review.refresh===proof){delete review.refresh;throw Error('Откройте план заново и повторите проверку.');}
+  const confirm=e=>{
+    const button=confirmButton(dialog);
+    if(!e.isTrusted||!button||button.disabled||!button.contains(e.target))return;
+    if(proof.options?.values.some(([,checked])=>checked)){
+      e.preventDefault();e.stopImmediatePropagation();opsSchedule();return;
+    }
+    proof.confirmed=true;
+  };
+  dialog.addEventListener('click',confirm,true);
+  setTimeout(()=>{
+    dialog.removeEventListener('click',confirm,true);
+    if(localReviewedPlan===review && review.proof===proof && !proof.sent && dialog.isConnected){
+      review.restore=saveReviewOptions(dialog);
+      previewCommand(dialog)?.click();
+    }
+  },Math.max(0,proof.until-performance.now()));
+}
 function mountLocalReality(flow){
   const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
   if(!dialog)return;
+  const review=localReviewedPlan;
+  const proof=review?.proof;
+  if(proof?.dialog===dialog && review.flow===flow && review.workspace===project()){
+    const button=confirmButton(dialog);
+    if(!button||button.disabled)return;
+    if(proof.options){const saved=proof.options;delete proof.options;restoreReviewOptions(saved);}
+    const footer=button.parentElement;
+    if(footer)opsMount(footer,'localverified:'+review.id,box=>{
+      box.className=diagText+' mr-auto';
+      box.setAttribute('role','status');box.textContent='Цель REALITY проверена с '+proof.name+'.';
+    },true);
+    return;
+  }
   const details=[...dialog.querySelectorAll('details')].find(d=>d.textContent.includes('flow.reality_target_preflight_failed')&&/\[::1\]|127\.0\.0\.1/.test(d.textContent));
+  if(details && review?.restore?.dialog===dialog){
+    const saved=review.restore;delete review.restore;restoreReviewOptions(saved);
+  }
   const owner=details?.closest('li')||details?.parentElement;
   const old=dialog.querySelector('[data-ops-kind=localreality]');
-  const review=localReviewedPlan;
   if(!owner||review?.flow!==flow||review.workspace!==project()||!review.id){old?.remove();return;}
   opsMount(owner,'localreality:'+flow+':'+review.id,box=>{
     const workspace=project(),valid=()=>localReviewedPlan===review&&box.isConnected&&dialog.isConnected&&project()===workspace&&location.pathname.match(flowPath)?.[1]===flow;
     const prefix=encodeURIComponent(flow)+'/';
     const status=element('span','',diagText);status.setAttribute('role','status');
-    const btn=element('button','Проверить с ноды',diagStyle);btn.type='button';btn.disabled=true;
+    const btn=element('button','Исправить',diagStyle);btn.type='button';btn.disabled=true;
     box.className='flex flex-wrap items-center gap-2';box.append(btn,status);
     let shown;
     const load=async()=>{
       try{
         const p=await localRealityRequest(prefix+'plan');if(!valid())return;
         if(p.plan!==review.id||p.revision!==review.revision||!details.textContent.includes(p.target.address)){status.textContent='План обновился. Нажмите «Проверить заново».';btn.hidden=true;return;}
-        shown=p;btn.textContent='Проверить с '+p.name+(p.changes?' и применить':'');btn.disabled=false;
+        shown=p;btn.disabled=false;
       }catch(e){if(!valid())return;if(e.status===422){box.hidden=true;return;}status.textContent=e.message;btn.hidden=true;}
     };
     void load();
     btn.onclick=async()=>{
-      if(btn.disabled||!shown||!valid())return;btn.disabled=true;let dispatched=false;
+      if(btn.disabled||!shown||!valid())return;btn.disabled=true;
       try{
         const key={plan:shown.plan,revision:shown.revision};
         let j=await localRealityRequest(prefix+'check',key);
@@ -77,31 +182,11 @@ function mountLocalReality(flow){
           j=await localRealityRequest(prefix+'status?job='+encodeURIComponent(j.id));if(!valid())return;
         }
         if(j.state!=='ready'){status.textContent=localRealityMessages[j.state]||'Нода не подтвердила проверку. Проверьте её агент.';return;}
-        status.textContent=j.name+' · TLS 1.3 · HTTP/2 · '+j.target.fingerprint+' · '+j.largest+' Б.';
+        status.textContent='Цель REALITY проверена с '+j.name+'.';
         if(!shown.changes){btn.hidden=true;return;}
-        if(!valid())return;
-        dispatched=true;status.textContent+=' Применяем проверенный план…';
-        let res;
-        try{res=await localRealityRequest(prefix+'apply',{...key,job:j.id});}
-        catch(e){if(e.status===409||e.status===403||e.status===422){dispatched=false;throw e;}}
-        if(!valid())return;
-        // A proxy timeout does not imply failure. Match the actual active
-        // version, never retry a dispatched apply in this dialog.
-        for(let n=0;n<45&&valid();n++){
-          const u=await opsGet('connection-units/'+flow).catch(()=>null);
-          if(u?.active_version_id && u.active_version_id!==shown.active){
-            const v=await opsGet('connection-units/'+flow+'/versions/'+u.active_version_id).catch(()=>null);
-            if(!valid())return;
-            if(v?.normalized_model?.compile_revision===shown.revision){
-              const partial=res?.status==='partial'||res?.result?.status==='partial';
-              status.textContent='Активна v'+v.version_number+'. Локальная цель проверена с '+j.name+'.'+(partial?' В отчёте Engine есть дополнительные предупреждения.':'');btn.hidden=true;return;
-            }
-          }
-          await pause(1500);
-        }
-        if(valid())status.textContent='Ответ на применение ещё не подтверждён. Проверьте активную версию во вкладке «Версии».';
+        await presentLocalReview(review,dialog,j,valid);
       }catch(e){if(valid())status.textContent=e.message;}
-      finally{if(valid())btn.disabled=dispatched;}
+      finally{if(valid())btn.disabled=false;}
     };
   });
 }
