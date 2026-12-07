@@ -6,7 +6,7 @@
 
 На сервере с Axottle v2.0.5 выполните корневой `install.sh`. Для новой машины передайте через `--artifact` локальный архив runtime для архитектуры сервера, положите рядом файлы .sha256, .sha256.sig и оригинальный axottle-installer-r1.sh. Установщик сверяет базовый комплект и подключает подписанный Core. Последующие обновления форка скачиваются только из looksmm/axottle. Таймер ищет релиз каждые 15 минут. Для ручной проверки выполните `systemctl start axottle-fork-check.service`.
 
-После обновления служба сверяет готовность Core, версию Engine и номер сборки. При сбое она возвращает предыдущую сборку. Для снятия канала остановите таймер и path-юнит, дождитесь завершения операции, удалите только `/etc/systemd/system/axottle.service.d/80-signed-core.conf`, затем выполните `systemctl daemon-reload` и `systemctl restart axottle`.
+После обновления служба сверяет готовность Core, версию Engine и номер сборки. При сбое она возвращает предыдущую сборку. Для снятия канала остановите таймер и path-юнит, дождитесь завершения операции, удалите только `/etc/systemd/system/axottle.service.d/80-signed-core.conf`, затем снимите привязку команды обновления через `systemctl stop opt-axottle-installer-upgrade.sh.mount`, выполните `systemctl daemon-reload` и `systemctl restart axottle`.
 
 ## Замер
 

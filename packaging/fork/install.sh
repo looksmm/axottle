@@ -53,17 +53,32 @@ RandomizedDelaySec=1min
 [Install]
 WantedBy=timers.target
 UNIT
+# Cover native CLI invocations as well as requests from the service. Unmounting
+# restores the original vendor file; the package on disk is never overwritten.
+mount_unit=opt-axottle-installer-upgrade.sh.mount
+cat > "/etc/systemd/system/$mount_unit" <<UNIT
+[Unit]
+Description=Pin Axottle panel upgrades to the signed fork channel
+[Mount]
+What=$dest/upgrade.sh
+Where=/opt/axottle/installer/upgrade.sh
+Type=none
+Options=bind,ro
+UNIT
 cat > "$drop" <<UNIT
+[Unit]
+Requires=$mount_unit
+After=$mount_unit
 [Service]
 ExecStart=
 ExecStart=$dest/start.sh
-BindReadOnlyPaths=$dest/upgrade.sh:/opt/axottle/installer/upgrade.sh
 UNIT
 systemctl daemon-reload
 if systemctl restart axottle.service && python3 -c 'import sys;sys.path.insert(0,"/usr/local/lib/axottle-fork");import channel;sys.exit(not channel.healthy(int(sys.argv[1])))' "$seq"; then
     systemctl enable --now axottle-fork-apply.path axottle-fork-check.timer
 else
     rm -f "$drop" "$state/current"
+    systemctl stop "$mount_unit" || true
     systemctl daemon-reload
     systemctl restart axottle.service
     echo "Bootstrap failed readiness. Restored original service." >&2
