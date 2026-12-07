@@ -228,3 +228,38 @@ func TestReadinessReportsConfiguredEngine(t *testing.T) {
 		t.Fatalf("readiness: %d %v", w.Code, status)
 	}
 }
+
+func TestCanceledReadinessDoesNotPoisonNextApply(t *testing.T) {
+	socket := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	srv, err := New(Config{Version: "v1", EngineSocket: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/health", nil).WithContext(ctx))
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/connection-units/test/apply", nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("apply after canceled health request: %d", w.Code)
+	}
+}
+
+func TestIncompatibleEngineDoesNotReceiveApply(t *testing.T) {
+	socket := engineFixture(t, "v2", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("incompatible engine received request")
+	}))
+	srv, err := New(Config{Version: "v1", EngineSocket: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/connection-units/test/apply", nil))
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("X-Axottle-Apply-State") != "not-forwarded" {
+		t.Fatalf("unsubmitted apply: %d %v", w.Code, w.Header())
+	}
+}

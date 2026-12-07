@@ -1,6 +1,9 @@
 package enginebridge
 
 import (
+	"context"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -13,6 +16,12 @@ import (
 // existing session, project and module permission checks.
 func (c *Client) Proxy() http.Handler {
 	return c.ProjectedProxy(nil)
+}
+
+func IsFlowApply(r *http.Request) bool {
+	path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/v1/connection-units/")
+	id, action, split := strings.Cut(path, "/")
+	return r.Method == http.MethodPost && ok && split && id != "" && !strings.Contains(id, "%") && action == "apply"
 }
 
 // ProjectedProxy applies an optional response projection after Engine authorization.
@@ -41,10 +50,24 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 	// active revision. Canceling the request between those steps leaves drift.
 	apply := *ordinary
 	apply.Transport = c.applyTransport
+	apply.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			log.Print("flow apply: Engine returned HTTP 503")
+		}
+		if project != nil {
+			return project(resp)
+		}
+		return nil
+	}
+	apply.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("flow apply: Engine response unavailable: %v", err)
+		}
+		w.Header().Set("X-Axottle-Apply-State", "unconfirmed")
+		ordinary.ErrorHandler(w, r, err)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/v1/connection-units/")
-		id, action, split := strings.Cut(path, "/")
-		if r.Method == http.MethodPost && ok && split && id != "" && !strings.Contains(id, "%") && action == "apply" {
+		if IsFlowApply(r) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(c.applyTransport.ResponseHeaderTimeout + 30*time.Second))
 			apply.ServeHTTP(w, r)
 			return
