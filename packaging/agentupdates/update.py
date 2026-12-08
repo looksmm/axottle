@@ -21,7 +21,7 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
-MANAGER_VERSION = '2026.12.11'
+MANAGER_VERSION = '2026.12.12'
 RUNTIME = 'v1.3.23'
 RUNTIME_SHA256 = {
     'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
@@ -251,13 +251,13 @@ def reconcile_active_warp():
 
 # File hashes travel in the signed manager. Old installations with a region
 # timer gain the same diagnostic on their next selected manager update.
-REALITY_TAG = 'flow-19'
+REALITY_TAG = 'flow-30'
 REALITY_HASHES = {
-    'amd64':'9ee96893f0461f53057af2bf279518f135ecd25f2dfecd4c538e2d605dd49268',
-    'arm64':'605332a7234fa68034a4df7f68a2558594dbbcf8fc49f7b7b33d04603ffd11a4',
+    'amd64':'ac9a6fc7712c6575146e6898e6f61add1110471d3027fb610e4d208921140c38',
+    'arm64':'c5e865c7a60b1ad34d852ab6e771d036c0b29b83d53a6fdd199abd519b6c1327',
 }
-REGION_TAG = 'flow-27'
-REGION_WORKER_SHA = 'f729f38435733731c97204e0379079e03686a25087f9760ceeea81ae5adeb8a4'
+REGION_TAG = 'flow-30'
+REGION_WORKER_SHA = '8bcda41ab4ddd8f04300f6e59380eb514e4ea28ef7515fd4343cfe440bc3ba34'
 
 
 def setup_reality():
