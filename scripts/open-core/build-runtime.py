@@ -35,7 +35,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path, help="new directory for Linux binaries")
 parser.add_argument("--arch", choices=("amd64", "arm64", "both"), default="both")
 parser.add_argument("--xray-source", type=Path, help="local copy of the pinned Xray source archive for an offline build")
+parser.add_argument("--inputs", type=Path, help="directory made by mirror-inputs.py for a registry-independent build")
 args = parser.parse_args()
+if args.inputs and not args.xray_source:
+    parser.error("--inputs requires a local --xray-source")
 out = args.output.resolve()
 if out.exists():
     parser.error("output already exists")
@@ -53,10 +56,15 @@ with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.Tempor
         with tarfile.open(fileobj=archive) as files:
             files.extractall(source, filter="data")
     env = dict(os.environ, GOWORK="off", CGO_ENABLED="0")
-    subprocess.run([sys.executable, "scripts/open-core/build-ui.py"], cwd=source, env=env, check=True)
-    info = json.loads((xray / "build-info.json").read_text())
     goroot = subprocess.check_output(["go", "env", "GOROOT"], cwd=source, text=True).strip()
     go = str(Path(goroot, "bin/go"))
+    if args.inputs:
+        inputs = args.inputs.resolve(strict=True)
+        env.update(AXOTTLE_BUILD_INPUTS=str(inputs), PATH=str(Path(go).parent) + os.pathsep + env["PATH"],
+                   GOTOOLCHAIN="local", GOENV="off", GOFLAGS="", GOSUMDB="off", GONOPROXY="", GOPRIVATE="",
+                   GOPROXY=(inputs / "go").as_uri(), GOMODCACHE=str(Path(stage, "panel-modules")))
+    subprocess.run([sys.executable, "scripts/open-core/build-ui.py"], cwd=source, env=env, check=True)
+    info = json.loads((xray / "build-info.json").read_text())
     xenv = dict(env, GOENV="off", GOFLAGS="", GOTOOLCHAIN="local", GOSUMDB="off", GOPROXY=(xray / "proxy").as_uri(),
                 GOPRIVATE="", GONOPROXY="", GOMODCACHE=str(Path(stage, "xray-modules")))
     if subprocess.check_output([go, "env", "GOVERSION"], cwd=xray, env=xenv, text=True).strip() != "go" + info["go"]:

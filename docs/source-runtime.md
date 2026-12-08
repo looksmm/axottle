@@ -14,6 +14,18 @@ python3 scripts/open-core/build-runtime.py ./dist-source
 
 В каталоге появятся linux-amd64, linux-arm64 и build.json с коммитом и SHA-256. Для одной архитектуры укажите --arch amd64 или --arch arm64.
 
+## Восстановление из комплекта исходников
+
+Комплект содержит репозиторий в формате Git bundle, каталог `inputs` с зависимостями панели из go.sum и package-lock.json и архив исходников Xray. Git, Go, Node.js, npm и Python должны быть установлены на машине сборки. После распаковки выполните:
+
+~~~sh
+git clone -b axottle/independent-source ./axottle.bundle axottle
+cd axottle
+python3 scripts/open-core/build-runtime.py ../dist --inputs ../inputs --xray-source ../axottle-xray-source-v2.0.5.tar.gz
+~~~
+
+Сборщик использует локальные архивы, чистый кэш Go-модулей и npm в режиме offline. Подготовить новый каталог зависимостей для ревизии со сменой lock-файлов можно через `python3 scripts/open-core/mirror-inputs.py ../inputs`. Для проверки собранного стека на Linux с установленным PostgreSQL и pg_config запустите от обычного пользователя `python3 scripts/open-core/smoke-runtime.py ../dist/linux-arm64` или укажите каталог amd64. Проверка создаёт временную БД и удаляет её после завершения.
+
 ## Первый запуск на стенде
 
 Создайте отдельную пустую базу PostgreSQL, доступную пользователю приложения. Запускайте панель от обычного пользователя. Core и Engine одной архитектуры должны лежать рядом. На ноде поместите Agent и Xray в один каталог. Укажите строку подключения, постоянный секрет, абсолютный каталог данных и внешний HTTPS-адрес. Команда ниже слушает только loopback. Для удалённых нод направьте HTTPS своего домена на этот внутренний HTTP-порт.
