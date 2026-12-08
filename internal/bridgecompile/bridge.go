@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
+
 	"reflect"
 	"sort"
 	"strings"
@@ -19,6 +19,8 @@ type Block struct {
 	ID   string
 	Type string
 	Data struct {
+		Name                string
+		PoolMembers         []string `json:"pool_member_tags"`
 		Assigned            []string `json:"assigned_node_ids"`
 		Group               string   `json:"node_group_id"`
 		Advanced            struct{ Port int }
@@ -66,11 +68,21 @@ type graph struct {
 	Edges  []Edge
 }
 type Member struct {
+	Tag        string `json:"tag"`
 	Address    string `json:"address"`
 	Port       int    `json:"port"`
 	SourceIPv6 bool   `json:"ipv6_source"`
 }
+type Choice struct {
+	Member
+	Published bool `json:"published"`
+	Selected  bool `json:"selected"`
+}
 type Branch struct {
+	BlockID  string   `json:"block_id"`
+	Name     string   `json:"name"`
+	Choices  []Choice `json:"choices"`
+	Missing  int      `json:"missing,omitempty"`
 	Group    string   `json:"group_id"`
 	Strategy string   `json:"strategy"`
 	Members  []Member `json:"members"`
@@ -217,43 +229,20 @@ func rule(e Edge, entry, balancer string) (object, error) {
 	r["domain"] = domains
 	return r, nil
 }
-func members(cfg, bal object, prefix string) ([]Member, error) {
-	out := []Member{}
-	seen := map[string]bool{}
-	for _, v := range array(bal, "selector") {
-		tag, ok := v.(string)
-		if !ok || seen[tag] || !strings.HasPrefix(tag, "transit-member-"+prefix) {
-			return nil, errors.New("ambiguous transit selector")
-		}
-		seen[tag] = true
-		// Xray selectors match by prefix. Count all expanded matches before accepting a member.
-		o, err := named(array(cfg, "outbounds"), "tag", tag, true)
-		if err != nil || str(o, "tag") != tag || str(o, "protocol") != "vless" {
-			return nil, errors.New("selector does not resolve to exactly one VLESS outbound")
-		}
-		targets := array(obj(o, "settings"), "vnext")
-		if len(targets) != 1 {
-			return nil, errors.New("missing published transit endpoint")
-		}
-		target, _ := targets[0].(object)
-		port, _ := target["port"].(json.Number)
-		n, err := port.Int64()
-		if err != nil || n < 1 || n > 65535 || str(target, "address") == "" {
-			return nil, errors.New("invalid transit endpoint")
-		}
-		ip, _ := netip.ParseAddr(str(o, "sendThrough"))
-		out = append(out, Member{str(target, "address"), int(n), ip.Is6()})
-	}
-	if len(out) == 0 {
-		return nil, errors.New("empty published pool")
-	}
-	return out, nil
-}
 
 // Compile uses the graph for listener parameters, rule conditions, order and
 // Internet strategy. It keeps authenticated relay outbounds, probes, auxiliary
 // dispatch rules and pool strategies from the operator-selected baseline.
 func Compile(graphJSON, profileJSON []byte) (Result, error) {
+	return compile(graphJSON, profileJSON, false)
+}
+
+// InspectPools also returns a stale draft when a previously selected outbound has disappeared.
+func InspectPools(graphJSON, profileJSON []byte) (Result, error) {
+	return compile(graphJSON, profileJSON, true)
+}
+
+func compile(graphJSON, profileJSON []byte, inspect bool) (Result, error) {
 	var g graph
 	result := Result{Changed: []string{}, Branches: []Branch{}}
 	if err := json.Unmarshal(graphJSON, &g); err != nil {
@@ -341,11 +330,11 @@ func Compile(graphJSON, profileJSON []byte) (Result, error) {
 				return result, errors.New("two transit blocks resolve to the same balancer")
 			}
 			balancerTags[bt] = true
-			mm, err := members(cfg, bal, prefix)
+			branch, err := resolvePool(cfg, bal, b, prefix, inspect)
 			if err != nil {
 				return result, err
 			}
-			result.Branches = append(result.Branches, Branch{b.Data.Group, str(obj(bal, "strategy"), "type"), mm})
+			result.Branches = append(result.Branches, branch)
 			handled[b.ID] = true
 		}
 		r, err := rule(edge, entryTag, str(bal, "tag"))

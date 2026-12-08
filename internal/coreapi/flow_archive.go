@@ -104,7 +104,6 @@ func graphSize(data []byte) (int, int, error) {
 }
 
 func (s *Server) saveFlowArchive(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	base, err := strconv.Atoi(r.Header.Get("X-Axottle-Base-Revision"))
 	if err != nil || base < 0 || name == "" || utf8.RuneCountInString(name) > 120 {
@@ -120,6 +119,19 @@ func (s *Server) saveFlowArchive(w http.ResponseWriter, r *http.Request) {
 		} else {
 			failure(w, 400, "could not read flow")
 		}
+		return
+	}
+	s.writeArchive(w, r, name, base, data, nil)
+}
+
+type revisionBinding struct {
+	flow, origin, host string
+}
+
+func (s *Server) writeArchive(w http.ResponseWriter, r *http.Request, name string, base int, data []byte, binding *revisionBinding) {
+	ctx := r.Context()
+	if len(data) > 4<<20 {
+		failure(w, 413, "flow exceeds 4 MiB")
 		return
 	}
 	blocks, edges, err := graphSize(data)
@@ -143,15 +155,19 @@ func (s *Server) saveFlowArchive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var id string
+	var id, origin, host string
 	var current int
-	err = tx.QueryRowContext(ctx, "SELECT id,revision FROM fork_flow_archives WHERE project_id=$1 AND name=$2 FOR UPDATE", project, name).Scan(&id, &current)
+	err = tx.QueryRowContext(ctx, "SELECT id,revision,bridge_origin,bridge_host FROM fork_flow_archives WHERE project_id=$1 AND name=$2 FOR UPDATE", project, name).Scan(&id, &current, &origin, &host)
 	if errors.Is(err, sql.ErrNoRows) {
 		failure(w, 409, "flow revision changed")
 		return
 	}
 	if err != nil {
 		failure(w, 503, "flow archive unavailable")
+		return
+	}
+	if binding != nil && (id != binding.flow || origin != binding.origin || host != binding.host) {
+		failure(w, 409, "Привязка точки изменилась. Обновите список выходов")
 		return
 	}
 	if current > 0 {

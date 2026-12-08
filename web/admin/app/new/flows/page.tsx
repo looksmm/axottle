@@ -7,6 +7,7 @@ import { FormField, Input } from "@/components/new/input";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 
+import { FlowPools } from "./pools";
 import {BridgeConnection,BridgeCheck} from "./bridge";
 
 type Flow = { revisions:number[]; restored_active?:number; bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
@@ -105,6 +106,10 @@ function Archive({ project }: { project: string }) {
             <Button variant="outline" disabled={busy} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
             <Button variant="subtle" disabled={busy} onClick={() => { select(f); input.current?.focus(); }}>{t("Новая версия", "New version")}</Button>
           </div>}
+          {f.bridge_host && session.can("remnawave.view") && <FlowPools key={f.id+"-p-"+f.revision+"-"+(versions[f.id]||f.revision)+"-"+f.bridge_host}
+            project={project} path={path+"/"+encodeURIComponent(f.id)+"/"+(versions[f.id]||f.revision)+"/pool-members"}
+            editable={session.can("connection_units.edit") && Number(versions[f.id]||f.revision)===f.revision}
+            onSaved={async revision=>{ setVersions(v=>({...v,[f.id]:String(revision)}));setStatus(t("Черновик сохранён","Draft saved")+" · v"+revision);await refresh(); }}/>}
           {session.can("remnawave.view") && <BridgeCheck key={f.id+"-"+f.revision+"-"+(versions[f.id]||f.revision)} project={project} flow={f.id} revision={Number(versions[f.id]||f.revision)} host={f.bridge_host} refresh={refresh}/>}
         </div>)}
     </Card>

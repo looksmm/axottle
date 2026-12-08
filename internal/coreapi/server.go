@@ -33,6 +33,7 @@ type Config struct {
 type Server struct {
 	secrets            *secretstore.Service
 	sourceEngine       bool
+	restoredInventory  bool
 	db                 *db.DB
 	auth               *auth.Service
 	setup              *setup.Service
@@ -90,7 +91,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 			}
 		}
 	}
-	s := &Server{secrets: secrets, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
+	s := &Server{secrets: secrets, restoredInventory: legacy, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
 		projects: projects.NewService(database.DB), audit: audit.NewService(database, logger)}
 	if err := s.setup.ConfigureBootstrap(cfg.DataDir); err != nil {
 		database.Close()
@@ -170,6 +171,8 @@ func (s *Server) routes() {
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/publication", s.guard(auth.PermUnitsApply, s.projectNodes(s.publishBridge)))
 		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/publication", s.guard(auth.PermUnitsApply, s.projectNodes(s.publishBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsView, s.projectNodes(s.checkBridge)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsView, s.projectNodes(s.poolMembers)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsEdit, s.projectNodes(s.poolMembers)))
 		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsEdit, s.projectNodes(s.checkBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))
 		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsEdit, s.projectNodes(s.saveFlowArchive)))
