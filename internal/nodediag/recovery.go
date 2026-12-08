@@ -64,7 +64,7 @@ var watchers struct {
 	nodes map[string]*watch
 }
 
-func FollowInstall(r *http.Request, node string, started time.Time, read, post engineReader) {
+func FollowInstall(r *http.Request, node string, started time.Time, read, post engineReader, write engineWriter) {
 	project := r.Header.Get("X-Axottle-Project")
 	if !id.MatchString(node) || !id.MatchString(project) {
 		return
@@ -97,7 +97,7 @@ func FollowInstall(r *http.Request, node string, started time.Time, read, post e
 			watchers.Unlock()
 			cancel()
 		}()
-		monitorInstall(req, node, started, read, post, func(d time.Duration) bool {
+		verified := monitorInstall(req, node, started, read, post, func(d time.Duration) bool {
 			t := time.NewTimer(d)
 			defer t.Stop()
 			select {
@@ -107,23 +107,29 @@ func FollowInstall(r *http.Request, node string, started time.Time, read, post e
 				return true
 			}
 		})
+		if verified != "" && ctx.Err() == nil {
+			var s siteDeployment
+			if read(req, "/api/v1/nodes/"+node+"/selfsteal", &s) == 200 && s.Deployment.Node == node && s.Deployment.Metadata.Task == verified && s.Deployment.Enabled {
+				(publisher{read, write}).start(req, publishKey(req, node, s), s)
+			}
+		}
 	}()
 }
 
-func monitorInstall(r *http.Request, node string, started time.Time, read, post engineReader, sleep func(time.Duration) bool) {
+func monitorInstall(r *http.Request, node string, started time.Time, read, post engineReader, sleep func(time.Duration) bool) string {
 	const success = "succeeded"
 	path := "/api/v1/nodes/" + node
 	var deployment, template, schedule string
-	retried := false
+	retried, verifyScheduled := false, false
 	for sleep(2 * time.Second) {
 		var state watchState
 		if read(r, path+"/selfsteal", &state) != 200 {
-			return
+			return ""
 		}
 		d := state.Deployment
 		m := d.Metadata
 		if d.Node != node || !id.MatchString(d.ID) || !d.Enabled || d.Template == "" {
-			return
+			return ""
 		}
 		ts, err := time.Parse(time.RFC3339Nano, m.Scheduled)
 		if err != nil || ts.Before(started.Add(-time.Second)) {
@@ -136,13 +142,19 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 			schedule = m.Scheduled
 		}
 		if d.ID != deployment || d.Template != template {
-			return
+			return ""
 		}
 		if m.Scheduled != schedule {
-			return
+			return ""
 		}
 		if m.Kind == "decoy.verify" {
-			return
+			if m.Status == success && id.MatchString(m.Task) {
+				return m.Task
+			}
+			if m.Status == "failed" {
+				return ""
+			}
+			continue
 		}
 		if m.Kind != "decoy.install" || !id.MatchString(m.Task) {
 			continue
@@ -150,29 +162,62 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 		if m.Status != success && m.Status != "failed" {
 			continue
 		}
+		if verifyScheduled {
+			continue
+		}
 		var task installFailure
 		if read(r, path+"/agent/tasks/"+m.Task, &task) != 200 || task.ID != m.Task || task.Node != node || task.Kind != "decoy.install" || task.Status != m.Status || task.Payload.Deployment != d.ID {
-			return
+			return ""
 		}
 		if m.Status == success {
-			post(r, "/api/v1/decoy/deployments/"+d.ID+"/verify", nil)
-			return
+			code := post(r, "/api/v1/decoy/deployments/"+d.ID+"/verify", nil)
+			if code < 200 || code >= 300 {
+				return ""
+			}
+			verifyScheduled = true
+			continue
 		}
 		if retried || !repairable(task.Error+" "+task.Result.Error+" "+task.Result.Message) || !sleep(32*time.Second) {
-			return
+			return ""
 		}
 		var latest watchState
 		if read(r, path+"/selfsteal", &latest) != 200 || latest.Deployment != d {
-			return
+			return ""
 		}
 		// A timeout or ambiguous write never triggers another install.
 		retryAt := time.Now()
 		code := post(r, path+"/selfsteal/deploy", nil)
 		if code < 200 || code >= 300 {
-			return
+			return ""
 		}
 		retried = true
 		started = retryAt
 		schedule = ""
 	}
+	return ""
+}
+
+// The library also dispatches a reinstall by deployment ID.
+func InstallDeployment(r *http.Request) string {
+	if r.Method != "POST" {
+		return ""
+	}
+	path, ok := strings.CutPrefix(r.URL.Path, "/api/v1/decoy/deployments/")
+	deployment, operation, ok2 := strings.Cut(path, "/")
+	if ok && ok2 && id.MatchString(deployment) && (operation == "deploy" || operation == "install") {
+		return deployment
+	}
+	return ""
+}
+
+func DeploymentNode(r *http.Request, deployment string, read engineReader) string {
+	var d struct {
+		ID      string
+		Node    string `json:"node_id"`
+		Enabled bool
+	}
+	if read(r, "/api/v1/decoy/deployments/"+deployment, &d) == 200 && d.ID == deployment && d.Enabled && id.MatchString(d.Node) {
+		return d.Node
+	}
+	return ""
 }

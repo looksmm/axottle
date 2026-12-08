@@ -18,6 +18,9 @@ var install string
 //go:embed recover.py
 var helper string
 
+//go:embed renew-nginx.sh
+var renewHook string
+
 func Installer(res *http.Response) error {
 	if res.StatusCode != 200 {
 		return nil
@@ -40,7 +43,7 @@ func Installer(res *http.Response) error {
 		var out bytes.Buffer
 		out.Write(raw[:at])
 		out.WriteString("\nif [ \"$AXE_ROLE\" = node ]; then\n(\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n")
-		for _, file := range []struct{ name, content string }{{"recover.py", helper}, {"install.sh", install}} {
+		for _, file := range []struct{ name, content string }{{"recover.py", helper}, {"install.sh", install}, {"renew-nginx.sh", renewHook}} {
 			fmt.Fprintf(&out, "cat >\"$work/%s\" <<'AXOTTLE_SITE_PAYLOAD'\n%s\nAXOTTLE_SITE_PAYLOAD\n", file.name, file.content)
 		}
 		out.WriteString("sh \"$work/install.sh\"\n) || echo 'SelfSteal recovery installation failed; check the installer output.' >&2\n(\n")

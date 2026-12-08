@@ -7,6 +7,10 @@ lib=/usr/local/lib/axottle-site-recovery
 install -d -o root -g root -m 755 "$lib"
 install -o root -g root -m 644 "$(dirname "$0")/recover.py" "$lib/recover.py.new"
 mv -f "$lib/recover.py.new" "$lib/recover.py"
+hooks=/etc/letsencrypt/renewal-hooks/deploy
+[ -d "$hooks" ] || install -d -o root -g root -m 755 "$hooks"
+install -o root -g root -m 755 "$(dirname "$0")/renew-nginx.sh" "$hooks/axottle-selfsteal-nginx.new"
+mv -f "$hooks/axottle-selfsteal-nginx.new" "$hooks/axottle-selfsteal-nginx"
 cat >/etc/systemd/system/axottle-site-recovery.service <<'UNIT'
 [Unit]
 Description=Restore read access to published Axottle SelfSteal sites

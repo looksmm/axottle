@@ -23,6 +23,8 @@ type siteDeployment struct {
 		ID           string `json:"id"`
 		Node         string `json:"node_id"`
 		Domain       string `json:"domain"`
+		Enabled      bool   `json:"enabled"`
+		Root         string `json:"deployed_path"`
 		LastDeployed string `json:"last_deployed_at"`
 		Metadata     struct {
 			LastScheduled       string `json:"last_install_scheduled_at"`
@@ -32,9 +34,10 @@ type siteDeployment struct {
 		} `json:"metadata"`
 	} `json:"deployment"`
 	Validation struct {
-		Domain string `json:"domain"`
-		Bound  bool   `json:"domain_bound"`
-		IP     string `json:"node_ip"`
+		Domain   string `json:"domain"`
+		SSLValid bool   `json:"ssl_valid"`
+		Bound    bool   `json:"domain_bound"`
+		IP       string `json:"node_ip"`
 	} `json:"validation"`
 }
 
