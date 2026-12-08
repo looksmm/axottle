@@ -11,6 +11,27 @@ import (
 	"time"
 )
 
+// Keep a bounded number of copy buffers between proxied requests and streams.
+type copyBuffers chan []byte
+
+func (p copyBuffers) Get() []byte {
+	select {
+	case b := <-p:
+		return b
+	default:
+		return make([]byte, 32<<10)
+	}
+}
+
+func (p copyBuffers) Put(b []byte) {
+	select {
+	case p <- b:
+	default:
+	}
+}
+
+var proxyBuffers = make(copyBuffers, 8)
+
 // Proxy keeps the original Host, URL, cookies and streaming responses. Only the
 // trusted core constructs forwarding headers; the engine performs all of its
 // existing session, project and module permission checks.
@@ -29,6 +50,7 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 	target := &url.URL{Scheme: "http", Host: "engine"}
 	ordinary := &httputil.ReverseProxy{
 		Transport:      c.transport,
+		BufferPool:     proxyBuffers,
 		ModifyResponse: project,
 		FlushInterval:  -1,
 		Rewrite: func(p *httputil.ProxyRequest) {

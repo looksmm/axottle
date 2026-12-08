@@ -32,6 +32,30 @@ type change struct {
 	Document json.RawMessage `json:"document"`
 }
 
+// A collapsed editor needs only the live binding and the name of its template.
+func summary(ctx context.Context, p point, v state) (editor, error) {
+	out := editor{Point: p, Owned: v.owned, Pinned: v.pinned, Issue: v.lastError}
+	h, err := p.api.host(ctx, p.ID)
+	if err != nil {
+		return out, err
+	}
+	out.Actual = h.Template
+	if h.Template != "" && h.Template != v.owned {
+		if !uuid.MatchString(h.Template) {
+			return out, fail(409, "Некорректный UUID назначенного шаблона.")
+		}
+		var label templateLabel
+		if err := p.api.call(ctx, "GET", "/subscription-templates/"+h.Template, nil, &label); err != nil {
+			return out, err
+		}
+		if label.ID != h.Template || label.Type != "XRAY_JSON" {
+			return out, fail(409, "Выбранный шаблон не относится к Xray JSON.")
+		}
+		out.Templates = []template{{ID: label.ID, Name: label.Name, Type: label.Type}}
+	}
+	return out, nil
+}
+
 func view(ctx context.Context, p point, v state, id string) (editor, error) {
 	out := editor{Point: p, Pinned: v.pinned, Owned: v.owned, Issue: v.lastError}
 	h, err := p.api.host(ctx, p.ID)

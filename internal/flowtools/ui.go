@@ -2,13 +2,17 @@ package flowtools
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 //go:embed canvas.js
@@ -41,41 +45,41 @@ var listenersScript []byte
 //go:embed operations.css
 var stylesheet []byte
 
-func Styles(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" && r.Method != "HEAD" {
-		w.WriteHeader(405)
-		return
-	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	if r.Method == "GET" {
-		_, _ = w.Write(stylesheet)
-	}
-}
-
 var Build = "dev"
 var ChannelOnly string
 
-func Script(w http.ResponseWriter, r *http.Request) {
+var scriptAsset = sync.OnceValues(func() ([]byte, string) {
+	body := bytes.Join([][]byte{
+		[]byte("const flowLinksEnabled = " + strconv.FormatBool(ChannelOnly != "true") + ";\n"),
+		script, diagnosticsScript, ipv6Script, warpScript, regionScript, listenersScript, localRealityScript, pointJSONScript, operationsScript,
+	}, nil)
+	return body, assetETag(body)
+})
+
+func assetETag(data []byte) string { return fmt.Sprintf(`"%x"`, sha256.Sum256(data)) }
+
+var styleETag = assetETag(stylesheet)
+
+func serveAsset(w http.ResponseWriter, r *http.Request, kind string, body []byte, etag string) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		w.WriteHeader(405)
 		return
 	}
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Content-Type", kind)
+	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Axottle-Flow-Build", Build)
-	if r.Method == "GET" {
-		_, _ = io.WriteString(w, "const flowLinksEnabled = "+strconv.FormatBool(ChannelOnly != "true")+";\n")
-		_, _ = w.Write(script)
-		_, _ = w.Write(diagnosticsScript)
-		_, _ = w.Write(ipv6Script)
-		_, _ = w.Write(warpScript)
-		_, _ = w.Write(regionScript)
-		_, _ = w.Write(listenersScript)
-		_, _ = w.Write(localRealityScript)
-		_, _ = w.Write(pointJSONScript)
-		_, _ = w.Write(operationsScript)
+	if Build != "dev" && r.URL.Query().Get("v") == Build {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+}
+func Styles(w http.ResponseWriter, r *http.Request) {
+	serveAsset(w, r, "text/css; charset=utf-8", stylesheet, styleETag)
+}
+func Script(w http.ResponseWriter, r *http.Request) {
+	body, tag := scriptAsset()
+	w.Header().Set("X-Axottle-Flow-Build", Build)
+	serveAsset(w, r, "text/javascript; charset=utf-8", body, tag)
 }
 func Document(r *http.Request) bool {
 	return r.Method == "GET" && strings.Contains(r.Header.Get("Accept"), "text/html") && r.Header.Get("RSC") == "" && r.Header.Get("Range") == "" && (r.URL.Path == "/" || r.URL.Path == "/login" || r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/new/") || r.URL.Path == "/new")
@@ -90,7 +94,12 @@ func Inject(resp *http.Response) error {
 		return nil
 	}
 	body := resp.Body
-	prefix, err := io.ReadAll(io.LimitReader(body, max+1))
+	var buf bytes.Buffer
+	if resp.ContentLength > 0 {
+		buf.Grow(int(resp.ContentLength) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(io.LimitReader(body, max+1))
+	prefix := buf.Bytes()
 	if err != nil {
 		_ = body.Close()
 		return err
@@ -103,18 +112,21 @@ func Inject(resp *http.Response) error {
 		return nil
 	}
 	_ = body.Close()
+	var content io.Reader = bytes.NewReader(prefix)
+	length := len(prefix)
 	i := bytes.LastIndex(prefix, []byte("</body>"))
 	if i >= 0 {
 		versionQuery := "?v=" + url.QueryEscape(Build)
 		marker := []byte(`<link rel="stylesheet" href="/axottle-assets/operations.css` + versionQuery + `"><script type="module" src="/axottle-assets/flow-tools.js` + versionQuery + `"></script>`)
-		prefix = bytes.Join([][]byte{prefix[:i], marker, prefix[i:]}, nil)
+		content = io.MultiReader(bytes.NewReader(prefix[:i]), bytes.NewReader(marker), bytes.NewReader(prefix[i:]))
+		length += len(marker)
 		for _, key := range []string{"ETag", "Last-Modified", "Content-MD5", "Accept-Ranges", "Digest"} {
 			resp.Header.Del(key)
 		}
 		resp.Header.Set("Cache-Control", "private, no-store")
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(prefix))
-	resp.ContentLength = int64(len(prefix))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(prefix)))
+	resp.Body = io.NopCloser(content)
+	resp.ContentLength = int64(length)
+	resp.Header.Set("Content-Length", strconv.Itoa(length))
 	return nil
 }
