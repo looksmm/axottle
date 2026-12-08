@@ -179,20 +179,17 @@ function mountLocalReality(flow){
         const nodes=shown.nodes||[{name:shown.name}];
         status.textContent='Проверяем с нод: '+nodes.map(n=>n.name).join(', ')+'…';
         const deadline=Date.now()+100000;
-        async function verify(node){
-          let job=await localRealityRequest(prefix+'check',{...key,block:node.block});
-          while(job.state==='pending'&&Date.now()<deadline&&valid()){
-            await pause(1500);if(!valid())return;
-            job=await localRealityRequest(prefix+'status?job='+encodeURIComponent(job.id));
-          }
-          if(!valid())return;
-          if(!['ready','planned_ready'].includes(job.state))throw Error(node.name+' · '+(localRealityMessages[job.state]||'Агент не подтвердил проверку.'));
-          return job;
+        let jobs=await localRealityRequest(prefix+'checks',key);
+        if(!Array.isArray(jobs)||jobs.length!==nodes.length)throw Error('Панель не подтвердила задания для всех нод.');
+        const group=jobs.map(j=>j.id).join(',');
+        while(jobs.some(j=>j.state==='pending')&&Date.now()<deadline&&valid()){
+          await pause(2500);if(!valid())return;
+          jobs=await localRealityRequest(prefix+'statuses?job='+encodeURIComponent(group));
+          if(!Array.isArray(jobs)||jobs.map(j=>j.id).join(',')!==group)throw Error('Панель не подтвердила состав проверки.');
         }
-        const checks=await Promise.allSettled(nodes.map(verify));
         if(!valid())return;
-        const failed=checks.find(c=>c.status==='rejected');if(failed)throw failed.reason;
-        const jobs=checks.map(c=>c.value);
+        const failed=jobs.find(j=>!['ready','planned_ready'].includes(j.state));
+        if(failed)throw Error(failed.name+' · '+(localRealityMessages[failed.state]||'Агент не подтвердил проверку.'));
         const prepared=jobs.filter(j=>j.state==='planned_ready').map(j=>j.name);
         const verified={prepared,id:jobs.map(j=>j.id).join(','),name:jobs.map(j=>j.name).join(', ')};
         status.textContent='Проверено с нод: '+verified.name+'.';

@@ -159,7 +159,11 @@ def main(action):
             try:
                 exe=work/"core"
                 download(RELEASES+"/download/"+tag+"/axottle-core-linux-"+ARCH,exe,128<<20)
-                if hashlib.sha256(exe.read_bytes()).hexdigest()!=digest:
+                checksum=hashlib.sha256()
+                with exe.open("rb") as stream:
+                    for block in iter(lambda: stream.read(256 * 1024), b""):
+                        checksum.update(block)
+                if checksum.hexdigest()!=digest:
                     raise ValueError("Core checksum mismatch")
                 os.chmod(exe,0o755)
                 os.replace(exe,STATE/("core-"+str(number)))

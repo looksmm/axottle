@@ -171,3 +171,23 @@ func TestEachPhysicalNodeRequiresItsOwnLoopbackProof(t *testing.T) {
 		t.Fatal("unrelated failure allowed")
 	}
 }
+
+func TestGroupChecksAtomicAndIdempotent(t *testing.T) {
+	s := LocalReality{}
+	p := realityPlan{Project: "project", Flow: "flow", ID: "plan", Revision: "revision"}
+	targets := []localSelection{{Node: "a", Agent: "one", Block: "first"}, {Node: "b", Agent: "two", Block: "second"}}
+	now := time.Now()
+	first, code := s.queueChecks(p, targets, now)
+	if code != 202 || len(first) != 2 {
+		t.Fatal("missing group")
+	}
+	again, code := s.queueChecks(p, targets, now)
+	if code != 202 || again[0].ID != first[0].ID || again[1].ID != first[1].ID || len(s.jobs) != 2 {
+		t.Fatal("duplicate jobs")
+	}
+	other := p
+	other.Revision = "new"
+	if _, code := s.queueChecks(other, []localSelection{{Node: "c", Agent: "three", Block: "third"}, targets[1]}, now); code != 409 || len(s.jobs) != 2 {
+		t.Fatal("partially queued conflicting group")
+	}
+}
