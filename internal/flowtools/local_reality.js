@@ -1,6 +1,22 @@
 // The server derives the socket and node from the plan and verifies the signed
 // agent's result again at apply time. No generic force flag is set in the UI.
 let localReviewedPlan;
+// Keep only enough of the native preview to show the action. The checks
+// endpoint resolves ownership and verifies the revision before queuing work.
+function localPreviewIssues(plan){
+  const issues=plan.issues;
+  if(plan.status!=='failed'||plan.dns_preflight?.status!=='ready'||plan.firewall_preflight?.status!=='ready'||
+     plan.reality_preflight?.status!=='blocked'||!Array.isArray(issues)||!issues.length||issues.length>32)return [];
+  const targets=[];
+  for(const issue of issues){
+    const params=issue?.params;
+    const match=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(params?.target);
+    if(issue?.code!=='flow.reality_target_preflight_failed'||issue.severity!=='error'||issue.field!=='reality.dest'||
+       !issue.block_id||params?.probe_source!=='panel'||params.status!=='tcp_failed'||!match||Number(match[1])>65535)return [];
+    targets.push(params.target);
+  }
+  return targets;
+}
 function watchLocalCompile(input,init,fetcher){
   const request=input instanceof Request?input:null;
   const url=new URL(request?.url||input,location.href);
@@ -30,7 +46,7 @@ function watchLocalCompile(input,init,fetcher){
       try{
         const p=await response.clone().json();
         if(p.project_id===ticket.workspace&&p.bundle_id===flow&&p.id&&p.revision){
-          ticket.id=p.id;ticket.revision=p.revision;
+          ticket.id=p.id;ticket.revision=p.revision;ticket.targets=localPreviewIssues(p);
         }
       }catch{}
     }
@@ -156,31 +172,23 @@ function mountLocalReality(flow){
   }
   const owner=details?.closest('li')||details?.parentElement;
   const old=dialog.querySelector('[data-ops-kind=localreality]');
-  if(!owner||review?.flow!==flow||review.workspace!==project()||!review.id){old?.remove();return;}
+  if(!owner||review?.flow!==flow||review.workspace!==project()||!review.targets?.some(target=>details.textContent.includes(target))){old?.remove();return;}
   opsMount(owner,'localreality:'+flow+':'+review.id,box=>{
     const workspace=project(),valid=()=>localReviewedPlan===review&&box.isConnected&&dialog.isConnected&&project()===workspace&&location.pathname.match(flowPath)?.[1]===flow;
     const prefix=encodeURIComponent(flow)+'/';
     const status=element('span','',diagText);status.setAttribute('role','status');
-    const btn=element('button','Исправить',diagStyle);btn.type='button';btn.disabled=true;
+    const btn=element('button','Исправить',diagStyle);btn.type='button';
     box.className='flex flex-wrap items-center gap-2';box.append(btn,status);
-    let shown;
-    const load=async()=>{
-      try{
-        const p=await localRealityRequest(prefix+'plan');if(!valid())return;
-        if(p.plan!==review.id||p.revision!==review.revision||!details.textContent.includes(p.target.address)){status.textContent='План обновился. Нажмите «Проверить заново».';btn.hidden=true;return;}
-        shown=p;btn.disabled=false;
-      }catch(e){if(!valid())return;if(e.status===422){box.hidden=true;return;}status.textContent=e.message;btn.hidden=true;}
-    };
-    void load();
     btn.onclick=async()=>{
-      if(btn.disabled||!shown||!valid())return;btn.disabled=true;
+      if(btn.disabled||!valid())return;btn.disabled=true;
       try{
-        const key={plan:shown.plan,revision:shown.revision};
-        const nodes=shown.nodes||[{name:shown.name}];
-        status.textContent='Проверяем с нод: '+nodes.map(n=>n.name).join(', ')+'…';
+        status.textContent='Проверяем текущий план…';
+        let jobs=await localRealityRequest(prefix+'checks',{plan:review.id,revision:review.revision});
+        if(!valid())return;
+        if(!Array.isArray(jobs)||jobs.length!==review.targets.length||jobs.some(j=>!j?.id)||
+           new Set(jobs.map(j=>j.id)).size!==jobs.length)throw Error('Панель не подтвердила задания для всех нод.');
+        status.textContent='Проверяем с нод: '+jobs.map(j=>j.name).join(', ')+'…';
         const deadline=Date.now()+100000;
-        let jobs=await localRealityRequest(prefix+'checks',key);
-        if(!Array.isArray(jobs)||jobs.length!==nodes.length)throw Error('Панель не подтвердила задания для всех нод.');
         const group=jobs.map(j=>j.id).join(',');
         while(jobs.some(j=>j.state==='pending')&&Date.now()<deadline&&valid()){
           await pause(2500);if(!valid())return;
@@ -193,7 +201,7 @@ function mountLocalReality(flow){
         const prepared=jobs.filter(j=>j.state==='planned_ready').map(j=>j.name);
         const verified={prepared,id:jobs.map(j=>j.id).join(','),name:jobs.map(j=>j.name).join(', ')};
         status.textContent='Проверено с нод: '+verified.name+'.';
-        if(!shown.changes){btn.hidden=true;return;}
+        if(!jobs.every(j=>j.changes===true)){btn.hidden=true;return;}
         await presentLocalReview(review,dialog,verified,valid);
       }catch(e){if(valid())status.textContent=e.message;}
       finally{if(valid())btn.disabled=false;}

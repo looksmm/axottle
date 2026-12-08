@@ -54,3 +54,33 @@ test('fix only refreshes the reviewed preview; confirmation belongs to the nativ
   assert.equal((await (await opener.preview).json()).status,'failed');
   assert.deepEqual(requests,['compile','review','compile','review','compile']);
 });
+
+test('opening a failed native preview costs no extra read and Fix requests the exact shown revision',async()=>{
+  const workspace='proj',flow='bridge',requests=[],buttons=[];
+  const details={textContent:'flow.reality_target_preflight_failed [::1]:2053',closest:()=>({})};
+  const dialog={innerText:'План изменений',querySelectorAll:()=>[details],querySelector:()=>null,isConnected:true};
+  const where=new URL('https://panel.test/new/connection-units/bridge');
+  const lib=vm.createContext({Request,Response,URL,Headers,location:where,flowPath:/connection-units\/([\w-]+)/,
+    project:()=>workspace,opsSchedule(){},document:{querySelectorAll:()=>[dialog]},diagStyle:'',diagText:'',
+    element:(tag)=>{const e={setAttribute(){}};if(tag==='button')buttons.push(e);return e;},
+    opsMount:(_owner,_kind,mount)=>mount({append(){},isConnected:true}),
+    fetch:async(path,req)=>{
+      requests.push([path,JSON.parse(req.body)]);
+      return Response.json([{id:'job',state:'ready',name:'NE-1',changes:false}],{status:202});
+    }});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'local_reality.js'),'utf8'),lib);
+  const issue={code:'flow.reality_target_preflight_failed',severity:'error',field:'reality.dest',block_id:'node',
+    params:{probe_source:'panel',status:'tcp_failed',target:'[::1]:2053'}};
+  const p={id:'plan',revision:'rev',bundle_id:flow,project_id:workspace,status:'failed',dns_preflight:{status:'ready'},
+    firewall_preflight:{status:'ready'},reality_preflight:{status:'blocked'},issues:[issue]};
+  const compile=()=>lib.watchLocalCompile('/api/v1/connection-units/bridge/compile',{method:'POST'},async()=>Response.json(p));
+  await compile();lib.mountLocalReality(flow);
+  assert.equal(buttons.length,1);assert.deepEqual(requests,[]);
+  await buttons[0].onclick();
+  assert.deepEqual(requests,[['/api/v1/flow-tools/local-reality/bridge/checks',{plan:'plan',revision:'rev'}]]);
+  assert.equal(buttons[0].hidden,true);
+  p.issues.push({code:'lint.critical'});
+  await compile();lib.mountLocalReality(flow);assert.equal(buttons.length,1);
+  p.issues=[{...issue,params:{...issue.params,target:'[::1]:70000'}}];
+  await compile();lib.mountLocalReality(flow);assert.equal(buttons.length,1);
+});
