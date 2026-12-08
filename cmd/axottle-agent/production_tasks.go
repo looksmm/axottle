@@ -58,6 +58,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	switch t.Kind {
 	case "service.status":
 		result.Result, err = productionServices(ctx, t.Payload)
+	case "logs.tail":
+		result.Result, err = productionLogs(ctx, t.Payload)
 	case "metrics.collect_now":
 		var args struct{ Reason string }
 		d := json.NewDecoder(bytes.NewReader(t.Payload))

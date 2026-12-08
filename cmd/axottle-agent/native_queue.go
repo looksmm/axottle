@@ -12,7 +12,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
-	"strings"
+
 	"time"
 
 	"github.com/looksmm/axottle/internal/version"
@@ -40,7 +40,7 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 	}
 	raw, err := io.ReadAll(io.LimitReader(input, 4097))
 	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &reg) != nil || reg.Purpose != "isolated-queue-check" ||
-		!strings.HasPrefix(reg.Token, "axa_") || len(reg.Token) < 32 || len(reg.Token) > 256 || strings.ContainsAny(reg.Token, "\r\n\t ") {
+		!validNativeToken(reg.Token) {
 		return errors.New("expected a dedicated native queue check registration on stdin")
 	}
 	if reg.ManagedEgressNode != "" && !nativeTaskID.MatchString(reg.ManagedEgressNode) {
@@ -66,7 +66,7 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); streamNativeHealth(ctx, httpClient, origin, reg.Token) }()
+		go func() { defer close(done); streamNativeHealth(ctx, httpClient, origin, reg.Token, 20*time.Second) }()
 		defer func() { cancel(); <-done }()
 	}
 	return serveNativeQueue(ctx, httpClient, origin, reg.Token, reg.nativePolicy)
@@ -168,13 +168,17 @@ func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string, po
 // During a network outage retain the result until the Engine acknowledges it.
 // A lease redelivered after a restart reconciles the desired firewall policy.
 func serveNativeQueue(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy) error {
+	return runNativeTasks(ctx, c, origin, key, policy, true)
+}
+
+func runNativeTasks(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy, heartbeatInLoop bool) error {
 	lastHeartbeat := time.Time{}
 	var task *productionTask
 	var result productionResult
 	backoff := time.Second
 	for ctx.Err() == nil {
 		var err error
-		if time.Since(lastHeartbeat) >= 25*time.Second {
+		if heartbeatInLoop && time.Since(lastHeartbeat) >= 25*time.Second {
 			err = nativeHeartbeat(ctx, c, origin, key)
 			if err == nil {
 				lastHeartbeat = time.Now()

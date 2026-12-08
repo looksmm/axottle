@@ -1,0 +1,135 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// The installed unit invokes "axottle-agent run". The existing node credential
+// stays in its protected file. Local policy binds this binary to exactly one
+// enrollment and specifies which local services it may change.
+type nativeEnrollment struct {
+	AgentID          string `json:"agent_id"`
+	NodeID           string `json:"node_id"`
+	Token            string `json:"auth_token"`
+	HeartbeatSeconds int    `json:"heartbeat_period_seconds"`
+	MetricsSeconds   int    `json:"metrics_period_seconds"`
+}
+type nativeRunPolicy struct {
+	NodeID           string `json:"node_id"`
+	AgentID          string `json:"agent_id"`
+	ReportNodeHealth bool   `json:"report_node_health"`
+	nativePolicy
+}
+
+func privateNativeFile(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("expected an absolute path")
+	}
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	i, e := f.Stat()
+	if e != nil {
+		return nil, e
+	}
+	owner, ok := i.Sys().(*syscall.Stat_t)
+	if !ok || int(owner.Uid) != os.Geteuid() || !i.Mode().IsRegular() || i.Mode().Perm()&0077 != 0 || i.Size() > 16384 {
+		return nil, errors.New("expected a private, owner-only registration file")
+	}
+	raw, e := io.ReadAll(io.LimitReader(f, 16385))
+	if e != nil || len(raw) > 16384 {
+		return nil, errors.New("could not read local registration")
+	}
+	return raw, nil
+}
+func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, nativeRunPolicy, error) {
+	var s nativeEnrollment
+	var p nativeRunPolicy
+	raw, e := privateNativeFile(statePath)
+	if e != nil {
+		return s, p, fmt.Errorf("read native enrollment: %w", e)
+	}
+	if json.Unmarshal(raw, &s) != nil || !nativeTaskID.MatchString(s.NodeID) || !nativeTaskID.MatchString(s.AgentID) || !validNativeToken(s.Token) {
+		return s, p, errors.New("invalid native enrollment")
+	}
+	raw, e = privateNativeFile(policyPath)
+	if e != nil {
+		return s, p, fmt.Errorf("read source Agent node policy: %w", e)
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if !json.Valid(raw) || d.Decode(&p) != nil || p.NodeID != s.NodeID || p.AgentID != s.AgentID || (p.ManagedEgressNode != "" && p.ManagedEgressNode != s.NodeID) {
+		return s, p, errors.New("local policy does not match this native enrollment")
+	}
+	return s, p, p.validateRestarts()
+}
+func validNativeToken(value string) bool {
+	return strings.HasPrefix(value, "axa_") && len(value) >= 32 && len(value) <= 256 && !strings.ContainsAny(value, "\r\n\t ")
+}
+func durationWithin(seconds, defaultSeconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = defaultSeconds
+	}
+	return time.Duration(max(5, min(3600, seconds))) * time.Second
+}
+func runEnrolledNative(ctx context.Context, args []string) error {
+	fl := flag.NewFlagSet("run", flag.ContinueOnError)
+	statePath := fl.String("state", "/var/lib/axottle-agent/state.json", "path to this node's native enrollment")
+	policyPath := fl.String("policy", "/etc/axottle-agent/source-policy.json", "path to this node's verified local policy")
+	if e := fl.Parse(args); e != nil {
+		return e
+	}
+	if fl.NArg() != 0 {
+		return errors.New("unexpected native Agent arguments")
+	}
+	origin, e := panelOrigin(os.Getenv("AXE_URL"))
+	if e != nil {
+		return e
+	}
+	s, p, e := parseNativeRegistration(*statePath, *policyPath)
+	if e != nil {
+		return e
+	}
+	c := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if e = nativeHeartbeat(ctx, c, origin, s.Token); e != nil {
+		return e
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	if p.ReportNodeHealth {
+		p.publishMetrics = func(ctx context.Context) error { return sampleNativeMetrics(ctx, c, origin, s.Token) }
+		workers.Go(func() { streamNativeHealth(ctx, c, origin, s.Token, durationWithin(s.MetricsSeconds, 20)) })
+	}
+	workers.Go(func() {
+		ticker := time.NewTicker(durationWithin(s.HeartbeatSeconds, 30))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if e := nativeHeartbeat(ctx, c, origin, s.Token); e != nil && ctx.Err() == nil {
+					log.Print("native agent: heartbeat unavailable")
+				}
+			}
+		}
+	})
+	return runNativeTasks(ctx, c, origin, s.Token, p.nativePolicy, false)
+}

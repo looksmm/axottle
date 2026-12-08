@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +31,10 @@ func (p nativePolicy) validateRestarts() error {
 	info, e := os.Lstat(p.ReceiptDir)
 	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return errors.New("a private local receipt directory is required")
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(owner.Uid) != os.Geteuid() {
+		return errors.New("receipt directory belongs to another account")
 	}
 	seen := map[string]bool{}
 	for _, s := range p.RestartServices {

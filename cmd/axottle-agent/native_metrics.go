@@ -207,10 +207,10 @@ func sampleNativeMetrics(ctx context.Context, c *http.Client, origin, key string
 	return postNativeObservation(ctx, c, origin, key, "/agent/v1/metrics", m)
 }
 
-func streamNativeHealth(ctx context.Context, c *http.Client, origin, key string) {
+func streamNativeHealth(ctx context.Context, c *http.Client, origin, key string, interval time.Duration) {
 	var prev hostCounters
 	var lastServices time.Time
-	ticker := time.NewTicker(20 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		s, err := readHostCounters("/proc", "/")
