@@ -23,7 +23,8 @@ function Archive({ project }: { project: string }) {
   const [editing, setEditing] = useState<Flow | null>(null);
   const [file, setFile] = useState<File | null>(null), [name, setName] = useState("");
   const input = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [status, setStatus] = useState("");
+  const [pending, setPending] = useState<string | null>(null), [error, setError] = useState(""), [status, setStatus] = useState("");
+  const busy = pending !== null;
   const [versions, setVersions] = useState<Record<string, string>>({});
   const refresh = useCallback(async () => {
     const data = await request<{flows: Flow[]}>(path, { project });
@@ -39,7 +40,7 @@ function Archive({ project }: { project: string }) {
     e.preventDefault();
     if (!file || busy || !name.trim()) return;
     if (file.size > 4 * 1024 * 1024) { setError(t("Файл больше 4 МиБ", "File exceeds 4 MiB")); return; }
-    setBusy(true); setError(""); setStatus("");
+    setPending("save"); setError(""); setStatus("");
     try {
       const res = await fetch("/api/v1/" + path + "?name=" + encodeURIComponent(name.trim()), {
         method: "POST", credentials: "same-origin", body: file, headers: {
@@ -56,10 +57,11 @@ function Archive({ project }: { project: string }) {
       select(null); setStatus(t("Сохранена версия", "Saved version") + " " + data.revision);
       await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    finally { setPending(null); }
   }
   async function download(flow: Flow) {
-    setError(""); setBusy(true);
+    if (busy) return;
+    setError(""); setPending("download/" + flow.id);
     try {
       const rev = versions[flow.id] ?? String(flow.revision);
       const res = await fetch("/api/v1/" + path + "/" + encodeURIComponent(flow.id) + "/" + encodeURIComponent(rev), {
@@ -70,7 +72,7 @@ function Archive({ project }: { project: string }) {
       const a = document.createElement("a"); a.href = url; a.download = flow.name.replace(/[^\p{L}\p{N}_. -]/gu, "_") + "-v" + rev + ".json";
       a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    finally { setPending(null); }
   }
   return <>
     <PageHeader title={t("Архив Flow", "Flow archive")} />
@@ -88,7 +90,7 @@ function Archive({ project }: { project: string }) {
             if (next && !name.trim()) setName(next.name.replace(/\.json$/i, "").slice(0,120));
           }} required />
         </FormField>
-        <Button type="submit" loading={busy} disabled={!file || !name.trim()}>{editing ? t("Сохранить версию", "Save version") : t("Импортировать", "Import")}</Button>
+        <Button type="submit" loading={pending === "save"} disabled={busy || !file || !name.trim()}>{editing ? t("Сохранить версию", "Save version") : t("Импортировать", "Import")}</Button>
         {editing && <Button type="button" variant="ghost" onClick={() => select(null)}>{t("Отмена", "Cancel")}</Button>}
       </form>
     </Card>}
@@ -103,7 +105,7 @@ function Archive({ project }: { project: string }) {
               onChange={e => setVersions(prev => ({...prev, [f.id]: e.target.value}))}>
               {f.revisions.map(rev=><option key={rev} value={rev}>v{rev}</option>)}
             </select></label>
-            <Button variant="outline" disabled={busy} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
+            <Button variant="outline" loading={pending === "download/" + f.id} disabled={busy} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
             <Button variant="subtle" disabled={busy} onClick={() => { select(f); input.current?.focus(); }}>{t("Новая версия", "New version")}</Button>
           </div>}
           {f.bridge_host && session.can("remnawave.view") && <FlowPools key={f.id+"-p-"+f.revision+"-"+(versions[f.id]||f.revision)+"-"+f.bridge_host}

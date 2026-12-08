@@ -10,14 +10,14 @@ async function opsWrite(path,method,payload) {
 const opsDate = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('ru-RU') : 'время неизвестно';
 const opsText = (box,value) => box.append(element('p',value,diagText));
 function opsButton(box,title,run) {
-  const b=element('button',title,diagStyle);
+  const b=flowButton(title,'ghost');
   b.type='button';box.append(b);
   b.onclick=async event=>{
     event.stopPropagation();
     if(b.disabled)return;
-    b.disabled=true;
+    flowBusy(b,true);
     try{await run(b);}catch(e){if(box.isConnected)opsText(box,e.message);}
-    finally{b.disabled=false;}
+    finally{flowBusy(b,false);}
   };
   return b;
 }

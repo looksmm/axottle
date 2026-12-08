@@ -153,7 +153,7 @@ func (s *Server) checkBridge(w http.ResponseWriter, r *http.Request) {
 		failure(w, 502, err.Error())
 		return
 	}
-	report, err := s.flowCompiler(ctx, flow).Compile(graph, profile.Config)
+	report, err := s.projectBridge(ctx, project, flow, host, c, graph, profile, false, false)
 	if err != nil {
 		failure(w, 422, err.Error())
 		return

@@ -19,6 +19,7 @@ import (
 	"github.com/looksmm/axottle/internal/projects"
 	"github.com/looksmm/axottle/internal/secretstore"
 	"github.com/looksmm/axottle/internal/setup"
+	"github.com/looksmm/axottle/internal/version"
 )
 
 type Config struct {
@@ -31,6 +32,7 @@ type Config struct {
 }
 
 type Server struct {
+	agentRelease       *agentRelease
 	secrets            *secretstore.Service
 	sourceEngine       bool
 	restoredInventory  bool
@@ -44,7 +46,7 @@ type Server struct {
 	credentialBoundary *auth.CredentialBoundaryFile
 }
 
-const sourceSchema = agentSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
+const sourceSchema = agentSchema + agentUpdateSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + transitSchema + placementSchema + `
  ALTER TABLE fork_flow_archives ADD COLUMN IF NOT EXISTS restored_active integer NOT NULL DEFAULT 0;`
 
 func Open(ctx context.Context, cfg Config) (*Server, error) {
@@ -93,6 +95,14 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	s := &Server{secrets: secrets, restoredInventory: legacy, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
 		projects: projects.NewService(database.DB), audit: audit.NewService(database, logger)}
+	if cfg.SourceEngine {
+		release, releaseErr := agentReleaseAt(cfg.DataDir, version.Current())
+		if releaseErr != nil {
+			logger.Error("Agent update catalog rejected", "error", releaseErr)
+		} else {
+			s.agentRelease = release
+		}
+	}
 	if err := s.setup.ConfigureBootstrap(cfg.DataDir); err != nil {
 		database.Close()
 		return nil, err
@@ -173,6 +183,9 @@ func (s *Server) routes() {
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsView, s.projectNodes(s.checkBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsView, s.projectNodes(s.poolMembers)))
 		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsEdit, s.projectNodes(s.poolMembers)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members/transit", s.guard(auth.PermUnitsEdit, s.projectNodes(s.stageTransit)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members/placement", s.guard(auth.PermUnitsEdit, s.projectNodes(s.placeNode)))
+
 		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsEdit, s.projectNodes(s.checkBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))
 		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsEdit, s.projectNodes(s.saveFlowArchive)))
@@ -188,6 +201,11 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("POST /agent/v1/network-status", s.receiveNetwork)
 		s.mux.HandleFunc("POST /agent/v1/service-status", s.receiveServices)
 		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/agent-update", s.guard(auth.PermNodesOperate, s.projectNodes(s.requestAgentUpdate)))
+		s.mux.HandleFunc("POST /agent/v1/identity", s.agentIdentity)
+		s.mux.HandleFunc("POST /agent/v1/update/poll", s.pollAgentUpdate)
+		s.mux.HandleFunc("POST /agent/v1/update/result", s.finishAgentUpdate)
+		s.mux.HandleFunc("GET /agent/v1/releases/{version}/{asset}", s.agentAsset)
 		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
 	}
 	s.mux.Handle("/api/", s.sessions.Middleware(private))

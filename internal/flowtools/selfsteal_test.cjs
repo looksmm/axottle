@@ -79,3 +79,18 @@ test('install wrapper leaves verification, deletion and foreign requests alone',
     assert.equal(c.nativeSiteInstall(url,init),null);
   }
 });
+
+test('TCP checks use both forms of assignment and check a shared node/port only once',async()=>{
+  const c=load();vm.runInContext(readFileSync(join(__dirname,'ipv6.js'),'utf8'),c);
+  const block=(id,data)=>({type:'transit_node',id,data});
+  const parents=[block('entry',{assigned_node_id:'ru',port:'443'}),block('a',{node_group_id:'a',advanced:{port:2053}}),
+    block('b',{node_group_id:'b',port:'2053'}),block('udp',{assigned_node_id:'ru',transport:'quic',port:8081}),
+    block('unbound',{assigned_node_ids:['pl']})];
+  const group={members:[{node_id:'ne',enabled:true},{node_id:'pl',enabled:true,drained:true}],
+    graph:{blocks:[block('one',{assigned_node_ids:['ne'],advanced:{listen:'::1'}}),block('two',{assigned_node_ids:['pl']})]}};
+  const result=await c.flowPorts('f',async p=>p.endsWith('/graph')?{graph:{blocks:parents}}:
+    p.endsWith('/nodes')?{nodes:['ru','ne','pl'].map(id=>({id,name:id.toUpperCase()}))}:group);
+  assert.deepEqual(Array.from(result.targets,t=>[t.name,t.port]),[['RU',443],['NE',2053]]);
+  assert.deepEqual(Array.from(result.targets[1].binds),['::1']);
+  assert.deepEqual(Array.from(result.unresolved),['PL · не задан TCP-порт в графе']);
+});

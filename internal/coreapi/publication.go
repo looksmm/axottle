@@ -160,7 +160,7 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 			failure(w, 409, "Сначала проверьте результат предыдущей операции")
 			return
 		}
-		report, err := s.flowCompiler(ctx, flow).Compile(graph, prof.Config)
+		report, err := s.projectBridge(ctx, project, flow, host, c, graph, prof, false, true)
 		if err != nil {
 			failure(w, 422, err.Error())
 			return
@@ -233,6 +233,29 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 	if input.Action == "apply" && current != revision {
 		failure(w, 409, "Черновик изменился")
 		return
+	}
+	unlock, err := s.mutationLock(ctx, c.Origin)
+	if err != nil {
+		failure(w, 409, err.Error())
+		return
+	}
+	defer unlock()
+	if input.Action == "apply" && plan.State == "prepared" {
+		now, err := s.projectBridge(ctx, project, flow, host, c, graph, prof, false, true)
+		if err != nil {
+			failure(w, 409, err.Error())
+			return
+		}
+		if !sameConfig(now.Config, plan.Data.After) {
+			failure(w, 409, "конфигурация или доступность участников изменилась. Подготовьте новый план")
+			return
+		}
+	}
+	if input.Action == "rollback" && plan.State == "applied" {
+		if err := s.checkRollbackDestinations(ctx, c, project, flow, plan); err != nil {
+			failure(w, 409, err.Error())
+			return
+		}
 	}
 	s.runPublication(w, r, c, plan, input.Action, prof.Config)
 }

@@ -7,11 +7,13 @@ import (
 )
 
 type BridgeHost struct {
-	ID      string `json:"uuid"`
-	Name    string `json:"remark"`
-	Address string `json:"address"`
-	Port    int    `json:"port"`
-	Inbound struct {
+	Disabled bool     `json:"isDisabled"`
+	Nodes    []string `json:"nodes"`
+	ID       string   `json:"uuid"`
+	Name     string   `json:"remark"`
+	Address  string   `json:"address"`
+	Port     int      `json:"port"`
+	Inbound  struct {
 		Profile string `json:"configProfileUuid"`
 		ID      string `json:"configProfileInboundUuid"`
 	} `json:"inbound"`

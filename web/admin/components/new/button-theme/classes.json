@@ -1,0 +1,17 @@
+{
+  "base": "axo-focus-ring inline-flex items-center justify-center gap-2 font-medium select-none whitespace-nowrap cursor-pointer transition-[background,color,border-color,box-shadow] duration-200 ease-out disabled:cursor-not-allowed disabled:opacity-50 disabled:pointer-events-none",
+  "variants": {
+    "primary": "bg-[var(--axo-accent)] text-[var(--axo-accent-text)] hover:bg-[var(--axo-accent-hover)] shadow-[0_1px_2px_rgba(0,0,0,0.06)] hover:shadow-[var(--axo-shadow-accent-hover)]",
+    "secondary": "bg-[var(--axo-surface-inverse)] text-[var(--axo-text-inverse)] hover:opacity-90 shadow-[0_1px_2px_rgba(0,0,0,0.08)]",
+    "outline": "bg-transparent text-[var(--axo-text)] border border-[var(--axo-border-strong)] hover:bg-[var(--axo-surface-2)]",
+    "ghost": "bg-transparent text-[var(--axo-text)] hover:bg-[var(--axo-surface-2)]",
+    "subtle": "bg-[var(--axo-surface-2)] text-[var(--axo-text)] hover:bg-[var(--axo-surface-3)] border border-[var(--axo-border)]",
+    "danger": "bg-[var(--axo-status-crit)] text-[var(--axo-status-crit-text)] hover:opacity-90 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+  },
+  "sizes": {
+    "sm": "h-8 px-3 text-[13px] rounded-[12px] max-sm:h-auto max-sm:py-2 max-sm:whitespace-normal max-sm:text-center max-sm:leading-snug max-sm:min-h-9",
+    "md": "h-10 px-4 text-sm rounded-[12px] max-sm:h-auto max-sm:min-h-10 max-sm:py-2 max-sm:whitespace-normal max-sm:text-center max-sm:leading-snug",
+    "lg": "h-12 px-5 text-[15px] rounded-[14px] max-sm:h-auto max-sm:py-2 max-sm:whitespace-normal max-sm:text-center max-sm:leading-snug max-sm:min-h-12",
+    "icon": "h-9 w-9 rounded-[12px] shrink-0"
+  }
+}
