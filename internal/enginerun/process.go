@@ -39,13 +39,25 @@ func Start(ctx context.Context, binary, version, socket string, output io.Writer
 	}
 	cmd := exec.Command(binary, "serve")
 	cmd.Env = append(withoutSocket(os.Environ()), "AXOTTLE_ENGINE_SOCKET="+socket)
-	cmd.Stdout, cmd.Stderr = output, output
+	var logs *engineLog
+	if output != nil {
+		logs = &engineLog{out: output}
+		cmd.Stdout, cmd.Stderr = logs, logs
+		// A helper started by Engine may inherit its log descriptor.
+		cmd.WaitDelay = 2 * time.Second
+	}
 	protectChild(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start engine: %w", err)
 	}
 	p := &Process{cmd: cmd, done: make(chan struct{})}
-	go func() { p.err = cmd.Wait(); close(p.done) }()
+	go func() {
+		p.err = cmd.Wait()
+		if logs != nil {
+			logs.finish()
+		}
+		close(p.done)
+	}()
 	return p, nil
 }
 

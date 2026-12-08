@@ -295,6 +295,23 @@ function fleetDecision(p,now=Date.now()){
   if(p.manager_target===p.package.version)return {label:'Заказано · ожидаем ноду',install:false};
   return {label:'Доступно обновление',install:true};
 }
+function fleetSelection(){
+  const nodes=new Map();
+  for(const button of document.querySelectorAll('main [role=checkbox][aria-checked=true]')){
+    let row=button.parentElement;
+    while(row && row.tagName!=='MAIN'){
+      if(row.querySelectorAll('[role=checkbox]').length>1)break;
+      const link=row.querySelector('a[href^="/new/nodes/"]');
+      const id=link?.getAttribute('href')?.match(/^\/new\/nodes\/([\w-]+)\/?$/)?.[1];
+      if(id){
+        const name=(button.getAttribute('aria-label')||'').replace(/^(Выбрать ноду|Select node)\s+/i,'');
+        nodes.set(id,{id,name:name||link.textContent.trim()||id});break;
+      }
+      row=row.parentElement;
+    }
+  }
+  return [...nodes.values()];
+}
 function openFleetPackages(trigger,openNative){
   const view=flowDialog('Обновление агентов',trigger),box=view.dialog,workspace=project();
   const live=()=>box.open && project()===workspace && location.pathname.replace(/\/$/,'')==='/new/nodes';
@@ -304,7 +321,7 @@ function openFleetPackages(trigger,openNative){
   const footer=opsActions(content);
   opsButton(footer,'Базовый Axottle Agent…',()=>{box.close();openNative();});
   const update=flowButton('Обновить выбранные'),refresh=flowButton('Проверить версии','ghost');bar.append(update,refresh);
-  const selected=new Set();
+  const scope=fleetSelection(),selected=new Set(scope.map(n=>n.id));
   update.onclick=()=>load(true);refresh.onclick=()=>load(false);
   let running=false;
   async function load(install){
@@ -314,11 +331,15 @@ function openFleetPackages(trigger,openNative){
     const status=element('p',install?'Сверяем версии перед обновлением…':'Получаем версии нод…',diagText);status.setAttribute('role','status');list.append(status);
     let available=0;
     try{
-      const data=await opsGet('nodes');
-      if(!Array.isArray(data.nodes))throw Error('Список нод недоступен.');
-      const nodes=data.nodes.filter(n=>n.agent_version&&n.id);
+      let nodes=scope;
+      if(scope.length>4){
+        const data=await opsGet('nodes');
+        if(!Array.isArray(data.nodes))throw Error('Список нод недоступен.');
+        const enrolled=new Set(data.nodes.filter(n=>n.agent_version).map(n=>n.id));
+        nodes=scope.filter(n=>enrolled.has(n.id));
+      }
       if(!live())return;
-      status.textContent=nodes.length?'Проверяем пакеты…':'В проекте ещё нет нод с зарегистрированным агентом.';
+      status.textContent=nodes.length?'Проверяем пакеты…':'Выберите в списке ноды с зарегистрированным агентом.';
       // Keep at most two policy reads or writes active against a small panel.
       let cursor=0;
       async function worker(){
