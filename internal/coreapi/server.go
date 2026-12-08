@@ -22,6 +22,7 @@ import (
 )
 
 type Config struct {
+	SourceEngine                      bool
 	DatabaseURL, SecretKey, PublicURL string
 	DataDir                           string
 	LegacySecretKeys                  []string
@@ -30,6 +31,9 @@ type Config struct {
 }
 
 type Server struct {
+	secrets            *secretstore.Service
+	sourceEngine       bool
+	restoredInventory  bool
 	db                 *db.DB
 	auth               *auth.Service
 	setup              *setup.Service
@@ -40,6 +44,9 @@ type Server struct {
 	credentialBoundary *auth.CredentialBoundaryFile
 }
 
+const sourceSchema = agentSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
+ ALTER TABLE fork_flow_archives ADD COLUMN IF NOT EXISTS restored_active integer NOT NULL DEFAULT 0;`
+
 func Open(ctx context.Context, cfg Config) (*Server, error) {
 	logger := cfg.Logger
 	if logger == nil {
@@ -48,6 +55,20 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	database, err := db.Open(cfg.DatabaseURL, logger)
 	if err != nil {
 		return nil, err
+	}
+	var legacy bool
+	if cfg.SourceEngine {
+		if err := database.QueryRowContext(ctx, "SELECT to_regclass('schema_migrations') IS NOT NULL").Scan(&legacy); err != nil {
+			database.Close()
+			return nil, err
+		}
+		if legacy {
+			ready, err := restoredIdentity(ctx, database.DB)
+			if err != nil || !ready {
+				database.Close()
+				return nil, errors.New("source Engine requires a completed migration of a separate restored database")
+			}
+		}
 	}
 	if err := coredata.Migrate(ctx, database.DB); err != nil {
 		database.Close()
@@ -58,7 +79,19 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		database.Close()
 		return nil, err
 	}
-	s := &Server{db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
+	if cfg.SourceEngine {
+		if _, err := database.ExecContext(ctx, sourceSchema); err != nil {
+			database.Close()
+			return nil, err
+		}
+		if legacy {
+			if err := importGuardReference(ctx, database.DB); err != nil {
+				database.Close()
+				return nil, err
+			}
+		}
+	}
+	s := &Server{secrets: secrets, restoredInventory: legacy, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
 		projects: projects.NewService(database.DB), audit: audit.NewService(database, logger)}
 	if err := s.setup.ConfigureBootstrap(cfg.DataDir); err != nil {
 		database.Close()
@@ -131,6 +164,32 @@ func (s *Server) routes() {
 	private.HandleFunc("PATCH /api/v1/settings/general", s.guard(auth.PermSettingsManage, s.updateSettings))
 	private.HandleFunc("GET /api/v1/audit", s.guard(auth.PermAuditView, s.listAudit))
 	private.HandleFunc("GET /api/v1/audit-log", s.guard(auth.PermAuditView, s.listAudit))
+	if s.sourceEngine {
+		private.HandleFunc("GET /api/v1/projects/{id}/bridge-connection", s.guard(auth.PermRemnawaveView, s.projectNodes(s.getBridgeConnection)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/bridge-connection", s.guard(auth.PermRemnawaveManage, s.projectNodes(s.setBridgeConnection)))
+		private.HandleFunc("GET /api/v1/projects/{id}/bridge-hosts", s.guard(auth.PermRemnawaveView, s.projectNodes(s.listBridgeHosts)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/publication", s.guard(auth.PermUnitsApply, s.projectNodes(s.publishBridge)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/publication", s.guard(auth.PermUnitsApply, s.projectNodes(s.publishBridge)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsView, s.projectNodes(s.checkBridge)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsView, s.projectNodes(s.poolMembers)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsEdit, s.projectNodes(s.poolMembers)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsEdit, s.projectNodes(s.checkBridge)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsEdit, s.projectNodes(s.saveFlowArchive)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}", s.guard(auth.PermUnitsEdit, s.projectNodes(s.exportFlowArchive)))
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesView, s.projectNodes(s.listAgentNodes)))
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesCreate, s.projectNodes(s.createAgentNode)))
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/invitation", s.guard(auth.PermNodesOperate, s.projectNodes(s.inviteExistingAgent)))
+		private.HandleFunc("DELETE /api/v1/projects/{id}/nodes/{node}", s.guard(auth.PermNodesDelete, s.projectNodes(s.deleteAgentNode)))
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/xray-check", s.guard(auth.PermNodesOperate, s.projectNodes(s.requestXrayCheck)))
+		s.mux.HandleFunc("POST /agent/v1/xray-check/result", s.finishXrayCheck)
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes/{node}/services", s.guard(auth.PermNodesView, s.projectNodes(s.nodeServices)))
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes/{node}/network-status", s.guard(auth.PermSecurityView, s.guard(auth.PermNodesView, s.projectNodes(s.nodeNetwork))))
+		s.mux.HandleFunc("POST /agent/v1/network-status", s.receiveNetwork)
+		s.mux.HandleFunc("POST /agent/v1/service-status", s.receiveServices)
+		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
+		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
+	}
 	s.mux.Handle("/api/", s.sessions.Middleware(private))
 }
 
@@ -145,7 +204,10 @@ func (s *Server) guard(permission auth.Permission, next http.HandlerFunc) http.H
 }
 
 func decode(w http.ResponseWriter, r *http.Request, value any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	return decodeBounded(w, r, value, 16*1024)
+}
+func decodeBounded(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
 		failure(w, 400, "invalid request body")

@@ -15,13 +15,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/looksmm/axottle/internal/audit"
-	"github.com/looksmm/axottle/internal/auth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/looksmm/axottle/internal/audit"
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 func standaloneDB(t *testing.T) (*Server, Config) {
+	t.Helper()
+	return testCoreDB(t, false)
+}
+
+func testCoreDB(t *testing.T, sourceEngine bool) (*Server, Config) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -41,7 +46,7 @@ func standaloneDB(t *testing.T) (*Server, Config) {
 	// must never satisfy a missing core dependency accidentally.
 	config.RuntimeParams["search_path"] = schema
 	registered := stdlib.RegisterConnConfig(config)
-	cfg := Config{DataDir: t.TempDir(), DatabaseURL: registered, SecretKey: strings.Repeat("a", 64), PublicURL: "http://core.example", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	cfg := Config{SourceEngine: sourceEngine, DataDir: t.TempDir(), DatabaseURL: registered, SecretKey: strings.Repeat("a", 64), PublicURL: "http://core.example", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	s, err := Open(t.Context(), cfg)
 	if err != nil {
 		_, _ = admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)

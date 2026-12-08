@@ -3,9 +3,11 @@
 </p>
 
 <p align="center"><strong>Всё сложное — проще.</strong></p>
-<p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="https://docs.axottle.com">Документация</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Начать работу</a></p>
+<p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="docs/source-runtime.md">Сборка из исходников</a></p>
 
 Официальный репозиторий форка и источник подписанных обновлений — [looksmm/axottle](https://github.com/looksmm/axottle).
+
+В этой ветке Core, Engine, Agent и Xray собираются из исходников. Порядок запуска на отдельном Linux-сервере, доступные функции и статус переноса приведены в [инструкции](docs/source-runtime.md). Каталог возможностей ниже относится к действующему производственному дистрибутиву.
 
 ---
 

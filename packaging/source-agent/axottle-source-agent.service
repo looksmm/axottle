@@ -1,0 +1,20 @@
+[Unit]
+Description=Axottle Agent from the fork source
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=axottle-source-agent
+Group=axottle-source-agent
+StateDirectory=axottle-source-agent
+StateDirectoryMode=0700
+ExecStart=/usr/local/lib/axottle-source/current/axottle-agent serve --state /var/lib/axottle-source-agent/agent.json
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+[Install]
+WantedBy=multi-user.target

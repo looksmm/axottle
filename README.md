@@ -3,9 +3,11 @@
 </p>
 
 <p align="center"><strong>Making the complex simple.</strong></p>
-<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="https://docs.axottle.com">Documentation</a> · <a href="https://docs.axottle.com/ru/getting-started/quickstart">Getting started</a></p>
+<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="docs/source-runtime.md">Build the independent runtime</a></p>
 
 The official repository for this fork and its signed updates is [looksmm/axottle](https://github.com/looksmm/axottle).
+
+This development branch builds Core, Engine, Agent and Xray from source. For installation on a separate Linux host, supported features and migration status, see the [source runtime guide](docs/source-runtime.md). The feature catalogue below describes the existing production distribution.
 
 ---
 

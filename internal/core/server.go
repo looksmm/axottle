@@ -29,6 +29,7 @@ import (
 )
 
 type Config struct {
+	SourceEngine   bool
 	Version        string
 	EngineSocket   string
 	DatabaseURL    string
@@ -57,6 +58,9 @@ func New(cfg Config) (*Server, error) {
 	if strings.TrimSpace(cfg.Version) == "" {
 		return nil, fmt.Errorf("core version is required")
 	}
+	if cfg.SourceEngine && cfg.EngineSocket == "" {
+		return nil, fmt.Errorf("source Engine requires a private socket")
+	}
 	s := &Server{config: cfg}
 	dataDir := os.Getenv("AXOTTLE_DATA_DIR")
 	if dataDir == "" {
@@ -74,7 +78,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		s.engine, s.proxy = client, client.Proxy()
-		if cfg.DatabaseURL != "" {
+		if !cfg.SourceEngine && cfg.DatabaseURL != "" {
 			s.database, err = sql.Open("pgx", cfg.DatabaseURL)
 			if err != nil {
 				client.Close()
@@ -182,6 +186,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status": status, "version": s.config.Version, "component": "axottle",
 			"engine_configured": s.engine != nil,
 		})
+		return
+	}
+	if s.config.SourceEngine {
+		s.proxy.ServeHTTP(w, request)
 		return
 	}
 	if r.URL.Path == "/install/axottle-agent-schedule.sh" {

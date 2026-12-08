@@ -263,3 +263,19 @@ func TestIncompatibleEngineDoesNotReceiveApply(t *testing.T) {
 		t.Fatalf("unsubmitted apply: %d %v", w.Code, w.Header())
 	}
 }
+
+func TestSourceRuntimeUsesOnlyItsEngineDatabase(t *testing.T) {
+	if _, err := New(Config{Version: "source-test", SourceEngine: true}); err == nil {
+		t.Fatal("missing source Engine accepted")
+	}
+	// The owned Engine manages its own persistence. Even a legacy DSN must not
+	// open another pool or start the old point-binding maintenance worker.
+	s, err := New(Config{Version: "source-test", SourceEngine: true, EngineSocket: t.TempDir() + "/engine.sock", DatabaseURL: "invalid-dsn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.pointJSON != nil || s.database != nil {
+		t.Fatal("legacy database workers started on source runtime")
+	}
+}

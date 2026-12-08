@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the public UI and embed it in the public Go binary's source tree."""
 from pathlib import Path
+import base64
 import hashlib
 import json
 import os
@@ -80,6 +81,35 @@ def source_digest(ui):
     return digest.hexdigest()
 
 
+def install_dependencies(ui, env):
+    command = ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund']
+    if not env.get('AXOTTLE_BUILD_INPUTS'):
+        subprocess.run(command, cwd=ui, env=env, check=True)
+        return
+    # Leave the tracked lockfile unchanged. Keep relative npm .bin symlinks
+    # valid by moving the entire freshly installed node_modules together.
+    with tempfile.TemporaryDirectory(dir=ui.parent) as temp:
+        stage = Path(temp)
+        shutil.copyfile(ui / 'package.json', stage / 'package.json')
+        lock = json.loads((ui / 'package-lock.json').read_text())
+        for name, entry in lock['packages'].items():
+            if not name or entry.get('inBundle'):
+                continue
+            algorithm, encoded = entry['integrity'].split('-', 1)
+            if algorithm != 'sha512':
+                raise ValueError('Offline input requires npm SHA-512')
+            digest = base64.b64decode(encoded, validate=True).hex()
+            archive = Path(env['AXOTTLE_BUILD_INPUTS'], 'npm', digest + '.tgz')
+            if not archive.is_file():
+                raise ValueError('Missing offline package: ' + name)
+            entry['resolved'] = archive.as_uri()
+        (stage / 'package-lock.json').write_text(json.dumps(lock))
+        subprocess.run(command + ['--offline', '--cache', str(stage / 'cache')], cwd=stage, env=env, check=True)
+        if (ui / 'node_modules').exists():
+            raise ValueError('Offline compilation requires a clean source checkout')
+        (stage / 'node_modules').rename(ui / 'node_modules')
+
+
 def main():
     root = Path(__file__).resolve().parents[2]
     ui = root / 'web/admin'
@@ -96,10 +126,10 @@ def main():
     if actual != required:
         raise SystemExit(f'Public UI build requires Node.js {required}; found {actual}.')
     env = dict(os.environ, NEXT_TELEMETRY_DISABLED='1', AXOTTLE_UI_BUILD_ID='core-' + source_digest(ui)[:24])
-    subprocess.run(['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=ui, env=env, check=True)
+    install_dependencies(ui, env)
     subprocess.run(['npm', 'run', 'build'], cwd=ui, env=env, check=True)
     output = ui / 'out'
-    for route in ['index.html', 'login.html', 'setup.html', 'new.html', 'new/projects.html', 'new/accounts.html', 'new/settings.html', 'new/audit-log.html', 'new/profile.html']:
+    for route in ['index.html', 'login.html', 'setup.html', 'new.html', 'new/projects.html', 'new/nodes.html', 'new/flows.html', 'new/accounts.html', 'new/settings.html', 'new/audit-log.html', 'new/profile.html']:
         if not (output / route).is_file():
             raise SystemExit('Public UI route was not built: ' + route)
     for file in output.rglob('*'):
