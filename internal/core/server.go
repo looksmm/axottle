@@ -316,6 +316,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.engine.ProjectedProxy(siterecovery.Installer).ServeHTTP(w, request)
 		return
 	}
+	if existing := nodediag.ExistingNode(request); existing != "" {
+		s.engine.ProjectedProxy(func(resp *http.Response) error {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				nodediag.FollowExisting(request, existing, s.engine.ReadJSON, s.engine.PostJSON)
+			}
+			return nil
+		}).ServeHTTP(w, request)
+		return
+	}
 	node, deployment := nodediag.InstallNode(request), nodediag.InstallDeployment(request)
 	if node != "" || deployment != "" {
 		started := time.Now()

@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -215,6 +216,9 @@ func probeHTTPS(ctx context.Context, domain string, ip netip.Addr, expected stri
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return siteResult{State: "panel_no_route"}
+		}
 		var cert *tls.CertificateVerificationError
 		var record tls.RecordHeaderError
 		var unknown x509.UnknownAuthorityError
