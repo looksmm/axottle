@@ -72,7 +72,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.SourceEngine {
-		if _, err := database.ExecContext(ctx, agentSchema+checkSchema+archiveSchema); err != nil {
+		if _, err := database.ExecContext(ctx, agentSchema+checkSchema+archiveSchema+bridgeSchema); err != nil {
 			database.Close()
 			return nil, err
 		}
@@ -151,6 +151,11 @@ func (s *Server) routes() {
 	private.HandleFunc("GET /api/v1/audit", s.guard(auth.PermAuditView, s.listAudit))
 	private.HandleFunc("GET /api/v1/audit-log", s.guard(auth.PermAuditView, s.listAudit))
 	if s.sourceEngine {
+		private.HandleFunc("GET /api/v1/projects/{id}/bridge-connection", s.guard(auth.PermRemnawaveView, s.projectNodes(s.getBridgeConnection)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/bridge-connection", s.guard(auth.PermRemnawaveManage, s.projectNodes(s.setBridgeConnection)))
+		private.HandleFunc("GET /api/v1/projects/{id}/bridge-hosts", s.guard(auth.PermRemnawaveView, s.projectNodes(s.listBridgeHosts)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsView, s.projectNodes(s.checkBridge)))
+		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsEdit, s.projectNodes(s.checkBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))
 		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsEdit, s.projectNodes(s.saveFlowArchive)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}", s.guard(auth.PermUnitsEdit, s.projectNodes(s.exportFlowArchive)))

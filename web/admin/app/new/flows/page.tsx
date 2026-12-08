@@ -7,7 +7,9 @@ import { FormField, Input } from "@/components/new/input";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 
-type Flow = { id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
+import {BridgeConnection,BridgeCheck} from "./bridge";
+
+type Flow = { bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
 export default function Flows() {
   const { project } = useSession(), t = useText();
   return project ? <Archive key={project.id} project={project.id} /> : <PageHeader title={t("Выберите проект", "Select a project")} />;
@@ -71,6 +73,7 @@ function Archive({ project }: { project: string }) {
   }
   return <>
     <PageHeader title={t("Архив Flow", "Flow archive")} />
+    {session.can("remnawave.view") && <BridgeConnection project={project}/>}
     {error && <p role="alert">{error}</p>}
     {status && <p role="status">{status}</p>}
     {session.can("connection_units.edit") && <Card className="mb-4 p-4">
@@ -100,6 +103,7 @@ function Archive({ project }: { project: string }) {
             <Button variant="outline" disabled={busy || (versions[f.id] !== undefined && (!Number.isInteger(Number(versions[f.id])) || Number(versions[f.id]) < 1 || Number(versions[f.id]) > f.revision))} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
             <Button variant="subtle" disabled={busy} onClick={() => { select(f); input.current?.focus(); }}>{t("Новая версия", "New version")}</Button>
           </div>}
+          {session.can("remnawave.view") && <BridgeCheck key={f.id+"-"+f.revision+"-"+(versions[f.id]||f.revision)} project={project} flow={f.id} revision={Number(versions[f.id]||f.revision)} host={f.bridge_host} refresh={refresh}/>}
         </div>)}
     </Card>
   </>;

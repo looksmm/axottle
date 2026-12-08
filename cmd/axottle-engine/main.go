@@ -20,6 +20,18 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "prepare-bridge-transit" {
+		if err := prepareTransit(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "preview-bridge" {
+		if err := previewBridge(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "version" {
 		fmt.Println(version.Current())
 		return

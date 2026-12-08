@@ -33,16 +33,17 @@ CREATE OR REPLACE TRIGGER fork_flow_revision_deleted AFTER DELETE ON fork_flow_r
  FOR EACH ROW EXECUTE FUNCTION fork_delete_flow_revision_secret();`
 
 type archiveInfo struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Revision int       `json:"revision"`
-	Digest   string    `json:"sha256"`
-	Blocks   int       `json:"blocks"`
-	Edges    int       `json:"edges"`
-	Saved    time.Time `json:"saved_at"`
+	BridgeHost string    `json:"bridge_host,omitempty"`
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Revision   int       `json:"revision"`
+	Digest     string    `json:"sha256"`
+	Blocks     int       `json:"blocks"`
+	Edges      int       `json:"edges"`
+	Saved      time.Time `json:"saved_at"`
 }
 
-const archiveSelect = `SELECT a.id,a.name,r.revision,r.digest,r.blocks,r.edges,r.created_at
+const archiveSelect = `SELECT a.id,a.name,r.revision,r.digest,r.blocks,r.edges,r.created_at,a.bridge_host
  FROM fork_flow_archives a JOIN fork_flow_revisions r ON r.flow_id=a.id`
 
 func (s *Server) listFlowArchives(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +56,7 @@ func (s *Server) listFlowArchives(w http.ResponseWriter, r *http.Request) {
 	items := []archiveInfo{}
 	for rows.Next() {
 		var a archiveInfo
-		if err := rows.Scan(&a.ID, &a.Name, &a.Revision, &a.Digest, &a.Blocks, &a.Edges, &a.Saved); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Revision, &a.Digest, &a.Blocks, &a.Edges, &a.Saved, &a.BridgeHost); err != nil {
 			failure(w, 503, "flow archive unavailable")
 			return
 		}
@@ -182,33 +183,41 @@ func (s *Server) saveFlowArchive(w http.ResponseWriter, r *http.Request) {
 	respond(w, 201, map[string]any{"id": id, "revision": next})
 }
 
-func (s *Server) exportFlowArchive(w http.ResponseWriter, r *http.Request) {
+func (s *Server) readFlowRevision(w http.ResponseWriter, r *http.Request) ([]byte, int, bool) {
 	ctx := r.Context()
 	rev, err := strconv.Atoi(r.PathValue("revision"))
 	if err != nil || rev <= 0 {
 		failure(w, 400, "invalid flow revision")
-		return
+		return nil, 0, false
 	}
 	var secret, digest string
 	err = s.db.QueryRowContext(ctx, `SELECT r.secret_id,r.digest FROM fork_flow_revisions r JOIN fork_flow_archives a ON a.id=r.flow_id
  WHERE a.project_id=$1 AND a.id=$2 AND r.revision=$3`, r.PathValue("id"), r.PathValue("flow"), rev).Scan(&secret, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		failure(w, 404, "flow revision not found")
-		return
+		return nil, 0, false
 	}
 	if err != nil {
 		failure(w, 503, "flow revision unavailable")
-		return
+		return nil, 0, false
 	}
 	data, _, err := s.secrets.Get(ctx, secret)
 	if err != nil {
 		failure(w, 503, "flow data unavailable")
-		return
+		return nil, 0, false
 	}
 	sum := sha256.Sum256(data)
 	want, err := hex.DecodeString(digest)
 	if err != nil || !bytes.Equal(sum[:], want) {
 		failure(w, 500, "flow archive integrity check failed")
+		return nil, 0, false
+	}
+	return data, rev, true
+}
+
+func (s *Server) exportFlowArchive(w http.ResponseWriter, r *http.Request) {
+	data, rev, ok := s.readFlowRevision(w, r)
+	if !ok {
 		return
 	}
 	s.log(r, "flow.archive.exported", "flow", r.PathValue("flow"))
