@@ -71,6 +71,15 @@ func run() error {
 			return err
 		}
 	}
+	if endpoint := os.Getenv("AXOTTLE_LOCAL_DB_ENDPOINT"); endpoint != "" {
+		dsn, err := localDatabaseURL(os.Getenv("AXOTTLE_DB_URL"), endpoint)
+		if err != nil {
+			return err
+		}
+		if err := os.Setenv("AXOTTLE_DB_URL", dsn); err != nil {
+			return err
+		}
+	}
 	var child *enginerun.Process
 	if engine != "" {
 		if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {

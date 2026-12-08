@@ -279,3 +279,27 @@ func TestSourceRuntimeUsesOnlyItsEngineDatabase(t *testing.T) {
 		t.Fatal("legacy database workers started on source runtime")
 	}
 }
+
+func TestChangedSocketInvalidatesPositiveHandshake(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	old := engineFixture(t, "v1", handler)
+	server, err := New(Config{Version: "v1", EngineSocket: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	check := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/nodes", nil))
+		if w.Code != want {
+			t.Fatalf("got %d, want %d", w.Code, want)
+		}
+	}
+	check(204)
+	other := engineFixture(t, "incompatible", handler)
+	if err := os.Rename(other, old); err != nil {
+		t.Fatal(err)
+	}
+	check(503)
+}

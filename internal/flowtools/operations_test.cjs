@@ -31,3 +31,12 @@ test('route health displays probe errors only for matching revision and sample',
   health.components.active_revision='draft';
   assert.doesNotMatch(opsObserved(state,health,Date.parse(at)),/EOF/);
 });
+
+test('fork upgrades use the reported package, independently of the upstream runtime',()=>{
+  const now=Date.now(),state={package:{version:'2026.12.12'},runtime_version:'v1.3.23',last_poll:new Date(now).toISOString(),installed_manager:'2026.12.10'};
+  assert.equal(sandbox.fleetDecision(state,now).install,true);
+  for(const delta of [{installed_manager:''},{installed_manager:'2026.12.13'},{manager_target:'2026.12.12'},{last_poll:'invalid'},{last_poll:new Date(now-36*60000).toISOString()}]){
+    assert.equal(sandbox.fleetDecision({...state,...delta},now).install,false);
+  }
+  assert.match(sandbox.fleetDecision({...state,installed_manager:'2026.12.12'},now).label,/подтверждена нодой/);
+});

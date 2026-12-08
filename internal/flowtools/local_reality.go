@@ -307,8 +307,8 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		return
 	}
 	flow, op := parts[0], parts[1]
-	get := r.Method == "GET" && (op == "plan" || op == "status" || op == "review")
-	if !get && (r.Method != "POST" || op != "check") {
+	get := r.Method == "GET" && (op == "plan" || op == "status" || op == "statuses" || op == "review")
+	if !get && (r.Method != "POST" || op != "check" && op != "checks") {
 		w.WriteHeader(405)
 		return
 	}
@@ -325,7 +325,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(400)
 		return
 	}
-	if op == "status" {
+	if op == "status" || op == "statuses" {
 		if c := read(r, "/api/v1/connection-units/"+flow, nil); c != 200 {
 			w.WriteHeader(c)
 			return
@@ -333,12 +333,25 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.expire(time.Now())
-		j := s.jobs[r.URL.Query().Get("job")]
-		if j == nil || j.project != project || j.flow != flow {
-			w.WriteHeader(410)
+		ids := strings.Split(r.URL.Query().Get("job"), ",")
+		if len(ids) > 32 || op == "status" && len(ids) != 1 {
+			w.WriteHeader(400)
 			return
 		}
-		response(w, 200, j)
+		jobs := make([]*localJob, 0, len(ids))
+		for _, id := range ids {
+			j := s.jobs[id]
+			if j == nil || j.project != project || j.flow != flow {
+				w.WriteHeader(410)
+				return
+			}
+			jobs = append(jobs, j)
+		}
+		if op == "status" {
+			response(w, 200, jobs[0])
+		} else {
+			response(w, 200, jobs)
+		}
 		return
 	}
 	p, targets, c := localPlan(r, read, flow)
@@ -373,52 +386,72 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		writeLocalReview(w, p, jobs, now)
 		return
 	}
-	t := targets[0]
-	if input.Block != "" || len(targets) > 1 {
+	if input.Plan != p.ID || input.Revision != p.Revision {
+		w.WriteHeader(409)
+		return
+	}
+	if op == "check" && (input.Block != "" || len(targets) > 1) {
 		index := slices.IndexFunc(targets, func(t localSelection) bool { return t.Block == input.Block })
 		if index < 0 {
 			w.WriteHeader(409)
 			return
 		}
-		t = targets[index]
-	}
-	if input.Plan != p.ID || input.Revision != p.Revision {
-		w.WriteHeader(409)
-		return
+		targets = targets[index : index+1]
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now()
 	s.expire(now)
-	defer s.mu.Unlock()
+	jobs, code := s.queueChecks(p, targets, now)
+	if code != 202 {
+		w.WriteHeader(code)
+		return
+	}
+	if op == "check" {
+		response(w, code, jobs[0])
+	} else {
+		response(w, code, jobs)
+	}
+}
+
+// Validate the whole group before publishing any jobs to the node workers.
+func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now time.Time) ([]*localJob, int) {
+	pending := make(map[string]*localJob)
 	for _, j := range s.jobs {
-		if j.project == project && j.flow == flow && j.plan == p.ID && j.State == "submitted" {
-			w.WriteHeader(409)
-			return
+		if j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.State == "submitted" {
+			return nil, 409
 		}
-		if j.agent == t.Agent && j.State == "pending" {
-			if j.project == project && j.flow == flow && j.plan == p.ID && j.revision == p.Revision && j.block == t.Block && j.siteIP == t.SiteIP && j.Target == t.Target {
-				response(w, 202, j)
-			} else {
-				w.WriteHeader(409)
+		if j.State == "pending" {
+			pending[j.agent] = j
+		}
+	}
+	jobs := make([]*localJob, 0, len(targets))
+	added := 0
+	for _, t := range targets {
+		if j := pending[t.Agent]; j != nil {
+			if j.project != p.Project || j.flow != p.Flow || j.plan != p.ID || j.revision != p.Revision || j.block != t.Block || j.node != t.Node || j.siteIP != t.SiteIP || j.Target != t.Target || j.version != t.Version || j.Changed != t.Changed {
+				return nil, 409
 			}
-			return
+			jobs = append(jobs, j)
+			continue
 		}
+		added++
+		if len(s.jobs)+added > 256 {
+			return nil, 429
+		}
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, 500
+		}
+		jobs = append(jobs, &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: p.Project, flow: p.Flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)})
 	}
-	if len(s.jobs) >= 256 {
-		w.WriteHeader(429)
-		return
-	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		w.WriteHeader(500)
-		return
-	}
-	j := &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: project, flow: flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)}
 	if s.jobs == nil {
 		s.jobs = make(map[string]*localJob)
 	}
-	s.jobs[j.ID] = j
-	response(w, 202, j)
+	for _, j := range jobs {
+		s.jobs[j.ID] = j
+	}
+	return jobs, 202
 }
 
 // A review is a read-only projection of the native preview, bound to the

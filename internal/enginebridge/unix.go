@@ -106,7 +106,7 @@ func NewClient(socket string) (*Client, error) {
 	applyTransport.ResponseHeaderTimeout = 8 * time.Minute
 	return &Client{transport: transport, applyTransport: applyTransport, identity: &http.Client{
 		Transport:     transport,
-		Timeout:       2 * time.Second,
+		Timeout:       5 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }

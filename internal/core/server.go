@@ -47,6 +47,8 @@ type Server struct {
 	statusUntil    time.Time
 	statusErr      error
 	statusDatabase bool
+	verifiedSocket os.FileInfo
+	verifiedUntil  time.Time
 	regionChecks   flowtools.RegionChecks
 	localReality   flowtools.LocalReality
 	agentPolicies  flowtools.AgentPolicies
@@ -104,6 +106,33 @@ func (s *Server) Close() {
 	}
 }
 
+// A successful protocol handshake applies to this Unix listener. Public
+// readiness still probes the service, and a replaced listener needs a new handshake.
+func (s *Server) compatible(ctx context.Context) (error, bool) {
+	if s.engine == nil || s.config.Readiness != nil {
+		return s.readiness(ctx)
+	}
+	info, err := os.Stat(s.config.EngineSocket)
+	if err != nil {
+		return err, false
+	}
+	s.statusMu.Lock()
+	valid := s.verifiedSocket != nil && os.SameFile(info, s.verifiedSocket)
+	if !valid {
+		if s.verifiedSocket != nil {
+			s.engine.Close()
+		}
+		s.statusUntil = time.Time{}
+		s.verifiedUntil = time.Time{}
+	}
+	reuse := valid && time.Now().Before(s.verifiedUntil)
+	s.statusMu.Unlock()
+	if reuse {
+		return nil, false
+	}
+	return s.readiness(ctx)
+}
+
 // A single in-flight probe and a short TTL bound public readiness work.
 func (s *Server) readiness(ctx context.Context) (error, bool) {
 	s.statusMu.Lock()
@@ -113,15 +142,26 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 	}
 	// This probe is shared by other requests for its entire TTL. A browser
 	// closing its own request must not publish a canceled result for everyone.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var err error
 	database := false
 	if s.engine != nil {
+		before, _ := os.Stat(s.config.EngineSocket)
 		var id enginebridge.Identity
 		id, err = s.engine.Identity(ctx)
 		if err == nil {
 			err = id.Validate(s.config.Version)
+		}
+		after, statErr := os.Stat(s.config.EngineSocket)
+		s.verifiedSocket = after
+		s.verifiedUntil = time.Time{}
+		if err == nil {
+			if before == nil || statErr != nil || !os.SameFile(before, after) {
+				err = fmt.Errorf("engine listener changed during handshake")
+			} else {
+				s.verifiedUntil = time.Now().Add(15 * time.Second)
+			}
 		}
 	}
 	if err == nil && s.config.Readiness != nil {
@@ -260,7 +300,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Diagnostics require a connected Engine", http.StatusServiceUnavailable)
 			return
 		}
-		if err, _ := s.readiness(r.Context()); err != nil {
+		if err, _ := s.compatible(r.Context()); err != nil {
 			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 			return
 		}
@@ -293,7 +333,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Axottle core is running; the engine is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	err, _ := s.readiness(r.Context())
+	err, _ := s.compatible(r.Context())
 	apply := enginebridge.IsFlowApply(request)
 	if apply && errors.Is(err, context.DeadlineExceeded) {
 		// Only the read-only identity check is retried, before dispatch.

@@ -165,12 +165,16 @@ function opsIncidentPanel(box,onlyFlow) {
   async function reload(){
     const seq=++generation;list.replaceChildren();opsText(list,'Загружаем события…');
     try{
-      const [d,s]=await Promise.all([opsGet(opsIncidentURL),opsGet('health/summary').catch(()=>null)]);
+      const d=await opsGet(opsIncidentURL);
       if(!live()||seq!==generation)return;
-      const open=(d.incidents||[]).filter(opsOpen),items=onlyFlow?open.filter(i=>i.resource_id===onlyFlow):open;
+      if(!Array.isArray(d.incidents))throw Error('Панель не вернула журнал событий.');
+      const entries=onlyFlow?d.incidents.filter(i=>i.resource_id===onlyFlow):d.incidents;
+      const items=entries.filter(opsOpen);
+      const closed=entries.filter(i=>['resolved','auto_resolved'].includes(i.lifecycle_status)).length;
       list.replaceChildren();
       if(!items.length)opsText(list,'В журнале за сутки нет открытых событий'+(onlyFlow?' для выбранного объекта.':'.'));
-      if(s?.summary?.open_incidents>open.length)opsLink(list,'Открыть полный журнал · '+s.summary.open_incidents,'/new/health');
+      if(closed)opsText(list,'Закрыто за сутки в этой выборке: '+closed+'.');
+      if(d.incidents.length>=500)opsLink(list,'Последние 500 событий · полный журнал','/new/health');
       for(const i of items){
         const name=i.metadata?.resource_name||i.metadata?.unit_name||i.metadata?.node_name||i.resource_id||'объект';
         const details=element('details','',diagBox),summary=element('summary',i.message||name,diagStyle);
@@ -227,7 +231,7 @@ function opsAgentPanel(box,node) {
       opsText(body,'Пакет управления на ноде · '+(installed?p.installed_manager+last:'установка не подтверждена'));
       const date=pkg.release_date.split('-').reverse().join('.');
       opsText(body,'Релиз форка · '+pkg.version+' от '+date+(installed&&compare===-1&&fresh?' · актуален':''));
-      opsText(body,'Базовый Axottle Agent · '+(p.runtime_version||'версия неизвестна'));
+      opsText(body,'Axottle Agent (исходный разработчик) · '+(p.runtime_version||'версия неизвестна'));
       const actions=opsActions(body);
       opsButton(actions,'Проверить обновления',show);
       opsLink(actions,'Релиз на GitHub','https://github.com/looksmm/axottle/releases/tag/'+pkg.tag);
@@ -255,7 +259,7 @@ function opsAgentPanel(box,node) {
       opsText(body,'Автообновления '+(p.enabled?'включены':'выключены')+' для этой ноды.'+(p.enabled&&!installed?' Для запуска нужен пакет форка.':'')+(states[p.helper_state]?' '+states[p.helper_state]+'.':''));
       if(p.runtime_version&&p.runtime_version!==pkg.runtime){
         const target=pkg.runtime,base='nodes/'+encodeURIComponent(node)+'/agent';
-        const d=element('details');d.append(element('summary','Базовый агент · версия форка '+target,diagStyle));body.append(d);
+        const d=element('details');d.append(element('summary','Базовый агент Axottle · совместимая версия '+target,diagStyle));body.append(d);
         const runtime=async()=>{
           const [a,r,j]=await Promise.all([opsGet(base),opsGet('agent/releases/latest'),opsGet(base+'/update-jobs?limit=10')]);
           if(a.agent?.node_id!==node||r.version!==target)return 'Для выбранной версии базового агента требуется проверка совместимости.';
@@ -279,6 +283,88 @@ function opsAgentPanel(box,node) {
   }
   opsText(body,'Получаем версии…');void show();
 }
+function fleetDecision(p,now=Date.now()){
+  const target=opsVersion(p.package?.version),installed=opsVersion(p.installed_manager);
+  if(!target)throw Error('Не удалось определить версию релиза looksmm.');
+  if(!installed)return {label:'Требуется установка пакета',install:false};
+  const seen=Date.parse(p.last_poll);
+  if(!Number.isFinite(seen)||seen>now||now-seen>35*60000)return {label:'Ожидаем связь с пакетом',install:false};
+  const part=target.findIndex((v,i)=>v!==installed[i]);
+  if(part<0)return {label:'Версия подтверждена нодой',install:false};
+  if(target[part]<installed[part])return {label:'Установлена более новая версия',install:false};
+  if(p.manager_target===p.package.version)return {label:'Заказано · ожидаем ноду',install:false};
+  return {label:'Доступно обновление',install:true};
+}
+function openFleetPackages(trigger,openNative){
+  const view=flowDialog('Обновление агентов',trigger),box=view.dialog,workspace=project();
+  const live=()=>box.open && project()===workspace && location.pathname.replace(/\/$/,'')==='/new/nodes';
+  const content=element('div','','p-4 grid gap-2'),list=element('div','','grid gap-2'),bar=opsActions(content);
+  box.append(content);content.append(list);
+  const title=element('strong','Пакет диагностики · looksmm/axottle');content.prepend(title);
+  const footer=opsActions(content);
+  opsButton(footer,'Базовый Axottle Agent…',()=>{box.close();openNative();});
+  const update=flowButton('Обновить выбранные'),refresh=flowButton('Проверить версии','ghost');bar.append(update,refresh);
+  const selected=new Set();
+  update.onclick=()=>load(true);refresh.onclick=()=>load(false);
+  let running=false;
+  async function load(install){
+    if(running||!live())return;
+    const requested=new Set(selected);selected.clear();
+    running=true;flowBusy(install?update:refresh,true);update.disabled=true;refresh.disabled=true;list.replaceChildren();
+    const status=element('p',install?'Сверяем версии перед обновлением…':'Получаем версии нод…',diagText);status.setAttribute('role','status');list.append(status);
+    let available=0;
+    try{
+      const data=await opsGet('nodes');
+      if(!Array.isArray(data.nodes))throw Error('Список нод недоступен.');
+      const nodes=data.nodes.filter(n=>n.agent_version&&n.id);
+      if(!live())return;
+      status.textContent=nodes.length?'Проверяем пакеты…':'В проекте ещё нет нод с зарегистрированным агентом.';
+      // Keep at most two policy reads or writes active against a small panel.
+      let cursor=0;
+      async function worker(){
+        while(live()&&cursor<nodes.length){
+          const n=nodes[cursor++],path='flow-tools/agent-policy/'+encodeURIComponent(n.id);
+          const row=element('div','','grid gap-1');list.append(row);
+          opsLink(row,n.name,'/new/nodes/'+encodeURIComponent(n.id));
+          const state=element('span','Проверяем…',diagText);row.append(state);
+          try{
+            const p=await opsGet(path);if(!live())return;
+            const result=fleetDecision(p);
+            let label=result.label;
+            if(install&&requested.has(n.id)&&result.install){
+              await opsWrite(path,'PUT',{agent:p.agent,manager_target:p.package.version,installed_manager:p.installed_manager});
+              label='Заказано · ожидаем подтверждение ноды';
+            }else if(result.install){
+              available++;
+              const choice=element('label','',diagStyle),check=element('input');check.type='checkbox';
+              check.checked=requested.has(n.id);if(check.checked)selected.add(n.id);
+              check.onchange=()=>{if(check.checked)selected.add(n.id);else selected.delete(n.id);update.disabled=running||!selected.size;};
+              choice.append(check,document.createTextNode(' Выбрать '+n.name));row.append(choice);
+            }
+            state.textContent='Axottle '+(p.runtime_version||'—')+' · looksmm '+(p.installed_manager||'—')+' · '+label;
+          }catch(e){state.textContent=e.message;}
+        }
+      }
+      await Promise.all([worker(),worker()]);
+      if(live()&&nodes.length)status.textContent=available?'Доступно обновлений: '+available:'Проверка завершена.';
+    }catch(e){if(live())status.textContent=e.message;}
+    finally{running=false;if(live()){flowBusy(install?update:refresh,false);update.disabled=!selected.size;refresh.disabled=false;}}
+  }
+  void load(false);
+}
+function connectFleetUpdate(){
+  if(location.pathname.replace(/\/$/,'')!=='/new/nodes'||!project())return;
+  for(const button of document.querySelectorAll('button')){
+    if(button.dataset.axoFleet||button.textContent.trim()!=='Обновить агентов')continue;
+    button.dataset.axoFleet='true';
+    let native=false;
+    button.addEventListener('click',event=>{
+      if(native||button.disabled)return;
+      event.stopImmediatePropagation();event.preventDefault();
+      openFleetPackages(button,()=>{native=true;try{button.click();}finally{native=false;}});
+    },true);
+  }
+}
 function opsMount(parent,key,init,first=false) {
   if(!parent||!project())return;
   const scope=[project(),location.pathname,key].join('/');
@@ -292,6 +378,7 @@ function opsMount(parent,key,init,first=false) {
 function opsControls(){
   const url=location.pathname;
   if(!url.startsWith('/new'))return;
+  connectFleetUpdate();
   const flow=url.match(flowPath)?.[1];
   if(flow){mountLocalReality(flow);mountTransitListeners(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow); }
   const bell=document.querySelector('[role=dialog] button[title="Обновить уведомления"]')?.closest('[role=dialog]');
