@@ -4,7 +4,17 @@ import { Button } from "@/components/new/button";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 
+type Placement = {
+  state: string;
+  previous_profile: string;
+  destination: string;
+  previous_listeners: number;
+  squad_additions: number;
+  token: string;
+  blocked?: string;
+};
 type Stage = {
+  placement?: string;
   state: "prepared" | "publishing" | "saved";
   profile_name: string;
   ipv6: string;
@@ -27,6 +37,7 @@ type Pool = {
   members: Member[];
   choices: (Member & { published: boolean; selected: boolean })[];
   labels: Record<string, string>;
+  node_ids: Record<string, string>;
   unprepared: Node[];
   missing?: number;
 };
@@ -72,6 +83,28 @@ export function FlowPools({
     } finally {
       setBusy(false);
     }
+  }
+  async function refreshPlacement(
+    block: string,
+    node: string,
+    select: boolean,
+  ) {
+    const current = await request<Inventory>(path, { project });
+    setInventory(current);
+    setDraft((old) =>
+      Object.fromEntries(
+        current.branches.map((b) => {
+          const tags = b.choices
+            .filter((c) => old[b.block_id]?.includes(c.tag) ?? c.selected)
+            .map((c) => c.tag);
+          if (select && b.block_id === block) {
+            const member = b.choices.find((c) => b.node_ids?.[c.tag] === node);
+            if (member && !tags.includes(member.tag)) tags.push(member.tag);
+          }
+          return [b.block_id, tags];
+        }),
+      ),
+    );
   }
   function toggle(id: string, tag: string) {
     setDraft((old) => ({
@@ -205,6 +238,7 @@ export function FlowPools({
                       project={project}
                       inventory={inventory}
                       editable={editable}
+                      refreshPlacement={refreshPlacement}
                       onStage={(stage) =>
                         setInventory(
                           (old) =>
@@ -262,6 +296,7 @@ function TransitRow({
   inventory,
   editable,
   onStage,
+  refreshPlacement,
 }: {
   node: Node;
   block: string;
@@ -270,6 +305,11 @@ function TransitRow({
   inventory: Inventory;
   editable: boolean;
   onStage: (stage: Stage) => void;
+  refreshPlacement: (
+    block: string,
+    node: string,
+    select: boolean,
+  ) => Promise<void>;
 }) {
   const t = useText(),
     { can } = useSession();
@@ -280,6 +320,42 @@ function TransitRow({
     [error, setError] = useState("");
   const stage = node.stage;
   const action = stage && can("remnawave.manage") ? "save" : "prepare";
+  const [placement, setPlacement] = useState<Placement | null>(null);
+  const operate =
+    can("nodes.operate") &&
+    can("connection_units.apply") &&
+    can("remnawave.manage");
+  async function place(action: "preview" | "install" | "resume" | "restore") {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await request<Placement>(path + "/placement", {
+        project,
+        method: "POST",
+        body: {
+          profile_id: inventory.profile_id,
+          host_uuid: inventory.host_uuid,
+          profile_sha256: inventory.profile_sha256,
+          node_id: node.id,
+          block_id: block,
+          action,
+          token: placement?.token || "",
+        },
+      });
+      setPlacement(data);
+      if (action !== "preview")
+        await refreshPlacement(
+          block,
+          node.id,
+          data.state === "ready" && action !== "restore",
+        );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setPlacement(null);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function run() {
     if (!chosen || busy) return;
     setBusy(true);
@@ -349,6 +425,89 @@ function TransitRow({
           </div>
         )}
       </div>
+      {editable && stage?.state === "saved" && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+          {!placement && (
+            <Button
+              size="sm"
+              type="button"
+              variant="outline"
+              loading={busy}
+              onClick={() => void place("preview")}
+            >
+              {stage.placement === "ready"
+                ? t("Привязка ноды", "Node binding")
+                : t("Проверить подключение", "Check placement")}
+            </Button>
+          )}
+          {placement && (
+            <>
+              <span role="status">
+                {placement.state === "ready"
+                  ? t("Профиль назначен", "Profile assigned")
+                  : placement.state === "restored"
+                    ? t(
+                        "Исходный профиль восстановлен",
+                        "Original profile restored",
+                      )
+                    : t("Профиль ноды", "Node profile")}
+                {" · "}
+                {placement.previous_profile} → {placement.destination}
+              </span>
+              {placement.state !== "ready" && (
+                <span>
+                  {t("Текущих входов", "Current inbounds")}{" "}
+                  {placement.previous_listeners} ·{" "}
+                  {t(
+                    "Новых входов в служебном скваде",
+                    "Service squad additions",
+                  )}{" "}
+                  {placement.squad_additions}
+                </span>
+              )}
+              {placement.blocked && (
+                <span className="w-full" role="alert">
+                  {placement.blocked}
+                </span>
+              )}
+              {operate &&
+                (!placement.state || placement.state === "restored") &&
+                !placement.blocked && (
+                  <Button
+                    size="sm"
+                    type="button"
+                    loading={busy}
+                    onClick={() => void place("install")}
+                  >
+                    {t("Назначить профиль ноде", "Assign profile to node")}
+                  </Button>
+                )}
+              {operate &&
+                ["installing", "restoring"].includes(placement.state) && (
+                  <Button
+                    size="sm"
+                    type="button"
+                    loading={busy}
+                    onClick={() => void place("resume")}
+                  >
+                    {t("Сверить и продолжить", "Reconcile and continue")}
+                  </Button>
+                )}
+              {operate && ["installing", "ready"].includes(placement.state) && (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void place("restore")}
+                >
+                  {t("Вернуть исходный профиль", "Restore original profile")}
+                </Button>
+              )}
+            </>
+          )}
+        </div>
+      )}
       {stage && (
         <p role="status" className="mt-1 text-xs text-[var(--axo-text-muted)]">
           {stage.state === "saved"

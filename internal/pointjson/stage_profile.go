@@ -8,10 +8,13 @@ import (
 )
 
 type TransitNode struct {
-	ID       string `json:"uuid"`
-	Address  string `json:"address"`
-	Disabled bool   `json:"isDisabled"`
-	Profile  struct {
+	Connected  bool   `json:"isConnected"`
+	Connecting bool   `json:"isConnecting"`
+	Online     *int   `json:"usersOnline"`
+	ID         string `json:"uuid"`
+	Address    string `json:"address"`
+	Disabled   bool   `json:"isDisabled"`
+	Profile    struct {
 		ID       string          `json:"activeConfigProfileUuid"`
 		Inbounds []activeInbound `json:"activeInbounds"`
 	} `json:"configProfile"`

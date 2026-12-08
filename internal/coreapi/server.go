@@ -44,7 +44,7 @@ type Server struct {
 	credentialBoundary *auth.CredentialBoundaryFile
 }
 
-const sourceSchema = agentSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + transitSchema + `
+const sourceSchema = agentSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + transitSchema + placementSchema + `
  ALTER TABLE fork_flow_archives ADD COLUMN IF NOT EXISTS restored_active integer NOT NULL DEFAULT 0;`
 
 func Open(ctx context.Context, cfg Config) (*Server, error) {
@@ -174,6 +174,7 @@ func (s *Server) routes() {
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsView, s.projectNodes(s.poolMembers)))
 		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members", s.guard(auth.PermUnitsEdit, s.projectNodes(s.poolMembers)))
 		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members/transit", s.guard(auth.PermUnitsEdit, s.projectNodes(s.stageTransit)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives/{flow}/{revision}/pool-members/placement", s.guard(auth.PermUnitsEdit, s.projectNodes(s.placeNode)))
 
 		private.HandleFunc("PUT /api/v1/projects/{id}/flow-archives/{flow}/{revision}/bridge", s.guard(auth.PermUnitsEdit, s.projectNodes(s.checkBridge)))
 		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))

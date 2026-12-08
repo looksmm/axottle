@@ -28,6 +28,7 @@ type catalogNode struct {
 type poolDisplay struct {
 	bridgecompile.Branch
 	Sources    map[string]catalogNode `json:"-"`
+	NodeIDs    map[string]string      `json:"node_ids"`
 	Labels     map[string]string      `json:"labels"`
 	Unprepared []catalogNode          `json:"unprepared"`
 }
@@ -37,7 +38,7 @@ type poolDisplay struct {
 func (s *Server) describePools(ctx context.Context, project string, branches []bridgecompile.Branch) ([]poolDisplay, error) {
 	out := make([]poolDisplay, len(branches))
 	for i, b := range branches {
-		out[i] = poolDisplay{Branch: b, Sources: map[string]catalogNode{}, Labels: map[string]string{}, Unprepared: []catalogNode{}}
+		out[i] = poolDisplay{Branch: b, Sources: map[string]catalogNode{}, NodeIDs: map[string]string{}, Labels: map[string]string{}, Unprepared: []catalogNode{}}
 	}
 	if !s.restoredInventory || !auth.AdminFromContext(ctx).Can(auth.PermNodesView) {
 		return out, nil
@@ -85,9 +86,11 @@ func (s *Server) describePools(ctx context.Context, project string, branches []b
 					if _, ok := b.Labels[m.Tag]; ok {
 						b.Labels[m.Tag] = ""
 						delete(b.Sources, m.Tag)
+						delete(b.NodeIDs, m.Tag)
 					} else {
 						b.Labels[m.Tag] = node.String
 						b.Sources[m.Tag] = record
+						b.NodeIDs[m.Tag] = record.ID
 					}
 					matched = true
 				}
@@ -156,7 +159,7 @@ func (s *Server) poolMembers(w http.ResponseWriter, r *http.Request) {
 			failure(w, 422, err.Error())
 			return
 		}
-		result, err := s.flowCompiler(ctx, flow).Compile(graph, profile.Config)
+		result, err := s.projectBridge(ctx, project, flow, host, c, graph, profile, false, false)
 		if err != nil {
 			failure(w, 422, err.Error())
 			return
@@ -168,7 +171,7 @@ func (s *Server) poolMembers(w http.ResponseWriter, r *http.Request) {
 		s.writeArchive(w, r, name, rev, graph, &revisionBinding{flow, origin, host})
 		return
 	}
-	result, err := s.flowCompiler(ctx, flow).InspectPools(graph, profile.Config)
+	result, err := s.projectBridge(ctx, project, flow, host, c, graph, profile, true, false)
 	if err != nil {
 		failure(w, 422, err.Error())
 		return
@@ -190,29 +193,26 @@ func (s *Server) poolMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) poolStageSummaries(ctx context.Context, flow, origin, host, entry string, branches []poolDisplay) error {
-	rows, err := s.db.QueryContext(ctx, "SELECT node_id,state,summary FROM fork_transit_drafts WHERE flow_id=$1 AND origin=$2 AND host=$3 AND entry=$4", flow, origin, host, entry)
+	rows, err := s.db.QueryContext(ctx, "SELECT d.node_id,d.state,d.summary,COALESCE(p.state,'') FROM fork_transit_drafts d LEFT JOIN fork_transit_placements p USING(flow_id,node_id) WHERE d.flow_id=$1 AND d.origin=$2 AND d.host=$3 AND d.entry=$4", flow, origin, host, entry)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	stages := map[string]*transitSummary{}
 	for rows.Next() {
-		var id, state string
+		var id, state, placement string
 		var raw []byte
 		var summary transitSummary
-		if err := rows.Scan(&id, &state, &raw); err != nil {
+		if err := rows.Scan(&id, &state, &raw, &placement); err != nil {
 			return err
 		}
 		if err := json.Unmarshal(raw, &summary); err != nil {
 			return err
 		}
 		summary.State = state
+		summary.Placement = placement
 		stages[id] = &summary
 	}
-	for _, b := range branches {
-		for i, n := range b.Unprepared {
-			b.Unprepared[i].Stage = stages[n.ID]
-		}
-	}
+	attachPlacements(branches, stages)
 	return rows.Err()
 }

@@ -35,11 +35,12 @@ type transitRequest struct {
 	Action string `json:"action"`
 }
 type transitSummary struct {
-	State    string `json:"state"`
-	Name     string `json:"profile_name"`
-	IPv6     string `json:"ipv6"`
-	Template string `json:"template_node"`
-	Roles    int    `json:"entry_outbounds"`
+	Placement string `json:"placement,omitempty"`
+	State     string `json:"state"`
+	Name      string `json:"profile_name"`
+	IPv6      string `json:"ipv6"`
+	Template  string `json:"template_node"`
+	Roles     int    `json:"entry_outbounds"`
 }
 type preparedTransit struct {
 	Summary                         transitSummary
