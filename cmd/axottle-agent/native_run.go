@@ -88,6 +88,30 @@ func durationWithin(seconds, defaultSeconds int) time.Duration {
 	}
 	return time.Duration(max(5, min(3600, seconds))) * time.Second
 }
+func awaitNativeHeartbeat(ctx context.Context, heartbeat func(context.Context) error, backoff time.Duration) error {
+	for {
+		err := heartbeat(ctx)
+		if err == nil {
+			return nil
+		}
+		var rejected nativeHeartbeatHTTPError
+		if errors.As(err, &rejected) && (int(rejected) == http.StatusUnauthorized || int(rejected) == http.StatusForbidden) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Print("native agent: waiting for Engine heartbeat acknowledgement")
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, 30*time.Second)
+	}
+}
 func runEnrolledNative(ctx context.Context, args []string) error {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	statePath := fl.String("state", "/var/lib/axottle-agent/state.json", "path to this node's native enrollment")
@@ -107,7 +131,7 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 		return e
 	}
 	c := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if e = nativeHeartbeat(ctx, c, origin, s.Token); e != nil {
+	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token) }, time.Second); e != nil {
 		return e
 	}
 	ctx, cancel := context.WithCancel(ctx)

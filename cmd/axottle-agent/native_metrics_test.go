@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,5 +47,21 @@ func TestNativeMetricsUseDeltasAndExcludeLoopback(t *testing.T) {
 	}
 	if _, ok = s.measure(hostCounters{}); ok {
 		t.Fatal("first sample produced a rate")
+	}
+}
+
+func TestStableEngineAcceptsQueuedObservations(t *testing.T) {
+	status := http.StatusAccepted
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+	defer srv.Close()
+	send := func() error {
+		return postNativeObservation(t.Context(), srv.Client(), srv.URL, "fixture", "/agent/v1/metrics", map[string]any{})
+	}
+	if err := send(); err != nil {
+		t.Fatal(err)
+	}
+	status = http.StatusServiceUnavailable
+	if err := send(); err == nil {
+		t.Fatal("unacknowledged sample reported as sent")
 	}
 }

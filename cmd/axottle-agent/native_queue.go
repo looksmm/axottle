@@ -92,6 +92,11 @@ func nativeRequest(ctx context.Context, c *http.Client, origin, key, method, pat
 	return c.Do(req)
 }
 
+type nativeHeartbeatHTTPError int
+
+func (e nativeHeartbeatHTTPError) Error() string {
+	return fmt.Sprintf("native heartbeat returned HTTP %d", int(e))
+}
 func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string) error {
 	host, err := os.Hostname()
 	if err != nil {
@@ -104,7 +109,7 @@ func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string) er
 	}
 	res.Body.Close()
 	if res.StatusCode != 200 {
-		return fmt.Errorf("native heartbeat returned HTTP %d", res.StatusCode)
+		return nativeHeartbeatHTTPError(res.StatusCode)
 	}
 	return nil
 }

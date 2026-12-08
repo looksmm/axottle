@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNativeEnrollmentRequiresMatchingLocalPolicy(t *testing.T) {
@@ -42,5 +44,24 @@ func TestNativeEnrollmentRequiresMatchingLocalPolicy(t *testing.T) {
 	}
 	if _, e := privateNativeFile(policy + ".link"); e == nil {
 		t.Fatal("policy symlink accepted")
+	}
+}
+
+func TestNativeHeartbeatRetriesTransientResponse(t *testing.T) {
+	attempts := 0
+	err := awaitNativeHeartbeat(t.Context(), func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return nativeHeartbeatHTTPError(503)
+		}
+		return nil
+	}, time.Millisecond)
+	if err != nil || attempts != 2 {
+		t.Fatal(attempts, err)
+	}
+	attempts = 0
+	err = awaitNativeHeartbeat(t.Context(), func(context.Context) error { attempts++; return nativeHeartbeatHTTPError(403) }, time.Millisecond)
+	if err == nil || attempts != 1 {
+		t.Fatal(attempts, err)
 	}
 }

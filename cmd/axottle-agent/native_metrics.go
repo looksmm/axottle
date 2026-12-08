@@ -169,7 +169,7 @@ func postNativeObservation(ctx context.Context, c *http.Client, origin, key, pat
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode != 200 && res.StatusCode != 204 {
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusAccepted && res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("observation returned HTTP %d", res.StatusCode)
 	}
 	return nil
