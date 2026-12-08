@@ -169,3 +169,73 @@ func (d TransitDraft) GainsRoute(before, after json.RawMessage) (bool, error) {
 	}
 	return false, nil
 }
+
+// A fork-staged member can be reconstructed from its encrypted pair. Retire
+// its exact outbound on explicit deselection only after the compiler has
+// updated selectors and observers. Custom references protect the definition.
+func (d TransitDraft) RetireDeselected(before, after json.RawMessage) (json.RawMessage, error) {
+	old, err := parse(before)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := parse(after)
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, member := range d.Outbounds {
+		tag := str(member, "tag")
+		wasSelected := false
+		for _, v := range array(obj(old, "routing"), "balancers") {
+			b, _ := v.(object)
+			if slices.Contains(array(b, "selector"), any(tag)) {
+				wasSelected = true
+			}
+		}
+		if !wasSelected {
+			continue
+		}
+		out := array(cfg, "outbounds")
+		pos := slices.IndexFunc(out, func(v any) bool { m, _ := v.(object); return str(m, "tag") == tag })
+		if pos <= 0 {
+			continue
+		}
+		raw, _ := json.Marshal(member)
+		canonical, err := parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(out[pos], canonical) {
+			continue
+		}
+		cfg["outbounds"] = slices.Delete(slices.Clone(out), pos, pos+1)
+		if referencesRelay(cfg, "", tag) {
+			cfg["outbounds"] = out
+			continue
+		}
+		changed = true
+	}
+	if !changed {
+		return after, nil
+	}
+	return json.Marshal(cfg)
+}
+func referencesRelay(v any, key, tag string) bool {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, item := range val {
+			if referencesRelay(item, k, tag) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if referencesRelay(item, key, tag) {
+				return true
+			}
+		}
+	case string:
+		return val == tag || ((key == "selector" || key == "subjectSelector") && strings.HasPrefix(tag, val))
+	}
+	return false
+}

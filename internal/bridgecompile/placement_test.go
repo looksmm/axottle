@@ -37,3 +37,24 @@ func TestStagedOutboundIsolation(t *testing.T) {
 		t.Fatal("accepted another outbound with the same tag")
 	}
 }
+
+func TestRetireOnlyDeselectedUnreferencedMember(t *testing.T) {
+	m := object{"tag": "transit-member-abcd", "protocol": "vless"}
+	d := TransitDraft{Outbounds: []object{m}}
+	cfg := object{"outbounds": []object{{"tag": "DIRECT"}, m}, "routing": object{"balancers": []object{{"selector": []string{"transit-member-abcd", "other"}}}}}
+	before := encode(t, cfg)
+	cfg["routing"] = object{"balancers": []object{{"selector": []string{"other"}}}}
+	after := encode(t, cfg)
+	removed, err := d.RetireDeselected(before, after)
+	if err != nil || strings.Contains(string(removed), "transit-member-abcd") {
+		t.Fatal("unreferenced member retained", err)
+	}
+	for _, scope := range []object{{"subjectSelector": []string{"transit-"}}, {"fallbackTag": "transit-member-abcd"}} {
+		cfg["extra"] = scope
+		raw := encode(t, cfg)
+		got, err := d.RetireDeselected(before, raw)
+		if err != nil || string(got) != string(raw) {
+			t.Fatal("removed a referenced member", err)
+		}
+	}
+}

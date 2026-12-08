@@ -35,11 +35,13 @@ func (s *Server) projectBridge(ctx context.Context, project, flow, host string, 
 	if err != nil {
 		return bridgecompile.Result{}, err
 	}
+	var staged []bridgecompile.TransitDraft
 	for _, it := range items {
 		d, err := s.stageRecord(ctx, project, flow, it.id, c.Origin, host, profile.ID)
 		if err != nil {
 			return bridgecompile.Result{}, err
 		}
+		staged = append(staged, d.Material.Draft)
 		var rawGroups []byte
 		err = s.db.QueryRowContext(ctx, `SELECT to_json(ARRAY(SELECT m.group_id FROM node_group_members m JOIN node_groups g ON g.id=m.group_id WHERE m.node_id=$1 AND g.project_id=$2 AND m.enabled AND NOT m.drained))`, it.id, project).Scan(&rawGroups)
 		var groups []string
@@ -76,6 +78,12 @@ func (s *Server) projectBridge(ctx context.Context, project, flow, host string, 
 	}
 	report, err := compiler.Compile(graph, raw)
 	if err == nil {
+		for _, d := range staged {
+			report.Config, err = d.RetireDeselected(profile.Config, report.Config)
+			if err != nil {
+				return report, err
+			}
+		}
 		report.Changed, err = bridgecompile.ChangedPaths(profile.Config, report.Config)
 	}
 	return report, err

@@ -519,7 +519,7 @@ function TransitRow({
           {" · [" + stage.ipv6 + "]:2053 · "}
           {t("Образец", "Template")} {stage.template_node}
           {" · "}
-          {t("Выходов на входной ноде", "Entry outbounds")}{" "}
+          {t("Подготовлено выходов", "Prepared outbounds")}{" "}
           {stage.entry_outbounds}
         </p>
       )}
