@@ -65,3 +65,27 @@ func TestNativeHeartbeatRetriesTransientResponse(t *testing.T) {
 		t.Fatal(attempts, err)
 	}
 }
+
+func TestRemnawaveEnrollmentMatchesConnection(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	policy := filepath.Join(dir, "policy")
+	save := func(path, s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(state, `{"agent_id":"ag_1","role":"remnawave","node_id":"","remnawave_connection_id":"rw_1","auth_token":"axa_`+strings.Repeat("x", 40)+`"}`)
+	p := `{"agent_id":"ag_1","remnawave_connection_id":"rw_1","remnawave":{"app_container":"app","postgres_container":"db","database":"remna","username":"postgres","archive_directory":"/var/lib/test-archive"}}`
+	save(policy, p)
+	if _, _, err := parseNativeRegistration(state, policy); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{strings.Replace(p, "rw_1", "rw_2", 1), strings.Replace(p, "ag_1", "ag_2", 1), strings.Replace(p, `"agent_id"`, `"node_id":"vpn","agent_id"`, 1)} {
+		save(policy, bad)
+		if _, _, err := parseNativeRegistration(state, policy); err == nil {
+			t.Fatal("cross-registration policy accepted")
+		}
+	}
+}

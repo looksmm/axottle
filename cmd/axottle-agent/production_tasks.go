@@ -55,11 +55,33 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.FinishedAt = time.Now().UTC()
 		return result
 	}
+	// Native connection-scoped tasks carry a routing envelope key. Match it
+	// against the local enrollment before handing the typed payload to a worker.
+	var envelope map[string]json.RawMessage
+	if err = json.Unmarshal(data, &envelope); err == nil {
+		if value, ok := envelope["axottle_expected_agent_id"]; ok {
+			var expected string
+			if json.Unmarshal(value, &expected) != nil || expected == "" || policy.agentID != expected {
+				err = errors.New("task targets a different agent registration")
+			} else {
+				delete(envelope, "axottle_expected_agent_id")
+				t.Payload, err = json.Marshal(envelope)
+			}
+		}
+	}
+	if err != nil {
+		result.Status = "failed"
+		result.Error = err.Error()
+		result.FinishedAt = time.Now().UTC()
+		return result
+	}
 	switch t.Kind {
 	case "service.status":
 		result.Result, err = productionServices(ctx, t.Payload)
 	case "logs.tail":
 		result.Result, err = productionLogs(ctx, t.Payload)
+	case "remnawave.discover", "remnawave.backup", "remnawave.verify", "remnawave.restore":
+		result.Result, err = policy.Remnawave.Run(ctx, t.ID, t.Kind, t.Payload)
 	case "metrics.collect_now":
 		var args struct{ Reason string }
 		d := json.NewDecoder(bytes.NewReader(t.Payload))

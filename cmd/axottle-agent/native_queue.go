@@ -15,6 +15,7 @@ import (
 
 	"time"
 
+	"github.com/looksmm/axottle/internal/remnabackup"
 	"github.com/looksmm/axottle/internal/version"
 )
 
@@ -22,7 +23,9 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
-	WarpControl       *warpControl `json:"warp_control,omitempty"`
+	agentID           string
+	Remnawave         *remnabackup.Policy `json:"remnawave,omitempty"`
+	WarpControl       *warpControl        `json:"warp_control,omitempty"`
 	publishMetrics    func(context.Context) error
 	ManagedEgressNode string   `json:"managed_egress_node"`
 	RestartServices   []string `json:"restart_services"`
@@ -34,6 +37,7 @@ type nativePolicy struct {
 func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) error {
 	var reg struct {
 		Purpose          string `json:"purpose"`
+		AgentID          string `json:"agent_id,omitempty"`
 		ReportNodeHealth bool   `json:"report_node_health"`
 		nativePolicy
 		Panel string `json:"panel"`
@@ -44,10 +48,17 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 		!validNativeToken(reg.Token) {
 		return errors.New("expected a dedicated native queue check registration on stdin")
 	}
+	if reg.AgentID != "" && !nativeTaskID.MatchString(reg.AgentID) {
+		return errors.New("invalid canary agent ID")
+	}
+	reg.agentID = reg.AgentID
 	if reg.ManagedEgressNode != "" && !nativeTaskID.MatchString(reg.ManagedEgressNode) {
 		return errors.New("invalid egress node identity")
 	}
 	if err := reg.WarpControl.validate(); err != nil {
+		return err
+	}
+	if err := reg.Remnawave.Validate(); err != nil {
 		return err
 	}
 	if err := reg.validateRestarts(); err != nil {
