@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/looksmm/axottle/internal/auth"
-	"github.com/looksmm/axottle/internal/bridgecompile"
+
 	"github.com/looksmm/axottle/internal/pointjson"
 )
 
@@ -148,7 +148,7 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 			failure(w, 409, "Сначала проверьте результат предыдущей операции")
 			return
 		}
-		report, err := bridgecompile.Compile(graph, prof.Config)
+		report, err := s.flowCompiler(ctx, flow).Compile(graph, prof.Config)
 		if err != nil {
 			failure(w, 422, err.Error())
 			return

@@ -234,15 +234,24 @@ func rule(e Edge, entry, balancer string) (object, error) {
 // Internet strategy. It keeps authenticated relay outbounds, probes, auxiliary
 // dispatch rules and pool strategies from the operator-selected baseline.
 func Compile(graphJSON, profileJSON []byte) (Result, error) {
-	return compile(graphJSON, profileJSON, false)
+	return Compiler{}.Compile(graphJSON, profileJSON)
+}
+
+// VerifyEmptyShortIDs checks a legacy Flow secret when its graph stores an empty placeholder.
+type Compiler struct {
+	VerifyEmptyShortIDs func(block string, published []string) error
+}
+
+func (c Compiler) Compile(graphJSON, profileJSON []byte) (Result, error) {
+	return c.compile(graphJSON, profileJSON, false)
 }
 
 // InspectPools also returns a stale draft when a previously selected outbound has disappeared.
-func InspectPools(graphJSON, profileJSON []byte) (Result, error) {
-	return compile(graphJSON, profileJSON, true)
+func (c Compiler) InspectPools(graphJSON, profileJSON []byte) (Result, error) {
+	return c.compile(graphJSON, profileJSON, true)
 }
 
-func compile(graphJSON, profileJSON []byte, inspect bool) (Result, error) {
+func (c Compiler) compile(graphJSON, profileJSON []byte, inspect bool) (Result, error) {
 	var g graph
 	result := Result{Changed: []string{}, Branches: []Branch{}}
 	if err := json.Unmarshal(graphJSON, &g); err != nil {
@@ -284,8 +293,25 @@ func compile(graphJSON, profileJSON []byte, inspect bool) (Result, error) {
 	reality["target"] = data.Reality.Dest
 	reality["serverNames"] = data.Reality.Names
 	var ids []string
-	if json.Unmarshal(data.Reality.ShortIDs, &ids) == nil && len(ids) > 0 {
-		reality["shortIds"] = ids
+	if json.Unmarshal(data.Reality.ShortIDs, &ids) == nil && ids != nil {
+		if len(ids) > 0 {
+			reality["shortIds"] = ids
+		} else {
+			if c.VerifyEmptyShortIDs == nil {
+				return result, errors.New("unresolved REALITY short IDs")
+			}
+			var published []string
+			for _, v := range array(reality, "shortIds") {
+				id, ok := v.(string)
+				if !ok {
+					return result, errors.New("invalid bound REALITY short IDs")
+				}
+				published = append(published, id)
+			}
+			if err := c.VerifyEmptyShortIDs(entry.ID, published); err != nil {
+				return result, err
+			}
+		}
 	} else {
 		var ref map[string]string
 		if json.Unmarshal(data.Reality.ShortIDs, &ref) != nil || len(ref) != 1 || ref["secret_ref"] == "" || len(array(reality, "shortIds")) == 0 {

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/looksmm/axottle/internal/auth"
-	"github.com/looksmm/axottle/internal/bridgecompile"
+
 	"github.com/looksmm/axottle/internal/pointjson"
 	"github.com/looksmm/axottle/internal/secretstore"
 )
@@ -153,7 +153,7 @@ func (s *Server) checkBridge(w http.ResponseWriter, r *http.Request) {
 		failure(w, 502, err.Error())
 		return
 	}
-	report, err := bridgecompile.Compile(graph, profile.Config)
+	report, err := s.flowCompiler(ctx, flow).Compile(graph, profile.Config)
 	if err != nil {
 		failure(w, 422, err.Error())
 		return
