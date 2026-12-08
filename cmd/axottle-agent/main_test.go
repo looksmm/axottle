@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,5 +42,13 @@ func TestAgentOrigin(t *testing.T) {
 		if _, err := panelOrigin(value); err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+func TestHeartbeatRequiresAgentResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("login page")) }))
+	defer srv.Close()
+	if code, err := heartbeat(t.Context(), state{Panel: srv.URL, Key: "agent_fixture"}); code != 200 || err == nil {
+		t.Fatal("a generic web page was treated as a heartbeat")
 	}
 }

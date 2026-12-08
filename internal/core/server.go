@@ -58,6 +58,9 @@ func New(cfg Config) (*Server, error) {
 	if strings.TrimSpace(cfg.Version) == "" {
 		return nil, fmt.Errorf("core version is required")
 	}
+	if cfg.SourceEngine && cfg.EngineSocket == "" {
+		return nil, fmt.Errorf("source Engine requires a private socket")
+	}
 	s := &Server{config: cfg}
 	dataDir := os.Getenv("AXOTTLE_DATA_DIR")
 	if dataDir == "" {
@@ -75,7 +78,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		s.engine, s.proxy = client, client.Proxy()
-		if cfg.DatabaseURL != "" {
+		if !cfg.SourceEngine && cfg.DatabaseURL != "" {
 			s.database, err = sql.Open("pgx", cfg.DatabaseURL)
 			if err != nil {
 				client.Close()

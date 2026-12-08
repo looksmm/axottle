@@ -45,7 +45,7 @@ func panelOrigin(value string) (string, error) {
 }
 func loadState(path string) (state, error) {
 	var s state
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return s, err
 	}
@@ -122,7 +122,7 @@ func prepareState(path, panel, invitation string) (state, error) {
 
 var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func post(ctx context.Context, panel, path, key string, body any) (int, error) {
+func post(ctx context.Context, panel, path, key string, body any, expected int) (int, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
@@ -142,13 +142,13 @@ func post(ctx context.Context, panel, path, key string, body any) (int, error) {
 	if err != nil {
 		return res.StatusCode, err
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res.StatusCode != expected {
 		return res.StatusCode, fmt.Errorf("panel returned HTTP %d", res.StatusCode)
 	}
 	return res.StatusCode, nil
 }
 func heartbeat(ctx context.Context, s state) (int, error) {
-	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, map[string]string{"version": version.Current()})
+	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, map[string]string{"version": version.Current()}, http.StatusNoContent)
 }
 
 func run(ctx context.Context, args []string) error {
@@ -187,7 +187,7 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		keyHash := sha256.Sum256([]byte(s.Key))
-		status, err := post(ctx, s.Panel, "/agent/v1/enroll", invite, map[string]string{"agent_key_sha256": hex.EncodeToString(keyHash[:])})
+		status, err := post(ctx, s.Panel, "/agent/v1/enroll", invite, map[string]string{"agent_key_sha256": hex.EncodeToString(keyHash[:])}, http.StatusOK)
 		if err != nil && status != http.StatusUnauthorized {
 			return err
 		}
