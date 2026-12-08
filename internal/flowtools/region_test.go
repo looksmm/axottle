@@ -73,3 +73,22 @@ func TestRegionCheckBoundToEnrollmentAndRequest(t *testing.T) {
 		t.Fatal(w)
 	}
 }
+
+func TestRegionIssuesDoNotOverrideMeasurements(t *testing.T) {
+	rows := []regionRow{{Mode: "direct", IP: "194.87.24.221", Google: "Russia", YouTube: "RU", Cloudflare: "DE"},
+		{Mode: "warp", Warp: "on", YouTube: "RU"}, {Mode: "psiphon", GoogleIssue: "consent", YouTube: "US", Cloudflare: "DE"}}
+	if !validRegionRows(rows) {
+		t.Fatal("valid independent measurements rejected")
+	}
+	rows[2].Google = "Germany"
+	if validRegionRows(rows) {
+		t.Fatal("both a country and an error accepted")
+	}
+	rows[2].Google = ""
+	for _, issue := range []string{"http_200", "warp_unconfirmed", "https://anything.example/"} {
+		rows[2].GoogleIssue = issue
+		if validRegionRows(rows) {
+			t.Fatalf("invalid issue %q accepted", issue)
+		}
+	}
+}
