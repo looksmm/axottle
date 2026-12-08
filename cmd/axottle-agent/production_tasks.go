@@ -75,6 +75,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.Result, err = restartNativeService(ctx, policy, t, serviceInstance, issueRestart)
 	case "listener.inspect":
 		result.Result, err = networkstatus.InspectNativeListeners(ctx, t.Payload)
+	case "warp.connect", "warp.disconnect":
+		result.Result, err = controlNativeWarp(ctx, policy.WarpControl, t)
 	case "warp.status":
 		result.Result, err = productionWarp(ctx, t.Payload)
 	case "ufw.status":

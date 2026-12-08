@@ -18,3 +18,11 @@ func TestNativeLogsBoundAndFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeLogsHideMultilineKeyMaterial(t *testing.T) {
+	var w logWindow
+	w.Write([]byte("-----BEGIN PRIVATE KEY-----\nsecret-line\n-----END PRIVATE KEY-----\nhealthy"))
+	if text := w.text(); strings.Contains(text, "secret") || !strings.HasSuffix(text, "healthy") {
+		t.Fatal("multi-line credential was emitted")
+	}
+}

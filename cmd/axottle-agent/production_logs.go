@@ -52,8 +52,26 @@ func (w logWindow) text() string {
 		raw = rest
 	}
 	lines := strings.Split(strings.ToValidUTF8(string(raw), "�"), "\n")
+	insidePEM := false
 	for i, line := range lines {
 		lower := strings.ToLower(line)
+		if strings.Contains(lower, "-----begin ") {
+			insidePEM = true
+		}
+		if insidePEM || strings.Contains(lower, "-----end ") {
+			lines[i] = "[redacted]"
+			if strings.Contains(lower, "-----end ") {
+				insidePEM = false
+			}
+			continue
+		}
+		// A stored tail can start inside a multi-line credential. Drop opaque
+		// standalone base64 lines even when the opening PEM marker was clipped.
+		token := strings.TrimSpace(line)
+		if len(token) >= 40 && strings.Trim(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-") == "" {
+			lines[i] = "[redacted]"
+			continue
+		}
 		for _, needle := range []string{"authorization:", "bearer ", "cookie:", "auth_token", "access_token", "privatekey", "private_key", "secret_key", "password=", "password:", "postgresql://", "vless://", "vmess://", "axa_", "axe_", "axm_", "-----begin "} {
 			if strings.Contains(lower, needle) {
 				lines[i] = "[redacted]"

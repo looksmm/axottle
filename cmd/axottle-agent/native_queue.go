@@ -22,6 +22,7 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
+	WarpControl       *warpControl `json:"warp_control,omitempty"`
 	publishMetrics    func(context.Context) error
 	ManagedEgressNode string   `json:"managed_egress_node"`
 	RestartServices   []string `json:"restart_services"`
@@ -45,6 +46,9 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 	}
 	if reg.ManagedEgressNode != "" && !nativeTaskID.MatchString(reg.ManagedEgressNode) {
 		return errors.New("invalid egress node identity")
+	}
+	if err := reg.WarpControl.validate(); err != nil {
+		return err
 	}
 	if err := reg.validateRestarts(); err != nil {
 		return err

@@ -77,6 +77,9 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 	if !json.Valid(raw) || d.Decode(&p) != nil || p.NodeID != s.NodeID || p.AgentID != s.AgentID || (p.ManagedEgressNode != "" && p.ManagedEgressNode != s.NodeID) {
 		return s, p, errors.New("local policy does not match this native enrollment")
 	}
+	if e = p.WarpControl.validate(); e != nil {
+		return s, p, e
+	}
 	return s, p, p.validateRestarts()
 }
 func validNativeToken(value string) bool {
