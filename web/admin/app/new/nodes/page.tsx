@@ -7,6 +7,8 @@ import { FormField, Input } from "@/components/new/input";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 
+import { NodeServices } from "./services";
+
 type XrayCheck = { state: "queued" | "running" | "done"; result?: string; sha256?: string; finished_at?: string };
 type Node = { id: string; name: string; status: string; last_seen_at: string | null; agent_version: string; can_check_xray: boolean; xray_check?: XrayCheck };
 type Invitation = { enrollment_token: string; expires_at: string };
@@ -106,6 +108,7 @@ function ProjectNodes({ project }: { project: string }) {
             {status[n.status] || n.status}{n.agent_version && " · " + n.agent_version}
             {n.last_seen_at && " · " + t("Последняя связь", "Last seen") + " " + new Date(n.last_seen_at).toLocaleString()}
           </div>
+            {n.agent_version && <NodeServices project={project} path={path + "/" + encodeURIComponent(n.id)} />}
             {n.xray_check && <div role="status" className="text-sm" title={n.xray_check.sha256}>
               Xray · {checkLabels[n.xray_check.result || n.xray_check.state]}
               {n.xray_check.finished_at && " · " + new Date(n.xray_check.finished_at).toLocaleString()}

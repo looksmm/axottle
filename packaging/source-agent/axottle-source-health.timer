@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Axottle's local service inventory
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=2min
+RandomizedDelaySec=15s
+[Install]
+WantedBy=timers.target

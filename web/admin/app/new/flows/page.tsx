@@ -9,7 +9,7 @@ import { useSession, useText } from "@/lib/state";
 
 import {BridgeConnection,BridgeCheck} from "./bridge";
 
-type Flow = { restored_active?:number; bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
+type Flow = { revisions:number[]; restored_active?:number; bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
 export default function Flows() {
   const { project } = useSession(), t = useText();
   return project ? <Archive key={project.id} project={project.id} /> : <PageHeader title={t("Выберите проект", "Select a project")} />;
@@ -98,9 +98,11 @@ function Archive({ project }: { project: string }) {
             {f.restored_active ? t("Импортирована активная v","Imported active v")+f.restored_active+" · "+t("Черновик ","Draft "):""}v{f.revision} · {t("Блоки", "Blocks")} {f.blocks} · {t("Связи", "Edges")} {f.edges}
           </div></div>
           {session.can("connection_units.edit") && <div className="flex flex-wrap items-center gap-2">
-            <label>{t("Версия", "Version")} <input type="number" className="w-16" min={1} max={f.revision} value={versions[f.id] ?? f.revision}
-              onChange={e => setVersions(prev => ({...prev, [f.id]: e.target.value}))} /></label>
-            <Button variant="outline" disabled={busy || (versions[f.id] !== undefined && (!Number.isInteger(Number(versions[f.id])) || Number(versions[f.id]) < 1 || Number(versions[f.id]) > f.revision))} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
+            <label>{t("Версия", "Version")} <select className="rounded border border-[var(--axo-border)] bg-[var(--axo-surface)] px-2 py-1" value={versions[f.id] ?? f.revision}
+              onChange={e => setVersions(prev => ({...prev, [f.id]: e.target.value}))}>
+              {f.revisions.map(rev=><option key={rev} value={rev}>v{rev}</option>)}
+            </select></label>
+            <Button variant="outline" disabled={busy} onClick={() => void download(f)}>{t("Скачать JSON", "Download JSON")}</Button>
             <Button variant="subtle" disabled={busy} onClick={() => { select(f); input.current?.focus(); }}>{t("Новая версия", "New version")}</Button>
           </div>}
           {session.can("remnawave.view") && <BridgeCheck key={f.id+"-"+f.revision+"-"+(versions[f.id]||f.revision)} project={project} flow={f.id} revision={Number(versions[f.id]||f.revision)} host={f.bridge_host} refresh={refresh}/>}

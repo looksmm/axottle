@@ -43,7 +43,7 @@ type Server struct {
 	credentialBoundary *auth.CredentialBoundaryFile
 }
 
-const sourceSchema = agentSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
+const sourceSchema = agentSchema + serviceStatusSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
  ALTER TABLE fork_flow_archives ADD COLUMN IF NOT EXISTS restored_active integer NOT NULL DEFAULT 0;`
 
 func Open(ctx context.Context, cfg Config) (*Server, error) {
@@ -174,6 +174,8 @@ func (s *Server) routes() {
 		private.HandleFunc("DELETE /api/v1/projects/{id}/nodes/{node}", s.guard(auth.PermNodesDelete, s.projectNodes(s.deleteAgentNode)))
 		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/xray-check", s.guard(auth.PermNodesOperate, s.projectNodes(s.requestXrayCheck)))
 		s.mux.HandleFunc("POST /agent/v1/xray-check/result", s.finishXrayCheck)
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes/{node}/services", s.guard(auth.PermNodesView, s.projectNodes(s.nodeServices)))
+		s.mux.HandleFunc("POST /agent/v1/service-status", s.receiveServices)
 		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
 		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
 	}

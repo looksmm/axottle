@@ -33,18 +33,20 @@ CREATE OR REPLACE TRIGGER fork_flow_revision_deleted AFTER DELETE ON fork_flow_r
  FOR EACH ROW EXECUTE FUNCTION fork_delete_flow_revision_secret();`
 
 type archiveInfo struct {
-	RestoredActive int       `json:"restored_active,omitempty"`
-	BridgeHost     string    `json:"bridge_host,omitempty"`
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	Revision       int       `json:"revision"`
-	Digest         string    `json:"sha256"`
-	Blocks         int       `json:"blocks"`
-	Edges          int       `json:"edges"`
-	Saved          time.Time `json:"saved_at"`
+	Revisions      json.RawMessage `json:"revisions"`
+	RestoredActive int             `json:"restored_active,omitempty"`
+	BridgeHost     string          `json:"bridge_host,omitempty"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Revision       int             `json:"revision"`
+	Digest         string          `json:"sha256"`
+	Blocks         int             `json:"blocks"`
+	Edges          int             `json:"edges"`
+	Saved          time.Time       `json:"saved_at"`
 }
 
-const archiveSelect = `SELECT a.id,a.name,r.revision,r.digest,r.blocks,r.edges,r.created_at,a.bridge_host,a.restored_active
+const archiveSelect = `SELECT a.id,a.name,r.revision,r.digest,r.blocks,r.edges,r.created_at,a.bridge_host,a.restored_active,
+ (SELECT jsonb_agg(v.revision ORDER BY v.revision DESC) FROM fork_flow_revisions v WHERE v.flow_id=a.id)
  FROM fork_flow_archives a JOIN fork_flow_revisions r ON r.flow_id=a.id`
 
 func (s *Server) listFlowArchives(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +59,7 @@ func (s *Server) listFlowArchives(w http.ResponseWriter, r *http.Request) {
 	items := []archiveInfo{}
 	for rows.Next() {
 		var a archiveInfo
-		if err := rows.Scan(&a.ID, &a.Name, &a.Revision, &a.Digest, &a.Blocks, &a.Edges, &a.Saved, &a.BridgeHost, &a.RestoredActive); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Revision, &a.Digest, &a.Blocks, &a.Edges, &a.Saved, &a.BridgeHost, &a.RestoredActive, &a.Revisions); err != nil {
 			failure(w, 503, "flow archive unavailable")
 			return
 		}

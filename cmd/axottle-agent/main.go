@@ -165,7 +165,10 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(version.Current())
 		return nil
 	}
-	if len(args) == 0 || (args[0] != "enroll" && args[0] != "serve") {
+	if len(args) == 1 && args[0] == "collect-services" {
+		return writeServiceReport(ctx, serviceFile)
+	}
+	if len(args) == 0 || (args[0] != "enroll" && args[0] != "serve" && args[0] != "ping") {
 		return errors.New("usage: axottle-agent enroll --panel URL --state FILE < enrollment-token | serve --state FILE")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
@@ -210,6 +213,21 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	if args[0] == "ping" {
+		origin, err := panelOrigin(*panel)
+		if err != nil {
+			return err
+		}
+		s, err := loadState(*path)
+		if err != nil {
+			return err
+		}
+		if s.Panel != origin {
+			return errors.New("agent state belongs to another panel")
+		}
+		_, err = heartbeat(ctx, s)
+		return err
+	}
 	if *panel != "" {
 		return errors.New("serve reads the panel address from the registered state")
 	}
@@ -228,6 +246,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		checkBinary = filepath.Join(filepath.Dir(exe), "xray")
 	}
+	var lastServices time.Time
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -236,6 +255,9 @@ func run(ctx context.Context, args []string) error {
 			code, err = checkHeartbeat(ctx, s, checkFile, checkBinary)
 		} else {
 			code, err = heartbeat(ctx, s)
+		}
+		if err == nil {
+			lastServices = sendServiceReport(ctx, s, lastServices)
 		}
 		if err != nil && ctx.Err() == nil {
 			if code == 401 {
