@@ -19,17 +19,21 @@ import (
 // Each policy belongs to one enrollment. Node-side readers can obtain only the
 // opt-in flag and its stable starting version, never panel or node credentials.
 type nodePolicy struct {
-	Project     string     `json:"project"`
-	Node        string     `json:"node"`
-	Enabled     bool       `json:"enabled"`
-	RegionCheck bool       `json:"region_check,omitempty"`
-	WarpHook    bool       `json:"warp_hook,omitempty"`
-	Installed   string     `json:"installed_manager,omitempty"`
-	Reported    *time.Time `json:"reported_at,omitempty"`
-	Requested   string     `json:"manager_target,omitempty"`
-	Baseline    string     `json:"baseline"`
-	Proof       string     `json:"poll_proof"`
-	Changed     time.Time  `json:"changed_at"`
+	Project      string     `json:"project"`
+	Node         string     `json:"node"`
+	Enabled      bool       `json:"enabled"`
+	RegionCheck  bool       `json:"region_check,omitempty"`
+	WarpHook     bool       `json:"warp_hook,omitempty"`
+	Installed    string     `json:"installed_manager,omitempty"`
+	Reported     *time.Time `json:"reported_at,omitempty"`
+	Requested    string     `json:"manager_target,omitempty"`
+	RequestedTag string     `json:"manager_tag,omitempty"`
+	RequestedAt  *time.Time `json:"requested_at,omitempty"`
+	Delivery     string     `json:"update_state,omitempty"`
+	DeliveryAt   *time.Time `json:"update_reported_at,omitempty"`
+	Baseline     string     `json:"baseline"`
+	Proof        string     `json:"poll_proof"`
+	Changed      time.Time  `json:"changed_at"`
 }
 type AgentPolicies struct {
 	Dir  string
@@ -87,6 +91,58 @@ func (s *AgentPolicies) store(key string, p nodePolicy) error {
 	}
 	return os.Rename(f.Name(), filepath.Join(s.Dir, key+".json"))
 }
+
+func (p *nodePolicy) bindLegacyOrder() bool {
+	if p.Requested == "" || p.RequestedTag != "" {
+		return false
+	}
+	switch p.Requested {
+	case "2026.12.12":
+		p.RequestedTag = "flow-30"
+	case agentupdates.Release.Version:
+		p.RequestedTag = agentupdates.Release.Tag
+	default:
+		return false
+	}
+	if p.RequestedAt == nil && !p.Changed.IsZero() {
+		original := p.Changed
+		p.RequestedAt = &original
+	}
+	return true
+}
+
+// Keep the receipt with the enrollment. A staged manager is still the old
+// interpreter; only a poll carrying the requested version confirms activation.
+func (p *nodePolicy) recordUpdate(now time.Time, manager, state string) bool {
+	if p.Requested == "" || manager == "" {
+		return false
+	}
+	if manager == p.Requested {
+		p.Requested, p.RequestedTag = "", ""
+		p.Delivery = "confirmed"
+		p.DeliveryAt = &now
+		return true
+	}
+	if p.RequestedTag == "" && p.Requested != agentupdates.Release.Version {
+		return false
+	}
+	switch state {
+	case "manager_staged", "network_error", "integrity", "disk_space", "failed", "busy", "previous_failure", "unverified_local", "restored":
+	case "checking":
+		if p.Delivery == "manager_staged" {
+			return false
+		}
+	default:
+		return false
+	}
+	if p.Delivery == state {
+		return false
+	}
+	p.Delivery = state
+	p.DeliveryAt = &now
+	return true
+}
+
 func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reader) {
 	if key, ok := strings.CutPrefix(r.URL.Path, "/agent-policy/v1/"); ok {
 		if r.Method != "GET" || !policyHandle.MatchString(key) {
@@ -100,6 +156,8 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			w.WriteHeader(503)
 			return
 		}
+		// Signed releases before flow-34 did not store their tag with an order.
+		legacy := p.bindLegacyOrder()
 		previous, watched := s.seen[key]
 		proof := p.Proof
 		if proof == "" {
@@ -126,7 +184,8 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			now := time.Now().UTC()
 			hook := manager != "" && r.Header.Get("X-Axottle-Warp-Hook") == "1"
 			region := manager != "" && r.Header.Get("X-Axottle-Region-Check") == "1"
-			if p.Node != "" && (region != p.RegionCheck || hook != p.WarpHook || manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
+			receipt := p.recordUpdate(now, manager, state)
+			if p.Node != "" && (legacy || receipt || region != p.RegionCheck || hook != p.WarpHook || manager != p.Installed || p.Reported == nil || now.Sub(*p.Reported) >= 10*time.Minute) {
 				p.RegionCheck = region
 				p.WarpHook = hook
 				p.Installed = manager
@@ -140,7 +199,9 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 		}
 		// Legacy timers followed upstream/latest. New timers use a runtime pinned by the fork.
 		policy := map[string]any{"enabled": p.Enabled && manager != "", "baseline": p.Baseline}
-		if manager != "" && (p.Enabled || p.Requested == agentupdates.Release.Version) {
+		if manager != "" && p.Requested != "" && p.RequestedTag != "" {
+			policy["manager_target"], policy["manager_tag"] = p.Requested, p.RequestedTag
+		} else if manager != "" && p.Enabled {
 			policy["manager_target"] = agentupdates.Release.Version
 			policy["manager_tag"] = agentupdates.Release.Tag
 		}
@@ -196,6 +257,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 		w.WriteHeader(409)
 		return
 	}
+	legacy := p.bindLegacyOrder()
 	if r.Method == "PUT" {
 		var body struct {
 			Enabled       *bool  `json:"enabled"`
@@ -218,7 +280,16 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 				w.WriteHeader(409)
 				return
 			}
-			p.Requested = body.ManagerTarget
+			if poll.Manager == body.ManagerTarget {
+				w.WriteHeader(409)
+				return
+			}
+			if p.Requested != body.ManagerTarget {
+				now := time.Now().UTC()
+				p.Requested, p.RequestedTag = body.ManagerTarget, agentupdates.Release.Tag
+				p.RequestedAt = &now
+				p.Delivery, p.DeliveryAt = "", nil
+			}
 		} else {
 			if body.Expected == nil || *body.Expected != p.Enabled {
 				w.WriteHeader(409)
@@ -238,7 +309,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	}
 	// Keep enrollment proof across Core restarts so already-installed nodes can report
 	// their version before anyone opens the node card again.
-	if r.Method == "PUT" || p.Node == "" {
+	if r.Method == "PUT" || p.Node == "" || legacy {
 		p.Node = node
 		p.Project = project
 		p.Proof = pollProof(n.Agent.ID, node, n.Agent.Prefix)
@@ -262,7 +333,11 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	if !poll.At.IsZero() {
 		last = &poll.At
 	}
-	response(w, 200, map[string]any{"enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "region_check": p.RegionCheck, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
+	requestedAt := p.RequestedAt
+	if requestedAt == nil && p.Requested != "" {
+		requestedAt = &p.Changed // Existing orders predate a dedicated timestamp.
+	}
+	response(w, 200, map[string]any{"requested_at": requestedAt, "update_state": p.Delivery, "update_reported_at": p.DeliveryAt, "enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "region_check": p.RegionCheck, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
 }
 
 // Retire consent when the native node or project is deleted.

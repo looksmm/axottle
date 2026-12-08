@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/looksmm/axottle/packaging/agentupdates"
 )
@@ -98,5 +99,41 @@ func TestAgentOptInIsBoundToOneEnrollment(t *testing.T) {
 	store.Revoke("project", "one")
 	if _, d := req("GET", public, "", "", proof); d["enabled"] != false {
 		t.Fatal("deleted node retained consent")
+	}
+}
+
+func TestManagerOrderSurvivesRestartAndConfirmsOnlyNewInterpreter(t *testing.T) {
+	now := time.Now().UTC()
+	p := nodePolicy{Requested: "2026.12.12", Changed: now, Installed: "2026.12.10"}
+	if !p.bindLegacyOrder() || p.RequestedTag != "flow-30" || !p.RequestedAt.Equal(now) {
+		t.Fatal("legacy order lost its release or timestamp")
+	}
+	store := AgentPolicies{Dir: t.TempDir()}
+	if !p.recordUpdate(now.Add(time.Minute), p.Installed, "manager_staged") {
+		t.Fatal("missing staged receipt")
+	}
+	if err := store.store("test", p); err != nil {
+		t.Fatal(err)
+	}
+	restarted := AgentPolicies{Dir: store.Dir}
+	p, err := restarted.load("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.recordUpdate(now.Add(2*time.Minute), p.Installed, "checking") || p.Delivery != "manager_staged" || p.Requested == "" {
+		t.Fatal("old interpreter erased the staged receipt")
+	}
+	if !p.recordUpdate(now.Add(3*time.Minute), p.Requested, "checking") || p.Delivery != "confirmed" || p.Requested != "" || p.RequestedTag != "" {
+		t.Fatal("new interpreter did not complete the exact order")
+	}
+}
+
+func TestManagerErrorsAndRetriesAreReported(t *testing.T) {
+	now := time.Now().UTC()
+	p := nodePolicy{Requested: "2026.12.11", RequestedTag: "flow-25"}
+	for _, state := range []string{"checking", "network_error", "checking", "integrity"} {
+		if !p.recordUpdate(now, "2026.12.10", state) || p.Delivery != state || p.Requested != "2026.12.11" {
+			t.Fatalf("lost %s or retargeted requested package", state)
+		}
 	}
 }
