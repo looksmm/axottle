@@ -154,6 +154,8 @@ function transitPlan(ctx,mode,choices=new Map()){
         row.wanted=restoreTransit(data);
       }else{
         if(ctx.rows[i].issue)throw Error(ctx.rows[i].issue);
+        const unread=row.sources.find((_,i)=>!row.src[i]);
+        if(unread)throw Error((ctx.names.get(unread.id)||unread.id)+' · панель не получила сетевые данные входа.');
         const offline=row.sources.find((_,i)=>!transitChoices(row.src[i],[]).length);
         if(offline)throw Error((ctx.names.get(offline.id)||offline.id)+' · у входа нет подтверждённого IPv6.');
         row.ip=transitAddress(row,choices.get(row.key));
@@ -225,20 +227,37 @@ async function saveTransit(ctx,plan,read,write,progress){
   }
   return confirmed;
 }
+async function readTransit(path,workspace,live,request=fetch,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))){
+  const subject=path.endsWith('/graph')?'холст':path.endsWith('/nodes')?'список нод':path.includes('/node-groups/')?'пул':path.includes('/transit-dns/')?'DNS ноды':'сетевые данные ноды';
+  const unavailable='Не удалось загрузить '+subject+'. Панель временно не отвечает.';
+  for(let attempt=0;attempt<2;attempt++){
+    if(!live())throw Error('Выбор маршрута изменился.');
+    let res;
+    try{
+      res=await request(path,{headers:{'X-Axottle-Project':workspace},cache:'no-store',signal:AbortSignal.timeout(14000)});
+      if(res.ok)return await res.json();
+    }catch{res=null;}
+    if(res&&!([429,502,503,504].includes(res.status))){
+      if(res.status===401)throw Error('Войдите в панель заново.');
+      if(res.status===403)throw Error('Недостаточно прав для просмотра.');
+      throw Error('Не удалось загрузить '+subject+' · HTTP '+res.status+'.');
+    }
+    const backoff=Number(res?.headers?.get('Retry-After'));
+    if(attempt||backoff>4)throw Error(unavailable);
+    await wait(Math.max(800,backoff*1000||0));
+  }
+}
 function openTransitEditor(trigger,flow,edge=''){
   if(document.querySelector('dialog.axo-transit'))return;
   const dialog=element('dialog','','axo-transit');
   const workspace=project(),url=location.pathname;
   const live=()=>dialog.isConnected&&workspace===project()&&url===location.pathname;
-  const read=async path=>{
-    if(!live())throw Error('Выбор маршрута изменился.');
-    const res=await fetch(path,{headers:{'X-Axottle-Project':workspace},cache:'no-store',signal:AbortSignal.timeout(20000)});
-    if(!res.ok)throw Error('Не удалось прочитать черновик · HTTP '+res.status);
-    return res.json();
-  };
+  const read=path=>readTransit(path,workspace,live);
   const write=async(path,headers,body)=>{
     if(!live())throw Error('Выбор маршрута изменился.');
-    const res=await fetch(path,{method:'PUT',headers:{...headers,'X-Axottle-Project':workspace},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
+    let res;
+    try{res=await fetch(path,{method:'PUT',headers:{...headers,'X-Axottle-Project':workspace},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});}
+    catch{throw Error('Ответ на сохранение не получен. Проверьте черновик ещё раз.');}
     if(!res.ok)throw Error(res.status===409?'Черновик изменился. Обновите проверку.':'Ошибка сохранения · HTTP '+res.status);
   };
   const top=element('div','','axo-transit-head'),title=element('h2','Каскад по IPv6');
@@ -251,19 +270,19 @@ function openTransitEditor(trigger,flow,edge=''){
   details.append(summary,extra);
   const foot=element('div','','axo-transit-foot'),primary=element('button','','xj-btn xj-primary');primary.type='button';
   foot.append(primary);dialog.append(top,status,list,details,foot);document.body.append(dialog);dialog.showModal();
-  let ctx,plan,mode='enable',busy=false,dirty=false,confirmed=0,generation=0,saved=false;
+  let ctx,plan,mode='enable',busy=false,writing=false,dirty=false,confirmed=0,generation=0,saved=false;
   const choices=new Map();
   function message(value,state=''){status.textContent=value;status.dataset.state=state;}
   function button(label,disabled=false){primary.textContent=label;primary.disabled=disabled;}
   function dismiss(){
-    if(busy)return;
+    if(writing)return;
     const refresh=dirty&&live();dialog.close();dialog.remove();
     if(refresh)location.reload();else if(trigger.isConnected)trigger.focus();
   }
   close.onclick=dismiss;dialog.oncancel=e=>{e.preventDefault();dismiss();};
   dialog.onclick=e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dismiss();}};
   function lock(value){
-    busy=value;close.disabled=value;dialog.setAttribute('aria-busy',String(value));
+    busy=value;close.disabled=writing;primary.setAttribute('aria-busy',String(value));
     for(const input of dialog.querySelectorAll('select, .axo-transit-extra button'))input.disabled=value;
   }
   function options(){
@@ -326,7 +345,7 @@ function openTransitEditor(trigger,flow,edge=''){
     finally{lock(false);}
   }
   async function save(){
-    if(busy||saved)return;lock(true);confirmed=0;details.open=false;
+    if(busy||saved)return;writing=true;lock(true);confirmed=0;details.open=false;
     message('Сохраняем черновик…','busy');button('Сохраняем…',true);
     try{
       const latest=await inspectTransit(flow,edge,read);
@@ -347,7 +366,7 @@ function openTransitEditor(trigger,flow,edge=''){
     }catch(e){if(live()){
       message((confirmed?'Подтверждено · '+confirmed+'. ':'')+e.message,'error');
       button('Проверить снова');primary.onclick=load;
-    }}finally{lock(false);}
+    }}finally{writing=false;lock(false);}
   }
   void load();
 }
