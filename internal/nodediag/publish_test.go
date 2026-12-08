@@ -179,3 +179,24 @@ func TestWatcherPublishesVerifiedTaskOnly(t *testing.T) {
 		t.Fatalf("%q %d", got, writes)
 	}
 }
+
+func TestExistingBindingRoute(t *testing.T) {
+	for _, tc := range []struct{ method, path, want string }{
+		{"PUT", "/api/v1/nodes/ne2/selfsteal/existing", "ne2"},
+		{"DELETE", "/api/v1/nodes/ne2/selfsteal/existing", ""},
+		{"POST", "/api/v1/nodes/ne2/selfsteal/existing/inspect", ""},
+		{"GET", "/api/v1/nodes/ne2/selfsteal/existing", ""},
+	} {
+		if n := ExistingNode(httptest.NewRequest(tc.method, tc.path, nil)); n != tc.want {
+			t.Fatal(n)
+		}
+	}
+}
+func TestPartialPanelConnectivity(t *testing.T) {
+	for _, tc := range []struct{ second, want string }{{"panel_no_route", "verification_limited"}, {"connection_error", "external_check_failed"}, {"different_content", "external_check_failed"}} {
+		r := summarizeChecks(publication{State: "external_check_failed", Checks: []siteResult{{State: "verified"}, {State: tc.second}}})
+		if r.State != tc.want {
+			t.Fatal(r)
+		}
+	}
+}

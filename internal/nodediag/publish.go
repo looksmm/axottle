@@ -95,6 +95,43 @@ func (p publisher) start(r *http.Request, k publicationKey, s siteDeployment) pu
 	return pending
 }
 
+// A saved existing-site binding has its own lifecycle, independent of template installs.
+func ExistingNode(r *http.Request) string {
+	if r.Method != "PUT" {
+		return ""
+	}
+	path, ok := strings.CutPrefix(r.URL.Path, "/api/v1/nodes/")
+	node, ok2 := strings.CutSuffix(path, "/selfsteal/existing")
+	if ok && ok2 && id.MatchString(node) {
+		return node
+	}
+	return ""
+}
+
+func FollowExisting(r *http.Request, node string, read engineReader, post engineWriter) {
+	if !id.MatchString(node) || !id.MatchString(r.Header.Get("X-Axottle-Project")) {
+		return
+	}
+	var s siteDeployment
+	path := "/api/v1/nodes/" + node + "/selfsteal"
+	if read(r, path, &s) != 200 || !s.Deployment.Enabled || s.Deployment.Node != node || !id.MatchString(s.Deployment.ID) {
+		return
+	}
+	var b struct {
+		Binding struct {
+			Service, Path string
+			Valid         bool
+		}
+	}
+	if read(r, path+"/existing", &b) != 200 || !b.Binding.Valid || b.Binding.Service != "nginx.service" {
+		return
+	}
+	managed := "/etc/nginx/conf.d/axottle-decoy-domain-" + strings.ReplaceAll(s.Deployment.Domain, ".", "-") + ".conf"
+	if b.Binding.Path == "/etc/nginx/nginx.conf" || b.Binding.Path == managed {
+		(publisher{read, post}).start(r, publishKey(r, node, s), s)
+	}
+}
+
 func PublishSite(w http.ResponseWriter, r *http.Request, node string, read engineReader, post engineWriter) {
 	if !id.MatchString(node) || !id.MatchString(r.Header.Get("X-Axottle-Project")) {
 		http.NotFound(w, r)
@@ -226,6 +263,24 @@ func checkPublication(ctx context.Context, domain, hash string, ips []netip.Addr
 		if v.State != "verified" {
 			result.State = "external_check_failed"
 		}
+	}
+	return summarizeChecks(result)
+}
+
+func summarizeChecks(result publication) publication {
+	verified, limited := false, false
+	for _, c := range result.Checks {
+		switch c.State {
+		case "verified":
+			verified = true
+		case "panel_no_route":
+			limited = true
+		default:
+			return result
+		}
+	}
+	if limited && verified {
+		result.State = "verification_limited"
 	}
 	return result
 }
