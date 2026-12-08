@@ -12,38 +12,53 @@ type TransitNode struct {
 	Address  string `json:"address"`
 	Disabled bool   `json:"isDisabled"`
 	Profile  struct {
-		ID       string `json:"activeConfigProfileUuid"`
-		Inbounds []struct {
-			ID      string `json:"uuid"`
-			Tag     string `json:"tag"`
-			Profile string `json:"profileUuid"`
-		} `json:"activeInbounds"`
+		ID       string          `json:"activeConfigProfileUuid"`
+		Inbounds []activeInbound `json:"activeInbounds"`
 	} `json:"configProfile"`
 }
 
-func TransitNodes(ctx context.Context, origin, token string) ([]TransitNode, error) {
-	var raw json.RawMessage
-	if err := (upstream{origin, token}).call(ctx, "GET", "/nodes", nil, &raw); err != nil {
-		return nil, err
+type activeInbound struct {
+	ID      string `json:"uuid"`
+	Tag     string `json:"tag"`
+	Profile string `json:"profileUuid"`
+}
+
+func (in *activeInbound) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		return json.Unmarshal(data, &in.ID)
 	}
-	var nodes []TransitNode
-	if len(raw) > 0 && raw[0] == '[' {
-		if err := json.Unmarshal(raw, &nodes); err != nil {
-			return nil, err
+	type fields activeInbound
+	return json.Unmarshal(data, (*fields)(in))
+}
+
+type nodeInventory []TransitNode
+
+func (n *nodeInventory) UnmarshalJSON(data []byte) error {
+	var list []TransitNode
+	if len(data) > 0 && data[0] == '[' {
+		if err := json.Unmarshal(data, &list); err != nil {
+			return err
 		}
 	} else {
-		var envelope struct {
+		var wrapped struct {
 			Nodes []TransitNode `json:"nodes"`
 		}
-		if err := json.Unmarshal(raw, &envelope); err != nil {
-			return nil, err
+		if err := json.Unmarshal(data, &wrapped); err != nil {
+			return err
 		}
-		nodes = envelope.Nodes
+		list = wrapped.Nodes
 	}
-	if nodes == nil {
-		return nil, errors.New("неизвестный формат списка нод Remnawave")
+	if list == nil {
+		return errors.New("неизвестный формат списка нод Remnawave")
 	}
-	return nodes, nil
+	*n = list
+	return nil
+}
+
+func TransitNodes(ctx context.Context, origin, token string) ([]TransitNode, error) {
+	var nodes nodeInventory
+	err := (upstream{origin, token}).call(ctx, "GET", "/nodes", nil, &nodes)
+	return nodes, err
 }
 
 func TransitProfile(ctx context.Context, origin, token, id string) (BridgeProfile, error) {

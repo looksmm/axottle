@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS fork_transit_drafts (
  flow_id text NOT NULL REFERENCES fork_flow_archives(id) ON DELETE CASCADE,
  node_id text NOT NULL, origin text NOT NULL, host text NOT NULL, entry text NOT NULL,
  secret_id text NOT NULL UNIQUE REFERENCES secrets(id), remote_id text NOT NULL DEFAULT '',
- summary jsonb NOT NULL, state text NOT NULL CHECK(state IN ('prepared','publishing','saved')), PRIMARY KEY(flow_id,node_id));
+ claimed_at timestamptz, summary jsonb NOT NULL, state text NOT NULL CHECK(state IN ('prepared','publishing','saved')), PRIMARY KEY(flow_id,node_id));
 CREATE OR REPLACE TRIGGER fork_transit_deleted AFTER DELETE ON fork_transit_drafts
  FOR EACH ROW EXECUTE FUNCTION fork_delete_flow_revision_secret();`
 
@@ -115,21 +115,20 @@ func checkTemplateListeners(profile pointjson.BridgeProfile, node pointjson.Tran
 	if json.Unmarshal(profile.Config, &config) != nil {
 		return errors.New("повреждён профиль образца")
 	}
+	activeTags := map[string]bool{}
+	for _, p := range profile.Inbounds {
+		for _, i := range node.Profile.Inbounds {
+			if i.ID == p.ID && (i.Tag == "" || i.Tag == p.Tag) && (i.Profile == "" || i.Profile == profile.ID) {
+				activeTags[p.Tag] = true
+				break
+			}
+		}
+	}
 	for _, in := range config.Inbounds {
 		if !slices.Contains(in.StreamSettings.RealitySettings.ServerNames, domain) {
 			continue
 		}
-		active := false
-		for _, i := range node.Profile.Inbounds {
-			if i.Tag == in.Tag && i.Profile == profile.ID {
-				for _, p := range profile.Inbounds {
-					if p.ID == i.ID && p.Tag == i.Tag {
-						active = true
-					}
-				}
-			}
-		}
-		if !active {
+		if !activeTags[in.Tag] {
 			return errors.New("один из входов образца выключен в Remnawave")
 		}
 	}
@@ -231,21 +230,10 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize generation of secrets for the same flow and guard the revision
-	// against concurrent edits. No production profile is modified by this handler.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		failure(w, 503, "хранилище недоступно")
-		return
-	}
-	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, lockPublicationFlow, flow).Scan(&latest, &origin, &host); err != nil || latest != rev || origin != c.Origin || host != req.Host {
-		failure(w, 409, "привязка или версия Flow изменилась")
-		return
-	}
 	var old preparedTransit
-	var sid, remote, state, storedOrigin, storedHost, storedEntry string
-	err = tx.QueryRowContext(ctx, "SELECT secret_id,remote_id,state,origin,host,entry FROM fork_transit_drafts WHERE flow_id=$1 AND node_id=$2", flow, target.ID).Scan(&sid, &remote, &state, &storedOrigin, &storedHost, &storedEntry)
+	var sid, remote, state, storedOrigin, storedHost, storedEntry, generation string
+	var mayRetry bool
+	err = s.db.QueryRowContext(ctx, "SELECT secret_id,remote_id,state,origin,host,entry,xmin::text, COALESCE(claimed_at < now() - interval '30 seconds',true) FROM fork_transit_drafts WHERE flow_id=$1 AND node_id=$2", flow, target.ID).Scan(&sid, &remote, &state, &storedOrigin, &storedHost, &storedEntry, &generation, &mayRetry)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		failure(w, 503, "черновик недоступен")
@@ -256,7 +244,7 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if exists {
-		raw, _, err := s.secrets.WithTx(tx).Get(ctx, sid)
+		raw, _, err := s.secrets.Get(ctx, sid)
 		if err != nil || json.Unmarshal(raw, &old) != nil {
 			failure(w, 503, "не удалось прочитать черновик")
 			return
@@ -267,6 +255,9 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := stageName(target)
+	if exists {
+		name = old.Summary.Name
+	}
 	found, err := pointjson.FindTransitProfile(ctx, origin, c.Token, name)
 	if err != nil {
 		failure(w, 502, err.Error())
@@ -296,6 +287,21 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		failure(w, 422, err.Error())
 		return
 	}
+	matched := false
+	for _, b := range pools {
+		if b.BlockID != req.Block {
+			continue
+		}
+		for _, choice := range b.Choices {
+			if choice.Published && draft.Replacements[choice.Tag] != "" {
+				matched = true
+			}
+		}
+	}
+	if !matched {
+		failure(w, 422, "транзит образца не связан с выбранным пулом")
+		return
+	}
 	candidate, err := bridgecompile.TransitEntryCandidate(entry.Config, draft)
 	if err != nil {
 		failure(w, 422, err.Error())
@@ -312,9 +318,30 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		state = "prepared"
 	}
 	info := transitSummary{State: state, Name: name, IPv6: req.IPv6, Template: source.Name, Roles: len(draft.Outbounds)}
-	payload, err := json.Marshal(preparedTransit{info, to.ID, from.ID, to.Profile.ID, draft})
+	payload, err := json.Marshal(preparedTransit{Summary: info, Target: to.ID, Template: from.ID, TargetProfile: to.Profile.ID, Draft: draft})
 	if err != nil {
 		failure(w, 500, "ошибка сборки черновика")
+		return
+	}
+	// Keep remote reads and both Xray checks outside the Flow row lock.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		failure(w, 503, "хранилище недоступно")
+		return
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, lockPublicationFlow, flow).Scan(&latest, &origin, &host); err != nil || rev != latest || origin != c.Origin || host != req.Host {
+		failure(w, 409, "версия Flow изменилась. Обновите список выходов")
+		return
+	}
+	var current string
+	err = tx.QueryRowContext(ctx, "SELECT xmin::text FROM fork_transit_drafts WHERE flow_id=$1 AND node_id=$2 FOR UPDATE", flow, target.ID).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		failure(w, 503, "черновик недоступен")
+		return
+	}
+	if generation != current {
+		failure(w, 409, "черновик уже изменён. Повторите проверку")
 		return
 	}
 	if !exists {
@@ -324,13 +351,13 @@ func (s *Server) stageTransit(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, "не удалось сохранить пару профилей")
 		return
 	}
-	claim := req.Action == "save" && state == "prepared"
+	claim := req.Action == "save" && (state == "prepared" || state == "publishing" && mayRetry)
 	if claim {
 		state = "publishing"
 	}
 	summaryJSON, _ := json.Marshal(info)
-	_, err = tx.ExecContext(ctx, `INSERT INTO fork_transit_drafts(flow_id,node_id,origin,host,entry,secret_id,remote_id,state,summary) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
- ON CONFLICT(flow_id,node_id) DO UPDATE SET state=excluded.state,remote_id=excluded.remote_id,summary=excluded.summary`, flow, target.ID, origin, host, entry.ID, sid, remote, state, summaryJSON)
+	_, err = tx.ExecContext(ctx, `INSERT INTO fork_transit_drafts(flow_id,node_id,origin,host,entry,secret_id,remote_id,state,summary,claimed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $10 THEN now() END)
+ ON CONFLICT(flow_id,node_id) DO UPDATE SET state=excluded.state,remote_id=excluded.remote_id,summary=excluded.summary,claimed_at=COALESCE(excluded.claimed_at,fork_transit_drafts.claimed_at)`, flow, target.ID, origin, host, entry.ID, sid, remote, state, summaryJSON, claim)
 	if err != nil || tx.Commit() != nil {
 		failure(w, 503, "не удалось сохранить черновик")
 		return

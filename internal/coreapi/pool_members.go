@@ -14,6 +14,8 @@ import (
 	"github.com/looksmm/axottle/internal/pointjson"
 )
 
+var publicIPv6Prefix = netip.MustParsePrefix("2000::/3")
+
 type catalogNode struct {
 	Stage   *transitSummary `json:"stage,omitempty"`
 	ID      string          `json:"id"`
@@ -63,7 +65,7 @@ func (s *Server) describePools(ctx context.Context, project string, branches []b
 		record.IPv6 = []string{}
 		for _, ip := range ips {
 			a, err := netip.ParseAddr(ip)
-			if err == nil && netip.MustParsePrefix("2000::/3").Contains(a) && a.Zone() == "" {
+			if err == nil && publicIPv6Prefix.Contains(a) && a.Zone() == "" {
 				record.IPv6 = append(record.IPv6, a.String())
 			}
 		}
