@@ -49,6 +49,7 @@ func (s *Server) presentation(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.sourceEngine {
 		values["node_agents"] = "enabled"
+		values["flow_archives"] = "enabled"
 	}
 	respond(w, 200, values)
 }

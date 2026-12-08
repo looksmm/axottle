@@ -31,6 +31,7 @@ type Config struct {
 }
 
 type Server struct {
+	secrets            *secretstore.Service
 	sourceEngine       bool
 	db                 *db.DB
 	auth               *auth.Service
@@ -71,12 +72,12 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.SourceEngine {
-		if _, err := database.ExecContext(ctx, agentSchema+checkSchema); err != nil {
+		if _, err := database.ExecContext(ctx, agentSchema+checkSchema+archiveSchema); err != nil {
 			database.Close()
 			return nil, err
 		}
 	}
-	s := &Server{sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
+	s := &Server{secrets: secrets, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
 		projects: projects.NewService(database.DB), audit: audit.NewService(database, logger)}
 	if err := s.setup.ConfigureBootstrap(cfg.DataDir); err != nil {
 		database.Close()
@@ -150,6 +151,9 @@ func (s *Server) routes() {
 	private.HandleFunc("GET /api/v1/audit", s.guard(auth.PermAuditView, s.listAudit))
 	private.HandleFunc("GET /api/v1/audit-log", s.guard(auth.PermAuditView, s.listAudit))
 	if s.sourceEngine {
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsView, s.projectNodes(s.listFlowArchives)))
+		private.HandleFunc("POST /api/v1/projects/{id}/flow-archives", s.guard(auth.PermUnitsEdit, s.projectNodes(s.saveFlowArchive)))
+		private.HandleFunc("GET /api/v1/projects/{id}/flow-archives/{flow}/{revision}", s.guard(auth.PermUnitsEdit, s.projectNodes(s.exportFlowArchive)))
 		private.HandleFunc("GET /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesView, s.projectNodes(s.listAgentNodes)))
 		private.HandleFunc("POST /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesCreate, s.projectNodes(s.createAgentNode)))
 		private.HandleFunc("DELETE /api/v1/projects/{id}/nodes/{node}", s.guard(auth.PermNodesDelete, s.projectNodes(s.deleteAgentNode)))

@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import {
   FileClock,
   FolderOpen,
+  Workflow,
   Home,
   LogOut,
   Menu,
@@ -57,6 +58,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     },
     ...(presentation.node_agents === "enabled" && session.can("nodes.view")
       ? [{ href: "/new/nodes", label: text("Ноды", "Nodes"), icon: Server }] : []),
+    ...(presentation.flow_archives === "enabled" && session.can("connection_units.view")
+      ? [{ href: "/new/flows", label: text("Архив Flow", "Flow archive"), icon: Workflow }] : []),
     ...(session.can("accounts.manage")
       ? [
           {

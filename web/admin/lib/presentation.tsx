@@ -11,6 +11,7 @@ import { I18nProvider, useI18n } from "@/lib/i18n";
 import { request } from "./api";
 interface Presentation {
   node_agents?: string;
+  flow_archives?: string;
   name: string;
   language: string;
   timezone: string;
