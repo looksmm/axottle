@@ -10,6 +10,7 @@ import {
   Menu,
   Moon,
   Settings2,
+  Server,
   Sun,
   UserRound,
   UsersRound,
@@ -24,6 +25,7 @@ import { useScrollLock } from "@/lib/new/use-scroll-lock";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 import { clearAuthed } from "@/lib/session";
+import { usePresentation } from "@/lib/presentation";
 import { uiAsset } from "@/lib/ui-assets";
 export function Shell({ children }: { children: React.ReactNode }) {
   const session = useSession(),
@@ -45,6 +47,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, []);
+  const presentation = usePresentation();
   const nav = [
     { href: "/new", label: text("Обзор", "Overview"), icon: Home },
     {
@@ -52,6 +55,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
       label: text("Проекты", "Projects"),
       icon: FolderOpen,
     },
+    ...(presentation.node_agents === "enabled" && session.can("nodes.view")
+      ? [{ href: "/new/nodes", label: text("Ноды", "Nodes"), icon: Server }] : []),
     ...(session.can("accounts.manage")
       ? [
           {

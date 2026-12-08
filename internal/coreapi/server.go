@@ -22,6 +22,7 @@ import (
 )
 
 type Config struct {
+	SourceEngine                      bool
 	DatabaseURL, SecretKey, PublicURL string
 	DataDir                           string
 	LegacySecretKeys                  []string
@@ -30,6 +31,7 @@ type Config struct {
 }
 
 type Server struct {
+	sourceEngine       bool
 	db                 *db.DB
 	auth               *auth.Service
 	setup              *setup.Service
@@ -49,6 +51,16 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.SourceEngine {
+		var legacy bool
+		if err := database.QueryRowContext(ctx, "SELECT to_regclass('schema_migrations') IS NOT NULL").Scan(&legacy); err != nil || legacy {
+			database.Close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, errors.New("source Engine preview requires a separate database")
+		}
+	}
 	if err := coredata.Migrate(ctx, database.DB); err != nil {
 		database.Close()
 		return nil, err
@@ -58,7 +70,13 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		database.Close()
 		return nil, err
 	}
-	s := &Server{db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
+	if cfg.SourceEngine {
+		if _, err := database.ExecContext(ctx, agentSchema); err != nil {
+			database.Close()
+			return nil, err
+		}
+	}
+	s := &Server{sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
 		projects: projects.NewService(database.DB), audit: audit.NewService(database, logger)}
 	if err := s.setup.ConfigureBootstrap(cfg.DataDir); err != nil {
 		database.Close()
@@ -131,6 +149,13 @@ func (s *Server) routes() {
 	private.HandleFunc("PATCH /api/v1/settings/general", s.guard(auth.PermSettingsManage, s.updateSettings))
 	private.HandleFunc("GET /api/v1/audit", s.guard(auth.PermAuditView, s.listAudit))
 	private.HandleFunc("GET /api/v1/audit-log", s.guard(auth.PermAuditView, s.listAudit))
+	if s.sourceEngine {
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesView, s.projectNodes(s.listAgentNodes)))
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesCreate, s.projectNodes(s.createAgentNode)))
+		private.HandleFunc("DELETE /api/v1/projects/{id}/nodes/{node}", s.guard(auth.PermNodesDelete, s.projectNodes(s.deleteAgentNode)))
+		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
+		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
+	}
 	s.mux.Handle("/api/", s.sessions.Middleware(private))
 }
 

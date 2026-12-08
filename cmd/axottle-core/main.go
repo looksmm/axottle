@@ -55,6 +55,9 @@ func run() error {
 		return delegate(ctx, engine, os.Args[1:])
 	}
 	socket := os.Getenv("AXOTTLE_ENGINE_SOCKET")
+	if version.EngineRequired == "source" {
+		socket = "" // The source distribution supervises its own sibling process.
+	}
 	if engine == "" && socket == "" && version.EngineRequired == "true" {
 		return fmt.Errorf("this paired distribution requires axottle-engine alongside the core binary")
 	}
@@ -93,7 +96,7 @@ func run() error {
 	if trusted != "" {
 		proxies = strings.Split(trusted, ",")
 	}
-	coreConfig := core.Config{Version: version.Current(), EngineSocket: socket, TrustedProxies: proxies, DatabaseURL: os.Getenv("AXOTTLE_DB_URL")}
+	coreConfig := core.Config{SourceEngine: version.EngineRequired == "source", Version: version.Current(), EngineSocket: socket, TrustedProxies: proxies, DatabaseURL: os.Getenv("AXOTTLE_DB_URL")}
 	if socket == "" {
 		databaseURL := os.Getenv("AXOTTLE_DB_URL")
 		if databaseURL == "" {
@@ -166,6 +169,13 @@ func run() error {
 }
 
 func enginePath() (string, error) {
+	if version.EngineRequired == "source" {
+		executable, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(filepath.Dir(executable), "axottle-engine"), nil
+	}
 	if path, set := os.LookupEnv("AXOTTLE_ENGINE_PATH"); set {
 		return path, nil
 	}

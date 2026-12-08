@@ -29,6 +29,7 @@ import (
 )
 
 type Config struct {
+	SourceEngine   bool
 	Version        string
 	EngineSocket   string
 	DatabaseURL    string
@@ -182,6 +183,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status": status, "version": s.config.Version, "component": "axottle",
 			"engine_configured": s.engine != nil,
 		})
+		return
+	}
+	if s.config.SourceEngine {
+		s.proxy.ServeHTTP(w, request)
 		return
 	}
 	if r.URL.Path == "/install/axottle-agent-schedule.sh" {

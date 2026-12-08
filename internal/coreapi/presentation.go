@@ -47,5 +47,8 @@ func (s *Server) presentation(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, "panel preferences unavailable")
 		return
 	}
+	if s.sourceEngine {
+		values["node_agents"] = "enabled"
+	}
 	respond(w, 200, values)
 }

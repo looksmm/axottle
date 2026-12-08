@@ -1,0 +1,230 @@
+// This unprivileged agent registers one node and reports its liveness.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/looksmm/axottle/internal/version"
+)
+
+type state struct {
+	Invitation string `json:"invitation_sha256"`
+	Panel      string `json:"panel"`
+	Key        string `json:"key"`
+}
+
+func panelOrigin(value string) (string, error) {
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("panel must be an HTTPS origin")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Scheme != "https" && !(u.Scheme == "http" && ip != nil && ip.IsLoopback()) {
+		return "", errors.New("HTTPS required outside the loopback interface")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+func loadState(path string) (state, error) {
+	var s state
+	f, err := os.Open(path)
+	if err != nil {
+		return s, err
+	}
+	defer f.Close()
+	i, err := f.Stat()
+	if err != nil {
+		return s, err
+	}
+	if !i.Mode().IsRegular() || i.Mode().Perm()&0077 != 0 || i.Size() > 4096 {
+		return s, errors.New("invalid or unprotected agent state file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil {
+		return s, err
+	}
+	if err = json.Unmarshal(b, &s); err != nil {
+		return s, errors.New("invalid agent state")
+	}
+	if _, err = panelOrigin(s.Panel); err != nil {
+		return s, err
+	}
+	if !strings.HasPrefix(s.Key, "agent_") || len(s.Key) < 45 {
+		return s, errors.New("invalid agent state key")
+	}
+	return s, nil
+}
+
+// Write the new credential before exchanging the invitation. A lost enrollment
+// response is recovered by proving possession of this same key on retry.
+func prepareState(path, panel, invitation string) (state, error) {
+	existing, err := loadState(path)
+	if err == nil {
+		if existing.Panel != panel || existing.Invitation != invitation {
+			return state{}, errors.New("state belongs to another registration; choose its original invitation or a new state file")
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return state{}, err
+	}
+	dir := filepath.Dir(path)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return state{}, err
+	}
+	f, err := os.CreateTemp(dir, ".agent-*")
+	if err != nil {
+		return state{}, err
+	}
+	defer os.Remove(f.Name())
+	s := state{Panel: panel, Invitation: invitation, Key: "agent_" + rand.Text() + rand.Text()}
+	err = json.NewEncoder(f).Encode(s)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return state{}, err
+	}
+	if closeErr != nil {
+		return state{}, closeErr
+	}
+	if err = os.Link(f.Name(), path); errors.Is(err, os.ErrExist) {
+		return prepareState(path, panel, invitation)
+	} else if err != nil {
+		return state{}, err
+	}
+	directory, err := os.Open(dir)
+	if err != nil {
+		return state{}, err
+	}
+	defer directory.Close()
+	return s, directory.Sync()
+}
+
+var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func post(ctx context.Context, panel, path, key string, body any) (int, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	r, err := http.NewRequestWithContext(ctx, "POST", panel+path, bytes.NewReader(b))
+	if err != nil {
+		return 0, err
+	}
+	r.Header.Set("Authorization", "Bearer "+key)
+	r.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(r)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	_, err = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	if err != nil {
+		return res.StatusCode, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return res.StatusCode, fmt.Errorf("panel returned HTTP %d", res.StatusCode)
+	}
+	return res.StatusCode, nil
+}
+func heartbeat(ctx context.Context, s state) (int, error) {
+	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, map[string]string{"version": version.Current()})
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Println(version.Current())
+		return nil
+	}
+	if len(args) == 0 || (args[0] != "enroll" && args[0] != "serve") {
+		return errors.New("usage: axottle-agent enroll --panel URL --state FILE < enrollment-token | serve --state FILE")
+	}
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	path := flags.String("state", "", "private agent state file")
+	panel := flags.String("panel", "", "panel HTTPS origin")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *path == "" || flags.NArg() != 0 {
+		return errors.New("a --state file is required")
+	}
+	if args[0] == "enroll" {
+		origin, err := panelOrigin(*panel)
+		if err != nil {
+			return err
+		}
+		token, err := io.ReadAll(io.LimitReader(os.Stdin, 130))
+		if err != nil {
+			return err
+		}
+		invite := strings.TrimSpace(string(token))
+		if len(token) >= 130 || len(invite) < 45 || !strings.HasPrefix(invite, "enroll_") {
+			return errors.New("supply the enrollment token on standard input")
+		}
+		inviteHash := sha256.Sum256([]byte(invite))
+		s, err := prepareState(*path, origin, hex.EncodeToString(inviteHash[:]))
+		if err != nil {
+			return err
+		}
+		keyHash := sha256.Sum256([]byte(s.Key))
+		status, err := post(ctx, s.Panel, "/agent/v1/enroll", invite, map[string]string{"agent_key_sha256": hex.EncodeToString(keyHash[:])})
+		if err != nil && status != http.StatusUnauthorized {
+			return err
+		}
+		_, err = heartbeat(ctx, s)
+		if err == nil {
+			fmt.Println("Agent registered")
+		}
+		return err
+	}
+	if *panel != "" {
+		return errors.New("serve reads the panel address from the registered state")
+	}
+	s, err := loadState(*path)
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		code, err := heartbeat(ctx, s)
+		if err != nil && ctx.Err() == nil {
+			if code == 401 {
+				return errors.New("agent credential revoked or not enrolled")
+			}
+			log.Printf("heartbeat failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+}
