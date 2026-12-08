@@ -71,7 +71,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.SourceEngine {
-		if _, err := database.ExecContext(ctx, agentSchema); err != nil {
+		if _, err := database.ExecContext(ctx, agentSchema+checkSchema); err != nil {
 			database.Close()
 			return nil, err
 		}
@@ -153,6 +153,8 @@ func (s *Server) routes() {
 		private.HandleFunc("GET /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesView, s.projectNodes(s.listAgentNodes)))
 		private.HandleFunc("POST /api/v1/projects/{id}/nodes", s.guard(auth.PermNodesCreate, s.projectNodes(s.createAgentNode)))
 		private.HandleFunc("DELETE /api/v1/projects/{id}/nodes/{node}", s.guard(auth.PermNodesDelete, s.projectNodes(s.deleteAgentNode)))
+		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/xray-check", s.guard(auth.PermNodesOperate, s.projectNodes(s.requestXrayCheck)))
+		s.mux.HandleFunc("POST /agent/v1/xray-check/result", s.finishXrayCheck)
 		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
 		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
 	}

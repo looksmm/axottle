@@ -21,6 +21,8 @@ const agentSchema = `CREATE TABLE IF NOT EXISTS fork_agent_nodes (
 CREATE INDEX IF NOT EXISTS fork_agent_nodes_project ON fork_agent_nodes(project_id,name,id);`
 
 type agentNode struct {
+	CanCheck bool       `json:"can_check_xray"`
+	Check    *nodeCheck `json:"xray_check,omitempty"`
 	ID       string     `json:"id"`
 	Name     string     `json:"name"`
 	Status   string     `json:"status"`
@@ -39,11 +41,13 @@ func (s *Server) projectNodes(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) listAgentNodes(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id,name,agent_version,last_seen_at,
- CASE WHEN enrolled_at IS NULL AND enroll_until <= NOW() THEN 'expired'
-      WHEN enrolled_at IS NULL THEN 'pending'
-      WHEN last_seen_at > NOW()-interval '90 seconds' THEN 'online' ELSE 'offline' END
- FROM fork_agent_nodes WHERE project_id=$1 ORDER BY name,id`, r.PathValue("id"))
+	rows, err := s.db.QueryContext(r.Context(), `SELECT n.id,n.name,n.agent_version,n.last_seen_at,
+ CASE WHEN n.enrolled_at IS NULL AND n.enroll_until <= NOW() THEN 'expired'
+      WHEN n.enrolled_at IS NULL THEN 'pending'
+      WHEN n.last_seen_at > NOW()-interval '90 seconds' THEN 'online' ELSE 'offline' END,
+ n.can_check_xray,COALESCE(c.state,''),COALESCE(c.result,''),COALESCE(c.digest,''),c.finished_at
+ FROM fork_agent_nodes n LEFT JOIN fork_agent_xray_checks c ON c.node_id=n.id
+ WHERE n.project_id=$1 ORDER BY n.name,n.id`, r.PathValue("id"))
 	if err != nil {
 		failure(w, 500, "nodes unavailable")
 		return
@@ -52,9 +56,13 @@ func (s *Server) listAgentNodes(w http.ResponseWriter, r *http.Request) {
 	nodes := []agentNode{}
 	for rows.Next() {
 		var n agentNode
-		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &n.LastSeen, &n.Status); err != nil {
+		var check nodeCheck
+		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &n.LastSeen, &n.Status, &n.CanCheck, &check.State, &check.Result, &check.Digest, &check.Finished); err != nil {
 			failure(w, 500, "nodes unavailable")
 			return
+		}
+		if check.State != "" {
+			n.Check = &check
 		}
 		nodes = append(nodes, n)
 	}
@@ -162,14 +170,26 @@ func (s *Server) agentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "invalid version")
 		return
 	}
+	canCheck := r.Header.Get("X-Axottle-Check") == "xray-local-v1"
 	var id string
-	err := s.db.QueryRowContext(r.Context(), `UPDATE fork_agent_nodes SET last_seen_at=NOW(),agent_version=$2 WHERE agent_hash=$1 RETURNING id`, key, b.Version).Scan(&id)
+	var job, lease sql.NullString
+	err := s.db.QueryRowContext(r.Context(), `WITH beat AS (
+ UPDATE fork_agent_nodes SET last_seen_at=NOW(),agent_version=$2,can_check_xray=$3 WHERE agent_hash=$1 RETURNING id
+ ), claimed AS (
+ UPDATE fork_agent_xray_checks c SET state='running',lease=$4,lease_until=NOW()+interval '90 seconds'
+ FROM beat WHERE c.node_id=beat.id AND $3 AND (c.state='queued' OR (c.state='running' AND c.lease_until<=NOW()))
+ RETURNING c.id,c.lease
+ ) SELECT beat.id,claimed.id,claimed.lease FROM beat LEFT JOIN claimed ON true`, key, b.Version, canCheck, rand.Text()).Scan(&id, &job, &lease)
 	if errors.Is(err, sql.ErrNoRows) {
 		failure(w, 401, "invalid agent")
 		return
 	}
 	if err != nil {
 		failure(w, 503, "heartbeat unavailable")
+		return
+	}
+	if job.Valid {
+		respond(w, 200, map[string]string{"id": job.String, "lease": lease.String})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

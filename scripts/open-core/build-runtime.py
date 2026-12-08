@@ -5,15 +5,36 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import urllib.request
 import sys
 import tarfile
 import tempfile
+
+XRAY_DIGEST = "0b1b532714d140b251c1ac8b10c138cfc4e8614ebdd78ea8589371d81113d2fb"
+XRAY_URL = "https://github.com/looksmm/axottle/releases/download/source-xray-v2.0.5/axottle-xray-source-v2.0.5.tar.gz"
+
+
+def xray_source(work, local):
+    archive = local or work / "xray.tar.gz"
+    if local is None:
+        with urllib.request.urlopen(XRAY_URL, timeout=90) as response, archive.open("xb") as target:
+            shutil.copyfileobj(response, target)
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != XRAY_DIGEST:
+            raise SystemExit("Incorrect Xray source archive SHA-256")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream) as files:
+            files.extractall(work, filter="data")
+    return work / "xray-runtime-source"
+
 
 root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path, help="new directory for Linux binaries")
 parser.add_argument("--arch", choices=("amd64", "arm64", "both"), default="both")
+parser.add_argument("--xray-source", type=Path, help="local copy of the pinned Xray source archive for an offline build")
 args = parser.parse_args()
 out = args.output.resolve()
 if out.exists():
@@ -23,6 +44,7 @@ revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=
 label = "source-" + revision[:12]
 with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.TemporaryDirectory(dir=out.parent) as stage:
     source = Path(work)
+    xray = xray_source(Path(stage), args.xray_source)
     build = Path(stage, "build")
     build.mkdir()
     with tempfile.TemporaryFile() as archive:
@@ -32,10 +54,21 @@ with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.Tempor
             files.extractall(source, filter="data")
     env = dict(os.environ, GOWORK="off", CGO_ENABLED="0")
     subprocess.run([sys.executable, "scripts/open-core/build-ui.py"], cwd=source, env=env, check=True)
-    metadata = {"commit": revision, "version": label, "sha256": {}}
+    info = json.loads((xray / "build-info.json").read_text())
+    goroot = subprocess.check_output(["go", "env", "GOROOT"], cwd=source, text=True).strip()
+    go = str(Path(goroot, "bin/go"))
+    xenv = dict(env, GOENV="off", GOFLAGS="", GOTOOLCHAIN="local", GOSUMDB="off", GOPROXY=(xray / "proxy").as_uri(),
+                GOPRIVATE="", GONOPROXY="", GOMODCACHE=str(Path(stage, "xray-modules")))
+    if subprocess.check_output([go, "env", "GOVERSION"], cwd=xray, env=xenv, text=True).strip() != "go" + info["go"]:
+        raise SystemExit("Xray requires Go " + info["go"])
+    shutil.copytree(xray / "licenses", build / "licenses" / "xray")
+    metadata = {"commit": revision, "version": label, "xray": {"module": info["xray_module"], "source": XRAY_URL,
+                "source_sha256": XRAY_DIGEST, "go": info["go"]}, "sha256": {}}
     for arch in (("amd64", "arm64") if args.arch == "both" else (args.arch,)):
         target = build / ("linux-" + arch)
         target.mkdir()
+        subprocess.run([go, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", str(target / "xray"),
+                        "github.com/xtls/xray-core/main"], cwd=xray, env=dict(xenv, GOOS="linux", GOARCH=arch), check=True)
         for cmd in ("axottle-core", "axottle-engine", "axottle-agent"):
             pkg = "github.com/looksmm/axottle/internal/version."
             flags = f"-X {pkg}Version={label} -X {pkg}Commit={revision}"
@@ -46,6 +79,7 @@ with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.Tempor
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags", flags, "-o", str(binary), "./cmd/" + cmd],
                 cwd=source, env=dict(env, GOOS="linux", GOARCH=arch), check=True,
             )
+        for binary in sorted(target.iterdir()):
             with binary.open("rb") as stream:
                 metadata["sha256"][str(binary.relative_to(build))] = hashlib.file_digest(stream, "sha256").hexdigest()
     (build / "build.json").write_text(json.dumps(metadata, indent=2) + "\n")

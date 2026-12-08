@@ -122,18 +122,25 @@ func prepareState(path, panel, invitation string) (state, error) {
 
 var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func post(ctx context.Context, panel, path, key string, body any, expected int) (int, error) {
+func send(ctx context.Context, panel, path, key string, body any, checks bool) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	r, err := http.NewRequestWithContext(ctx, "POST", panel+path, bytes.NewReader(b))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Content-Type", "application/json")
-	res, err := client.Do(r)
+	if checks {
+		r.Header.Set("X-Axottle-Check", "xray-local-v1")
+	}
+	return client.Do(r)
+}
+
+func post(ctx context.Context, panel, path, key string, body any, expected int) (int, error) {
+	res, err := send(ctx, panel, path, key, body, false)
 	if err != nil {
 		return 0, err
 	}
@@ -147,8 +154,10 @@ func post(ctx context.Context, panel, path, key string, body any, expected int) 
 	}
 	return res.StatusCode, nil
 }
+func versionBody() map[string]string { return map[string]string{"version": version.Current()} }
+
 func heartbeat(ctx context.Context, s state) (int, error) {
-	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, map[string]string{"version": version.Current()}, http.StatusNoContent)
+	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, versionBody(), http.StatusNoContent)
 }
 
 func run(ctx context.Context, args []string) error {
@@ -162,6 +171,10 @@ func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := flags.String("state", "", "private agent state file")
 	panel := flags.String("panel", "", "panel HTTPS origin")
+	var checkFile string
+	if args[0] == "serve" {
+		flags.StringVar(&checkFile, "xray-config", "", "absolute path of the node-local JSON to validate on request")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -204,10 +217,26 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	var checkBinary string
+	if checkFile != "" {
+		if !filepath.IsAbs(checkFile) {
+			return errors.New("--xray-config requires an absolute path")
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		checkBinary = filepath.Join(filepath.Dir(exe), "xray")
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
-		code, err := heartbeat(ctx, s)
+		var code int
+		if checkFile != "" {
+			code, err = checkHeartbeat(ctx, s, checkFile, checkBinary)
+		} else {
+			code, err = heartbeat(ctx, s)
+		}
 		if err != nil && ctx.Err() == nil {
 			if code == 401 {
 				return errors.New("agent credential revoked or not enrolled")
