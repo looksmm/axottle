@@ -51,7 +51,7 @@ async function probePort(node,port,scope) {
   const path = '/api/v1/node-diagnostics/nodes/'+encodeURIComponent(node)+'/listeners';
   let task = await query(path,'POST',{'Content-Type':'application/json'},JSON.stringify({port}));
   const id = task.id;
-  for(let i=0;i<18;i++) {
+  for(let i=0;i<35;i++) {
     if (!current(scope)) return '';
     if (task.status==='succeeded') {
       const t=task.result?.targets?.find(t=>t.port===port && t.protocol==='tcp');
@@ -65,7 +65,7 @@ async function probePort(node,port,scope) {
       }).filter(Boolean);
       return ['слушает '+(owners.join(', ')||'неизвестный процесс'),...new Set(sockets)].join(' · ');
     }
-    if(!['queued','pending','running','dispatched','assigned','in_progress','sent','processing','claimed'].includes(task.status)) return 'задача агента: '+(task.status||'неизвестно');
+    if(!['queued','pending','leased','running','dispatched','assigned','in_progress','sent','processing','claimed'].includes(task.status)) return 'задача агента: '+(task.status||'неизвестно');
     await pause(1200);
     if(!current(scope))return '';
     task=await query(path+'/'+encodeURIComponent(id),'GET');
@@ -77,7 +77,7 @@ const accessLabels={
   missing:'файл или каталог отсутствует', denied:'нет прав доступа',
   no_worker:'рабочий процесс Nginx на хосте не найден',
   unchecked:'не удалось проверить права процесса',
-  not_enrolled:'проверка от имени процесса на этой ноде ещё не подключена',
+  not_enrolled:'пропущено · на ноде не подключена расширенная проверка прав',
   unexpected_layout:'путь отличается от структуры опубликованной версии'
 };
 const siteLabels={
@@ -98,7 +98,12 @@ const publicationLabels = {
   certificate_pending:'Дождитесь выпуска действительного сертификата для этого домена.',
   verification_limited:'Сайт подтверждён по одному адресу. Для второго семейства адресов у панели нет маршрута.',
   verification_pending:'Запустите штатную проверку файлов установленного шаблона.',
-  addresses_unverified:'Сверьте A и AAAA с адресами интерфейсов ноды.',
+  dns_mismatch:'DNS и интерфейсы ноды расходятся.',
+  dns_empty:'Резолвер панели не нашёл записей A или AAAA.',
+  dns_unavailable:'Резолвер панели не ответил на запрос A или AAAA. Повторите проверку.',
+  dns_too_many:'У домена больше восьми адресов. Проверьте, что выбран домен этой ноды.',
+  inventory_empty:'В сетевом инвентаре ноды нет активных публичных адресов. Обновите данные на вкладке «Сеть».',
+  inventory_unavailable:'Панель не смогла прочитать сетевой инвентарь ноды. Проверьте доступность агента.',
   flow_owns_node:'Нода назначена в Flow. Проверьте публичный вход в этом Flow и его привязку к локальному сайту.',
   flow_unknown:'Панель не смогла проверить привязку ноды к Flow.',
   listener_unknown:'Агент не подтвердил состояние TCP 443.',
@@ -109,6 +114,21 @@ const publicationLabels = {
   apply_unconfirmed:'Агент не подтвердил применение. Проверьте журнал задачи и доступность HTTPS.',
   external_check_failed:'Проверка HTTPS с панели не прошла. Сверьте DNS, сетевой экран и сертификат.'
 };
+function siteDNSDetails(check){
+  if(!check?.dns?.length)return '';
+  const local=check.local||[];
+  return check.dns.map(ip=>{
+    const v6=ip.includes(':'), record=v6?'AAAA':'A';
+    if(local.includes(ip))return record+' '+ip+' совпадает';
+    if(check.state!=='dns_mismatch')return record+' '+ip;
+    const candidates=local.filter(value=>value.includes(':')===v6);
+    const reason=check.gateways?.includes(ip)?' совпадает со шлюзом':' отсутствует на ноде';
+    let instruction='На ноде нет активного адреса этого семейства.';
+    if(candidates.length===1)instruction='Адрес ноды для '+record+' — '+candidates[0]+'.';
+    if(candidates.length>1)instruction='Адреса ноды для '+record+' — '+candidates.join(', ')+'.';
+    return record+' '+ip+reason+'. '+instruction;
+  }).join(' · ');
+}
 function publicSiteStatus(container,node,repair=false) {
   let panel=container.querySelector(':scope > [data-axo-public-site]');
   if(!repair && panel && panel.dataset.axoPublicSite===node)return;
@@ -131,12 +151,13 @@ function publicSiteStatus(container,node,repair=false) {
     }
     if(!visible())return;
     const checks=(result.checks||[]).map(c=>c.address+' · '+(c.http_status?'HTTP '+c.http_status+' · ':'')+(siteLabels[c.state]||c.state));
-    message.textContent=[publicationLabels[result.state]||'Проверку можно повторить.',...checks].join(' · ');
+    message.textContent=[publicationLabels[result.state]||'Проверку можно повторить.',siteDNSDetails(result.addresses),...checks].filter(Boolean).join(' · ');
     actions(result.state);
   }
   function actions(state){
-    const advice=[...container.children].find(el=>el.tagName==='P' && el.textContent.startsWith('Внешний HTTPS-доступ ещё не подтверждён'));
-    if(advice)advice.hidden=state==='verified'||state==='verification_limited';
+    const nativeCard=container.closest('[data-axo-report]')?.parentElement||container;
+    const advice=[...nativeCard.querySelectorAll('p')].find(el=>el.textContent.startsWith('Внешний HTTPS-доступ ещё не подтверждён')||el.textContent.startsWith('Для внешнего HTTPS подключите эту ноду к Flow'));
+    if(advice)advice.hidden=state==='verified'||state==='verification_limited'||state.startsWith('dns_')||state.startsWith('inventory_');
     panel.querySelector(':scope > button')?.remove();
     if(state==='verified')return;
     const b=mountButton(panel,'publish-site','Проверить и восстановить HTTPS',async()=>{
@@ -150,10 +171,11 @@ function publicSiteStatus(container,node,repair=false) {
       if(repair){await show(await query(prefix+'/site-publication','POST',headers));return;}
       const latest=await query(prefix+'/site-publication','GET',headers);
       if(!visible())return;
-      if(latest.state==='publishing'){await show(latest);return;}
+      if(latest.state==='publishing'||(latest.addresses && latest.addresses.state!=='matched')){await show(latest);return;}
       const r=await query(prefix+'/site-check','POST',headers);
       if(!visible())return;
       message.textContent='HTTPS с панели · '+[r.domain,r.http_status && ('HTTP '+r.http_status),siteLabels[r.state]||r.state].filter(Boolean).join(' · ');
+      const dns=siteDNSDetails(latest.addresses);if(dns)message.textContent+=' · '+dns;
       if(latest.state!=='idle' && latest.state!=='verified' && r.state!=='verified')message.textContent+=' · '+(publicationLabels[latest.state]||'');
       if(r.state==='verified' && latest.checks?.length>1){
         const others=latest.checks.filter(c=>c.address!==r.address);

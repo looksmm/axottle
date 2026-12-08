@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,8 +42,9 @@ type publisher struct {
 	post engineWriter
 }
 type publication struct {
-	State  string       `json:"state"`
-	Checks []siteResult `json:"checks,omitempty"`
+	State     string            `json:"state"`
+	Checks    []siteResult      `json:"checks,omitempty"`
+	Addresses *siteAddressCheck `json:"addresses,omitempty"`
 }
 type publicationKey struct{ project, node, deployment, version, scheduled string }
 type report struct {
@@ -165,6 +165,10 @@ func PublishSite(w http.ResponseWriter, r *http.Request, node string, read engin
 			if ok {
 				result = v.publication
 			}
+			if result.State != "publishing" && s.Validation.Bound && domainName(s.Deployment.Domain) && s.Deployment.Domain == s.Validation.Domain {
+				// A completed job can outlive a DNS change. Display the panel resolver's current answer.
+				result = withCurrentSiteAddresses(result, discoverSiteAddresses(r, node, s.Deployment.Domain, read))
+			}
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -217,41 +221,6 @@ type flowOccupancy struct {
 	Occupancies map[string][]json.RawMessage `json:"occupancies"`
 }
 
-type siteNetwork struct {
-	Node      string `json:"node_id"`
-	Addresses []struct {
-		IP               string
-		Present, Standby bool
-	}
-}
-
-func boundAddresses(ips []netip.Addr, network siteNetwork) ([]netip.Addr, bool) {
-	owned := map[netip.Addr]bool{}
-	for _, a := range network.Addresses {
-		ip, e := netip.ParseAddr(a.IP)
-		if e == nil && a.Present && !a.Standby {
-			owned[ip.Unmap()] = true
-		}
-	}
-	targets := map[netip.Addr]bool{}
-	for _, ip := range ips {
-		ip = ip.Unmap()
-		if !publicNodeIP(ip) || !owned[ip] {
-			return nil, false
-		}
-		targets[ip] = true
-	}
-	if len(targets) == 0 || len(targets) > 8 {
-		return nil, false
-	}
-	out := make([]netip.Addr, 0, len(targets))
-	for ip := range targets {
-		out = append(out, ip)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
-	return out, true
-}
-
 func checkPublication(ctx context.Context, domain, hash string, ips []netip.Addr, probe probeSite) publication {
 	result := publication{State: "verified"}
 	for _, ip := range ips {
@@ -299,18 +268,11 @@ func (p publisher) publish(r *http.Request, node string, s siteDeployment) publi
 	if hash == "" {
 		return fail("verification_pending")
 	}
-	dns, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	ips, err := net.DefaultResolver.LookupNetIP(dns, "ip", name+".")
-	cancel()
-	var network siteNetwork
-	if err != nil || p.read(r, "/api/v1/nodes/"+node+"/network", &network) != 200 || network.Node != node {
-		return fail("addresses_unverified")
+	check := discoverSiteAddresses(r, node, name, p.read)
+	if check.State != "matched" {
+		return publication{State: check.State, Addresses: &check}
 	}
-	addresses, ok := boundAddresses(ips, network)
-	if !ok {
-		return fail("addresses_unverified")
-	}
-	return p.ensureHTTPS(r, node, s, hash, addresses, probeHTTPS)
+	return p.ensureHTTPS(r, node, s, hash, check.DNS, probeHTTPS)
 }
 
 func (p publisher) ensureHTTPS(r *http.Request, node string, s siteDeployment, hash string, addresses []netip.Addr, probe probeSite) publication {

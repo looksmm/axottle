@@ -127,11 +127,11 @@ func TestPublicationRejectsForeignDNS(t *testing.T) {
 		Present, Standby bool
 	}{"1.2.3.4", true, false})
 	v4 := netip.MustParseAddr("1.2.3.4")
-	if a, ok := boundAddresses([]netip.Addr{v4, v4}, n); !ok || len(a) != 1 {
+	if a := compareSiteAddresses([]netip.Addr{v4, v4}, n); a.State != "matched" || len(a.DNS) != 1 {
 		t.Fatal(a)
 	}
 	for _, foreign := range []string{"1.2.3.5", "::1", "10.0.0.1"} {
-		if _, ok := boundAddresses([]netip.Addr{v4, netip.MustParseAddr(foreign)}, n); ok {
+		if c := compareSiteAddresses([]netip.Addr{v4, netip.MustParseAddr(foreign)}, n); c.State != "dns_mismatch" {
 			t.Fatal(foreign)
 		}
 	}
@@ -198,5 +198,33 @@ func TestPartialPanelConnectivity(t *testing.T) {
 		if r.State != tc.want {
 			t.Fatal(r)
 		}
+	}
+}
+
+func TestSiteDNSComparesIndividualIPv6Addresses(t *testing.T) {
+	var n siteNetwork
+	if err := json.Unmarshal([]byte(`{"addresses":[{"ip":"8.8.8.8","present":true},{"ip":"2a01::2","present":true},{"ip":"2a01::1","present":false},{"ip":"2a01::a","present":true,"standby":true},{"ip":"127.0.0.1","present":true}],"routes":[{"gateway":"2a01::1"}]}`), &n); err != nil {
+		t.Fatal(err)
+	}
+	v4, gw, v6 := netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("2a01::1"), netip.MustParseAddr("2a01::2")
+	old := compareSiteAddresses([]netip.Addr{gw, v4}, n)
+	if old.State != "dns_mismatch" || len(old.Gateways) != 1 || old.Gateways[0] != gw || len(old.Local) != 2 || old.Local[1] != v6 {
+		t.Fatal(old)
+	}
+	result := withCurrentSiteAddresses(publication{State: "verified", Checks: []siteResult{{State: "verified"}}}, old)
+	if len(result.Checks) != 0 || result.State != "dns_mismatch" {
+		t.Fatal(result)
+	}
+	for _, ips := range [][]netip.Addr{{v6, v4}, {v4}, {v6}} {
+		current := compareSiteAddresses(ips, n)
+		if current.State != "matched" || withCurrentSiteAddresses(result, current).State != "idle" {
+			t.Fatal(current)
+		}
+	}
+	if c := compareSiteAddresses(nil, n); c.State != "dns_empty" {
+		t.Fatal(c)
+	}
+	if c := compareSiteAddresses([]netip.Addr{v4}, siteNetwork{}); c.State != "inventory_empty" {
+		t.Fatal(c)
 	}
 }
