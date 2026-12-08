@@ -237,6 +237,9 @@ function watchNativeRequests(){
   window.fetch=function(input,init){
     const compilation=watchLocalCompile(input,init,original.bind(this));
     if(compilation)return compilation;
+    let site;
+    try{site=nativeSiteInstall(input,init);}catch{}
+    if(site)return handleSiteInstall(site,input,init,original.bind(this));
     let warp,attempt;
     try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{

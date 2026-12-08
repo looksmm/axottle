@@ -40,3 +40,42 @@ test('DNS diagnostic identifies the gateway and suggests an address of the same 
   assert.match(result,/AAAA 2a01::1 совпадает со шлюзом/);
   assert.match(result,/для AAAA — 2a01::2/);
 });
+
+test('one Install dispatches a single mutation scoped to the selected template',async()=>{
+  for(const [binding,existing,template,expected] of [
+    [null,null,'chosen','/selfsteal'],
+    [{service:'nginx.service',path:'/etc/nginx/nginx.conf',valid:true},'chosen','chosen','/site-publication'],
+    [{service:'nginx.service',path:'/etc/nginx/nginx.conf',valid:true},'chosen',undefined,'/site-publication'],
+    [{service:'nginx.service',path:'/etc/nginx/nginx.conf',valid:true},'old','chosen','/selfsteal'],
+    [{service:'nginx.service',path:'/etc/nginx/custom.conf',valid:true},'chosen','chosen','/selfsteal'],
+  ]){
+    const c=load();c.Headers=Headers;c.Request=Request;
+    const base='/api/v1/nodes/n1/selfsteal',path=template?base:base+'/deploy',writes=[],events=[];
+    const init={method:'POST',body:JSON.stringify(template?{template_id:template}:{})};
+    const send=async(url,o)=>{
+      if(o.method==='POST'){
+        writes.push(url);
+        if(url.endsWith('/site-publication'))assert.equal(o.headers.get('X-Axottle-Installed-Template'),existing);
+        else assert.equal(o.body,init.body);
+        return new Response('{}',{status:202});
+      }
+      if(url===base+'/existing')return Response.json({binding});
+      assert.equal(url,base);
+      return Response.json({deployment:{enabled:true,node_id:'n1',template_id:existing,metadata:{active_version:'v1'}}});
+    };
+    const result=await c.submitSiteInstall({node:'n1',template},path,init,send,'project',(...e)=>events.push(e));
+    assert.equal(result.status,202);
+    assert.deepEqual(writes,[expected==='/site-publication'?'/api/v1/node-diagnostics/nodes/n1/site-publication':path]);
+    assert.deepEqual(events,[['n1','project']]);
+  }
+});
+
+test('install wrapper leaves verification, deletion and foreign requests alone',()=>{
+  const c=load();c.URL=URL;c.Request=Request;c.location={pathname:'/new/selfsteal',origin:'https://panel.test',href:'https://panel.test/new/selfsteal'};
+  const path='/api/v1/nodes/node/selfsteal',post={method:'POST',body:'{"template_id":"new"}'};
+  assert.equal(c.nativeSiteInstall(path,post).template,'new');
+  assert.equal(c.nativeSiteInstall(path+'/deploy',{method:'POST',body:'{}'}).node,'node');
+  for(const [url,init] of [[path+'/existing',post],[path+'/verify',post],['https://foreign.test'+path,post],[path,{method:'DELETE'}],[path+'/deploy',post]]){
+    assert.equal(c.nativeSiteInstall(url,init),null);
+  }
+});

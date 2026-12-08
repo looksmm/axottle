@@ -104,3 +104,20 @@ func withCurrentSiteAddresses(result publication, check siteAddressCheck) public
 	result.Addresses = &check
 	return result
 }
+
+// A recently changed DNS record may still point to the gateway in the panel's
+// resolver. Retry only the read-only comparison. Never bind an unmatched IP.
+func waitForSiteDNS(ctx context.Context, lookup func() siteAddressCheck, interval time.Duration, retries int) siteAddressCheck {
+	for {
+		check := lookup()
+		if retries == 0 || (check.State != "dns_mismatch" && check.State != "dns_unavailable" && check.State != "dns_empty") {
+			return check
+		}
+		select {
+		case <-ctx.Done():
+			return check
+		case <-time.After(interval):
+		}
+		retries--
+	}
+}

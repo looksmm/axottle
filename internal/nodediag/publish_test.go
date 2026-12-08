@@ -228,3 +228,110 @@ func TestSiteDNSComparesIndividualIPv6Addresses(t *testing.T) {
 		t.Fatal(c)
 	}
 }
+
+func TestOneClickWaitsForDNS(t *testing.T) {
+	for _, tc := range []struct {
+		states []string
+		want   string
+	}{{[]string{"dns_mismatch", "matched"}, "matched"}, {[]string{"dns_empty", "dns_unavailable", "dns_mismatch"}, "dns_mismatch"}, {[]string{"inventory_empty"}, "inventory_empty"}} {
+		calls := 0
+		final := waitForSiteDNS(context.Background(), func() siteAddressCheck { state := tc.states[calls]; calls++; return siteAddressCheck{State: state} }, 0, 2)
+		if final.State != tc.want || calls != len(tc.states) {
+			t.Fatal(calls, final)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := waitForSiteDNS(ctx, func() siteAddressCheck { return siteAddressCheck{State: "dns_mismatch"} }, time.Hour, 99)
+	if c.State != "dns_mismatch" {
+		t.Fatal(c)
+	}
+}
+
+func TestOneClickVerifiesExistingDeployment(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		pending, replace bool
+		writes           int
+	}{{"already verifying", true, false, 0}, {"missing receipt", false, false, 1}, {"replacement", false, true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s siteDeployment
+			d := &s.Deployment
+			d.ID = "deployed"
+			d.Node = "ne"
+			d.Enabled = true
+			d.Domain = "site.example"
+			d.Template = "test"
+			d.Metadata.Version = "v1"
+			d.Metadata.Task = "old"
+			if tc.pending {
+				d.Metadata.Kind = "decoy.verify"
+				d.Metadata.Status = "leased"
+			}
+			const hash = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd"
+			writes, receipts := 0, 0
+			pub := publisher{read: func(_ *http.Request, path string, out any) int {
+				switch v := out.(type) {
+				case *siteDeployment:
+					*v = s
+					if tc.replace {
+						v.Deployment.Template = "different"
+					}
+					v.Deployment.Metadata.Kind = "decoy.verify"
+					v.Deployment.Metadata.Status = "succeeded"
+					if !tc.pending {
+						v.Deployment.Metadata.Task = "new"
+					}
+				case *verifiedIndex:
+					receipts++
+					if receipts == 1 {
+						return 404
+					}
+					v.ID = "new"
+					if tc.pending {
+						v.ID = "old"
+					}
+					if path != "/api/v1/nodes/ne/agent/tasks/"+v.ID {
+						t.Fatal(path)
+					}
+
+					v.Node = "ne"
+					v.Kind = "decoy.verify"
+					v.Status = "succeeded"
+					v.Result.Deployment = d.ID
+					v.Result.Version = "v1"
+					v.Result.Hash = hash
+				}
+				return 200
+			}, post: func(_ *http.Request, path string, body, out any) int {
+				writes++
+				if path != "/api/v1/decoy/deployments/deployed/verify" {
+					t.Fatal(path)
+				}
+				return 202
+			}}
+			_, got := pub.verifyInstalled(httptest.NewRequest("POST", "/", nil), "ne", s)
+			wantHash := hash
+			if tc.replace {
+				wantHash = ""
+			}
+			if writes != tc.writes || got != wantHash {
+				t.Fatal(writes, got)
+			}
+		})
+	}
+}
+
+func TestOneClickWaitsForReloadWithoutReapplying(t *testing.T) {
+	calls := 0
+	result := confirmPublishedSite(context.Background(), func() publication {
+		calls++
+		if calls == 1 {
+			return publication{State: "external_check_failed", Checks: []siteResult{{State: "http_error", HTTP: 403}}}
+		}
+		return publication{State: "verified"}
+	}, 0, 2)
+	if calls != 2 || result.State != "verified" {
+		t.Fatal(calls, result)
+	}
+}

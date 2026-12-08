@@ -22,12 +22,15 @@ import (
 type siteDeployment struct {
 	Deployment struct {
 		ID           string `json:"id"`
+		Template     string `json:"template_id"`
 		Node         string `json:"node_id"`
 		Domain       string `json:"domain"`
 		Enabled      bool   `json:"enabled"`
 		Root         string `json:"deployed_path"`
 		LastDeployed string `json:"last_deployed_at"`
 		Metadata     struct {
+			Kind                string `json:"last_task_kind"`
+			Status              string `json:"last_task_status"`
 			LastScheduled       string `json:"last_install_scheduled_at"`
 			Version             string `json:"active_version"`
 			Task                string `json:"last_task_id"`

@@ -334,6 +334,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					node = nodediag.DeploymentNode(request, deployment, s.engine.ReadJSON)
 				}
 				if node != "" {
+					resp.Header.Set("X-Axottle-Site-Node", node)
 					nodediag.FollowInstall(request, node, started, s.engine.ReadJSON, s.engine.PostEmptyJSON, s.engine.PostJSON)
 				}
 			}
