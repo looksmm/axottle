@@ -19,8 +19,8 @@ import (
 
 const serviceFile = "/run/axottle-source-health/services.json"
 
-func systemdStatuses(raw []byte) map[string]servicestatus.Service {
-	status := make(map[string]servicestatus.Service)
+func systemdStatuses(raw []byte) map[string]productionService {
+	status := make(map[string]productionService)
 	for _, block := range strings.Split(strings.TrimSpace(string(raw)), "\n\n") {
 		p := map[string]string{}
 		for _, line := range strings.Split(block, "\n") {
@@ -38,7 +38,11 @@ func systemdStatuses(raw []byte) map[string]servicestatus.Service {
 			s.State = "absent"
 			s.SubState = ""
 		}
-		status[name] = s
+		detail := ""
+		if p["UnitFileState"] != "" {
+			detail = "unit-file=" + p["UnitFileState"]
+		}
+		status[name] = productionService{Service: s, Detail: detail}
 	}
 	return status
 }
@@ -91,9 +95,9 @@ func collectServices(ctx context.Context) servicestatus.Report {
 	for _, name := range servicestatus.Units {
 		s, ok := units[name]
 		if !ok {
-			s = servicestatus.Service{Name: name, State: "unknown"}
+			s.Service = servicestatus.Service{Name: name, State: "unknown"}
 		}
-		report.Services = append(report.Services, s)
+		report.Services = append(report.Services, s.Service)
 	}
 	dockerCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()

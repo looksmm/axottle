@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"slices"
 	"time"
 
 	"github.com/looksmm/axottle/internal/networkstatus"
@@ -128,26 +127,5 @@ func importGuardReference(ctx context.Context, d *sql.DB) error {
 	return tx.Commit()
 }
 func compareGuard(e networkstatus.Egress, ref guardReference) string {
-	if ref.Rules == nil || e.Status != networkstatus.OK || e.Unrecognized != 0 || e.Present == nil {
-		return "unverified"
-	}
-	if !*e.Present || !e.OutputHook {
-		return "no_chain"
-	}
-	if len(e.Rules) != len(ref.Rules) {
-		return "different"
-	}
-	for i, a := range e.Rules {
-		b := ref.Rules[i]
-		if b.Protocol != a.Protocol || b.Action != a.Action {
-			return "different"
-		}
-		x, y := slices.Clone(a.Ports), slices.Clone(b.Ports)
-		slices.Sort(x)
-		slices.Sort(y)
-		if !slices.Equal(slices.Compact(x), slices.Compact(y)) {
-			return "different"
-		}
-	}
-	return "match"
+	return e.CompareRules(ref.Rules)
 }

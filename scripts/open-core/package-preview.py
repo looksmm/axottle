@@ -80,7 +80,7 @@ def main():
                 add(archive, root / "packaging/source-agent/install.sh", "install-agent.sh")
                 add(archive, root / "packaging/source-agent/update.py", "update.py")
                 add(archive, root / "packaging/fork/release.pub", "release.pub")
-                for unit in ("axottle-source-update.service", "axottle-source-update.timer", "axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service", "axottle-source-network.service"):
+                for unit in ("network-locks.conf", "axottle-source-update.service", "axottle-source-update.timer", "axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service", "axottle-source-network.service"):
                     add(archive, root / "packaging/source-agent" / unit, "systemd/" + unit)
                 add(archive, args.build / "build.json", "build.json")
                 add(archive, root / "LICENSE", "LICENSE")

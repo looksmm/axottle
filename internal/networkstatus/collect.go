@@ -125,6 +125,10 @@ var ruleLine = regexp.MustCompile(`^(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)( IN| OU
 func boolRef(v bool) *bool { return &v }
 func firewall(ctx context.Context, run runner) UFW {
 	raw, st := run(ctx, "ufw", "status", "verbose")
+	return parseFirewall(raw, st)
+}
+
+func parseFirewall(raw []byte, st Status) UFW {
 	u := UFW{Status: st}
 	if st != OK {
 		return u
@@ -295,13 +299,17 @@ func egress(ctx context.Context, run runner) Egress {
 	}
 	return e
 }
+func ReadEgress(ctx context.Context) Egress {
+	return egress(ctx, command)
+}
+
 func Collect(ctx context.Context) Report {
 	var r Report
 	var wg sync.WaitGroup
 	wg.Go(func() { r.IPv4 = sockets(ctx, command, false) })
 	wg.Go(func() { r.IPv6 = sockets(ctx, command, true) })
 	wg.Go(func() { r.UFW = firewall(ctx, command) })
-	wg.Go(func() { r.Egress = egress(ctx, command) })
+	wg.Go(func() { r.Egress = ReadEgress(ctx) })
 	wg.Wait()
 	r.CheckedAt = time.Now().UTC()
 	return r

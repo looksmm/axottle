@@ -142,3 +142,29 @@ func (r Report) Valid(now time.Time) bool {
 func (r PortRule) Valid() bool {
 	return slices.Contains([]string{"tcp", "udp"}, r.Protocol) && slices.Contains([]string{"drop", "reject", "accept"}, r.Action) && len(r.Ports) > 0 && len(r.Ports) <= 128 && !slices.Contains(r.Ports, 0)
 }
+
+// CompareRules checks active rule order and the destination ports in each rule.
+func (e Egress) CompareRules(rules []PortRule) string {
+	if rules == nil || e.Status != OK || e.Unrecognized != 0 || e.Present == nil {
+		return "unverified"
+	}
+	if !*e.Present || !e.OutputHook {
+		return "no_chain"
+	}
+	if len(e.Rules) != len(rules) {
+		return "different"
+	}
+	for i, a := range e.Rules {
+		b := rules[i]
+		if b.Protocol != a.Protocol || b.Action != a.Action {
+			return "different"
+		}
+		x, y := slices.Clone(a.Ports), slices.Clone(b.Ports)
+		slices.Sort(x)
+		slices.Sort(y)
+		if !slices.Equal(slices.Compact(x), slices.Compact(y)) {
+			return "different"
+		}
+	}
+	return "match"
+}

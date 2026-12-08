@@ -1,0 +1,246 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/looksmm/axottle/internal/networkstatus"
+	"github.com/looksmm/axottle/internal/servicestatus"
+)
+
+// A task read from a saved plan can be checked locally without leasing from
+// the production queue. Only the live node supplies the observed state.
+type productionTask struct {
+	ID      string          `json:"id"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type productionResult struct {
+	Status     string    `json:"status"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	Result     any       `json:"result,omitempty"`
+	Error      string    `json:"error_message,omitempty"`
+}
+
+func replayProductionTask(ctx context.Context, input io.Reader, out io.Writer) error {
+	raw, err := io.ReadAll(io.LimitReader(input, 65537))
+	if err != nil || len(raw) > 65536 {
+		return errors.New("task exceeds 64 KiB or could not be read")
+	}
+	var t productionTask
+	if json.Unmarshal(raw, &t) != nil || t.ID == "" || len(t.ID) > 128 || len(t.Payload) == 0 {
+		return errors.New("invalid production task envelope")
+	}
+	return json.NewEncoder(out).Encode(executeProductionTask(ctx, t))
+}
+
+func executeProductionTask(ctx context.Context, t productionTask) productionResult {
+	var err error
+	result := productionResult{StartedAt: time.Now().UTC()}
+	data := bytes.TrimSpace(t.Payload)
+	if len(data) == 0 || data[0] != '{' {
+		result.Status = "failed"
+		result.Error = "task payload must be an object"
+		result.FinishedAt = time.Now().UTC()
+		return result
+	}
+	switch t.Kind {
+	case "service.status":
+		result.Result, err = productionServices(ctx, t.Payload)
+	case "ufw.status":
+		var p struct{ Reason string }
+		dec := json.NewDecoder(bytes.NewReader(t.Payload))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&p) != nil {
+			err = errors.New("invalid ufw.status payload")
+		} else {
+			result.Result, err = networkstatus.InspectNativeUFW(ctx)
+		}
+	case "egress_guard.status":
+		result.Result, err = productionGuardStatus(ctx, t.Payload)
+	default:
+		err = errors.New("unsupported production task")
+	}
+	result.FinishedAt = time.Now().UTC()
+	if err != nil {
+		result.Result = nil
+		result.Status = "failed"
+		result.Error = err.Error()
+	} else {
+		result.Status = "succeeded"
+	}
+	return result
+}
+
+type productionService struct {
+	servicestatus.Service
+	Detail string `json:"detail,omitempty"`
+}
+
+var defaultProductionServices = []string{"axottle-agent.service", "docker.service", "docker:remnanode", "remnanode.service", "caddy.service", "nginx.service", "axottle-haproxy.service", "docker:caddy", "docker:nginx", "warp-svc.service", "wg-quick@warp.service", "axottle-psiphon.service", "docker:warp", "fail2ban.service", "crowdsec.service", "ufw.service", "firewalld.service"}
+
+func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
+	var p struct {
+		Services []string
+		Reason   string
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(&p) != nil || len(p.Services) > 64 {
+		return nil, errors.New("invalid service.status payload")
+	}
+	if len(p.Services) == 0 {
+		p.Services = defaultProductionServices
+	}
+	units := []string{}
+	for _, name := range p.Services {
+		if container, ok := strings.CutPrefix(name, "docker:"); ok {
+			if !slices.Contains(servicestatus.Containers, container) {
+				return nil, errors.New("unsupported container name")
+			}
+			continue
+		}
+		unit := name
+		if name == "remnanode" || name == "xray" {
+			unit += ".service"
+		}
+		if !slices.Contains(servicestatus.Units, unit) && unit != "axottle-psiphon.service" {
+			return nil, errors.New("unsupported service name")
+		}
+		if !slices.Contains(units, unit) {
+			units = append(units, unit)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/docker.sock")
+	}}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	states := map[string]productionService{}
+	if len(units) > 0 {
+		args := append([]string{"show", "--no-pager", "--property=Id,ActiveState,SubState,LoadState,UnitFileState", "--"}, units...)
+		cmd := exec.CommandContext(ctx, "systemctl", args...)
+		cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+		raw, _ := cmd.Output() // systemctl may still supply records for missing units on non-zero exit.
+		states = systemdStatuses(raw)
+	}
+	r := make([]productionService, 0, len(p.Services))
+	for _, name := range p.Services {
+		if ctx.Err() != nil {
+			return nil, errors.New("service inspection timed out")
+		}
+		if strings.HasPrefix(name, "docker:") {
+			r = append(r, productionContainer(ctx, client, name))
+			continue
+		}
+		r = append(r, productionUnit(ctx, name, states))
+	}
+	return struct {
+		Services []productionService `json:"services"`
+	}{r}, nil
+}
+
+func productionUnit(ctx context.Context, name string, states map[string]productionService) productionService {
+	unit := name
+	if !strings.HasSuffix(unit, ".service") {
+		unit += ".service"
+	}
+	s, ok := states[unit]
+	if !ok {
+		return productionService{Service: servicestatus.Service{Name: name, State: "unknown"}, Detail: "systemctl unavailable"}
+	}
+	s.Name = name
+	if name == "warp-svc.service" && s.State == "active" {
+		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(wctx, "warp-cli", "status")
+		cmd.Env = []string{"LANG=C", "PATH=/usr/bin:/bin"}
+		s.Detail = strings.TrimSpace(s.Detail + " warp=unknown")
+		if raw, err := cmd.Output(); err == nil {
+			for _, l := range strings.Split(string(raw), "\n") {
+				v, ok := strings.CutPrefix(strings.TrimSpace(l), "Status update: ")
+				if ok && slices.Contains([]string{"Connected", "Disconnected", "Connecting", "Disconnecting"}, v) {
+					s.SubState = v
+					s.Detail = strings.TrimSuffix(s.Detail, "warp=unknown") + "warp=" + v
+					break
+				}
+			}
+		}
+	}
+	return s
+}
+
+func productionContainer(ctx context.Context, client *http.Client, name string) productionService {
+	s := productionService{Service: servicestatus.Service{Name: name, State: "unknown"}}
+	// The caller matched the name against the local service allowlist. Do not
+	// return the container's environment, labels, mounts or command line.
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker/containers/"+strings.TrimPrefix(name, "docker:")+"/json", nil)
+	if err != nil {
+		return s
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		s.Detail = "docker unavailable"
+		return s
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 404 {
+		s.State = "absent"
+		s.Detail = "container not present"
+		return s
+	}
+	if resp.StatusCode != 200 {
+		return s
+	}
+	var c struct {
+		State      struct{ Status string }
+		HostConfig struct {
+			CapAdd     []string
+			Privileged bool
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if err != nil || len(raw) > 2<<20 || json.Unmarshal(raw, &c) != nil {
+		return s
+	}
+	switch c.State.Status {
+	case "running":
+		s.State = "active"
+	case "restarting":
+		s.State = "activating"
+	case "dead":
+		s.State = "failed"
+	case "created", "paused", "exited":
+		s.State = "inactive"
+	default:
+		return s
+	}
+	s.SubState = c.State.Status
+	if name == "docker:remnanode" {
+		for i, name := range c.HostConfig.CapAdd {
+			c.HostConfig.CapAdd[i] = strings.TrimPrefix(name, "CAP_")
+		}
+		netAdmin := c.HostConfig.Privileged || slices.Contains(c.HostConfig.CapAdd, "ALL") || slices.Contains(c.HostConfig.CapAdd, "NET_ADMIN")
+		s.Detail = "cap_net_admin=false"
+		if netAdmin {
+			s.Detail = "cap_net_admin=true"
+		}
+		if len(c.HostConfig.CapAdd) > 0 {
+			s.Detail += " cap_add=" + strings.Join(c.HostConfig.CapAdd, ",")
+		}
+	}
+	return s
+}
