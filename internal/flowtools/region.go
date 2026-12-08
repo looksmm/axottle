@@ -23,12 +23,15 @@ type RegionChecks struct {
 	jobs map[string]*regionJob
 }
 type regionRow struct {
-	Mode       string `json:"mode"`
-	IP         string `json:"ip"`
-	Cloudflare string `json:"cloudflare"`
-	Warp       string `json:"warp"`
-	Google     string `json:"google"`
-	YouTube    string `json:"youtube"`
+	Mode         string `json:"mode"`
+	IP           string `json:"ip"`
+	Cloudflare   string `json:"cloudflare"`
+	Warp         string `json:"warp"`
+	Google       string `json:"google"`
+	YouTube      string `json:"youtube"`
+	GoogleIssue  string `json:"google_issue,omitempty"`
+	YouTubeIssue string `json:"youtube_issue,omitempty"`
+	TraceIssue   string `json:"trace_issue,omitempty"`
 }
 type regionJob struct {
 	ID            string      `json:"id"`
@@ -41,6 +44,7 @@ type regionJob struct {
 
 var countryCode = regexp.MustCompile(`^[A-Z]{2}$`)
 var countryName = regexp.MustCompile(`^[\pL][\pL\pM .,'’&()\-]{0,68}$`)
+var regionIssue = regexp.MustCompile(`^(timeout|dns|tls|connection|too_large|consent|challenge|redirect|http_[45][0-9]{2}|unrecognized|warp_unconfirmed)$`)
 var regionWorkers = make(chan struct{}, 4)
 
 func validRegionRows(rows []regionRow) bool {
@@ -51,6 +55,11 @@ func validRegionRows(rows []regionRow) bool {
 		r := rows[i]
 		if r.Mode != mode || r.IP != "" && !validPublicIP(r.IP) || r.Cloudflare != "" && !countryCode.MatchString(r.Cloudflare) || r.Google != "" && !countryName.MatchString(r.Google) || r.YouTube != "" && !countryCode.MatchString(r.YouTube) {
 			return false
+		}
+		for _, item := range [][2]string{{r.Google, r.GoogleIssue}, {r.YouTube, r.YouTubeIssue}, {r.Cloudflare, r.TraceIssue}} {
+			if item[1] != "" && (item[0] != "" || !regionIssue.MatchString(item[1]) || item[1] == "warp_unconfirmed" && mode != "warp") {
+				return false
+			}
 		}
 		if r.Warp != "" && r.Warp != "off" && r.Warp != "on" && r.Warp != "plus" {
 			return false
@@ -193,7 +202,7 @@ func (s *RegionChecks) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		return
 	}
 	if r.Method == "GET" {
-		response(w, 200, map[string]string{"id": jobID})
+		response(w, 200, map[string]any{"id": jobID, "report_issues": true})
 		return
 	}
 	var result struct {

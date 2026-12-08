@@ -59,10 +59,11 @@ if agent_release["tag"] == "flow-"+str(args.sequence):
     (args.output/"looksmm-agent-install.sh").write_bytes(installer)
 
     # The signed node manager pins the exact bytes it installs.
-    if ("REALITY_TAG = 'flow-" + str(args.sequence) + "'").encode() in agent.splitlines():
+    if ("REGION_TAG = 'flow-" + str(args.sequence) + "'").encode() in agent.splitlines():
         worker=(agent_dir/'region.py').read_bytes()
         if hashlib.sha256(worker).hexdigest().encode() not in agent: raise ValueError('unpinned node worker')
         (args.output/'looksmm-region-worker.py').write_bytes(worker)
+    if ("REALITY_TAG = 'flow-" + str(args.sequence) + "'").encode() in agent.splitlines():
         for arch in ('amd64','arm64'):
             output=(args.output/('axottle-reality-probe-linux-'+arch)).resolve()
             subprocess.run(['go','build','-mod=readonly','-trimpath','-buildvcs=false','-ldflags=-s -w -buildid=','-o',str(output),'.'],

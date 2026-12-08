@@ -14,17 +14,53 @@ class Region(unittest.TestCase):
 
     def test_failed_warp_never_uses_direct_results(self):
         with patch.object(region, 'trace', return_value={'warp': 'off'}) as trace, patch.object(region, 'fetch') as fetch:
-            self.assertEqual({'mode':'warp'}, region.measure('warp'))
+            row=region.measure('warp')
+            self.assertEqual('warp_unconfirmed',row['google_issue'])
+            self.assertNotIn('ip',row)
             self.assertEqual([region.INTERFACE, region.proxy(40000)], [c.args[0] for c in trace.call_args_list])
             fetch.assert_not_called()
 
     def test_google_and_youtube_keep_the_selected_proxy(self):
         def answer(url, route):
             self.assertEqual(region.proxy(1080), route)
-            return '<div class="O3yKUb">Germany</div>' if url==region.GOOGLE else '{"INNERTUBE_CONTEXT_GL":"DE"}'
+            return ('<div class="O3yKUb">Germany</div>' if url==region.GOOGLE else '{"INNERTUBE_CONTEXT_GL":"DE"}', '')
         with patch.object(region, 'trace', return_value={'cloudflare':'PL'}), patch.object(region, 'fetch', side_effect=answer):
             row=region.measure('psiphon')
             self.assertEqual(('PL','Germany','DE'),(row['cloudflare'],row['google'],row['youtube']))
+
+    def test_conflicting_google_labels_and_nested_footer(self):
+        for page,expected in [
+            ('<div class="O3yKUb"><span>United</span> States<a>More</a></div>', 'United States'),
+            ('<div class="uU7dJb"><div class="O3yKUb">Germany</div><a>Privacy</a></div>', 'Germany'),
+            ('<div class="O3yKUb">Germany</div><div class="O3yKUb">Russia</div>', ''),
+        ]:
+            f=region.GoogleFooter();f.feed(page)
+            self.assertEqual(f.country,expected)
+
+    def test_http_and_redirect_reasons_keep_the_proxy(self):
+        from types import SimpleNamespace
+        def curl(body=b'', code='200', target='', exit_code=0):
+            return SimpleNamespace(returncode=exit_code,stdout=body+b'\n'+code.encode()+b'\t'+target.encode())
+        for response, issue in [(curl(code='429'),'http_429'),(curl(exit_code=28),'timeout'),
+                (curl(code='302',target='https://consent.google.com/m'),'consent'),
+                (curl(code='302',target='https://www.google.com/sorry/index'),'challenge'),
+                (curl(code='301',target='https://other.example/'),'redirect')]:
+            with patch.object(region.subprocess,'run',return_value=response) as run:
+                self.assertEqual(region.fetch(region.GOOGLE,region.proxy(1080)),('',issue))
+                self.assertEqual(run.call_count,1)
+        with patch.object(region.subprocess,'run',side_effect=[
+                curl(code='302',target='https://www.google.com/home'),curl(b'page')]) as run:
+            self.assertEqual(region.fetch(region.GOOGLE,region.proxy(1080)),('page',''))
+            for call in run.call_args_list:self.assertIn('socks5h://127.0.0.1:1080',call.args[0])
+
+    def test_unknown_country_not_replaced_with_another_service(self):
+        with patch.object(region,'trace',return_value={'cloudflare':'DE','ip':'151.243.14.2'}),patch.object(
+                region,'fetch',side_effect=lambda url,route: ('', 'http_429') if url==region.GOOGLE else ('{"INNERTUBE_CONTEXT_GL":"US"}','')):
+            row=region.measure('psiphon')
+            self.assertEqual((row['cloudflare'],row['youtube'],row['google_issue']),('DE','US','http_429'))
+            self.assertNotIn('google',row)
+        with patch.object(region,'fetch',return_value=('{"INNERTUBE_CONTEXT_GL":"US","INNERTUBE_CONTEXT_GL":"RU"}','')):
+            self.assertEqual(region.page_region(region.YOUTUBE,[]),('','unrecognized'))
 
 class LocalRealityListener(unittest.TestCase):
     def test_only_exact_xray_socket(self):
