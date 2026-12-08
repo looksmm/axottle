@@ -107,3 +107,19 @@ func TestNativeServiceRetriesResultWithoutPollingAnotherTask(t *testing.T) {
 		t.Fatal(polls, receipts)
 	}
 }
+
+func TestNativeTaskMustMatchAddressedRegistration(t *testing.T) {
+	calls := 0
+	p := nativePolicy{agentID: "ag_local", publishMetrics: func(context.Context) error { calls++; return nil }}
+	for _, tc := range []struct{ value, status string }{
+		{`"ag_local"`, "succeeded"}, {`"ag_elsewhere"`, "failed"}, {`""`, "failed"}, {`null`, "failed"},
+	} {
+		r := executeProductionTask(t.Context(), productionTask{ID: "scope", Kind: "metrics.collect_now", Payload: json.RawMessage(`{"reason":"scheduled","axottle_expected_agent_id":` + tc.value + `}`)}, p)
+		if r.Status != tc.status {
+			t.Fatalf("address %s: %s (%s)", tc.value, r.Status, r.Error)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("executed %d jobs", calls)
+	}
+}

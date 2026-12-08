@@ -22,6 +22,8 @@ import (
 // stays in its protected file. Local policy binds this binary to exactly one
 // enrollment and specifies which local services it may change.
 type nativeEnrollment struct {
+	Role             string `json:"role"`
+	ConnectionID     string `json:"remnawave_connection_id"`
 	AgentID          string `json:"agent_id"`
 	NodeID           string `json:"node_id"`
 	Token            string `json:"auth_token"`
@@ -29,6 +31,7 @@ type nativeEnrollment struct {
 	MetricsSeconds   int    `json:"metrics_period_seconds"`
 }
 type nativeRunPolicy struct {
+	ConnectionID     string `json:"remnawave_connection_id,omitempty"`
 	NodeID           string `json:"node_id"`
 	AgentID          string `json:"agent_id"`
 	ReportNodeHealth bool   `json:"report_node_health"`
@@ -65,8 +68,20 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 	if e != nil {
 		return s, p, fmt.Errorf("read native enrollment: %w", e)
 	}
-	if json.Unmarshal(raw, &s) != nil || !nativeTaskID.MatchString(s.NodeID) || !nativeTaskID.MatchString(s.AgentID) || !validNativeToken(s.Token) {
+	if json.Unmarshal(raw, &s) != nil || !nativeTaskID.MatchString(s.AgentID) || !validNativeToken(s.Token) {
 		return s, p, errors.New("invalid native enrollment")
+	}
+	switch s.Role {
+	case "", "node":
+		if !nativeTaskID.MatchString(s.NodeID) || s.ConnectionID != "" {
+			return s, p, errors.New("invalid native node registration")
+		}
+	case "remnawave":
+		if s.NodeID != "" || !nativeTaskID.MatchString(s.ConnectionID) {
+			return s, p, errors.New("invalid Remnawave connection registration")
+		}
+	default:
+		return s, p, errors.New("unsupported native enrollment role")
 	}
 	raw, e = privateNativeFile(policyPath)
 	if e != nil {
@@ -74,10 +89,18 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if !json.Valid(raw) || d.Decode(&p) != nil || p.NodeID != s.NodeID || p.AgentID != s.AgentID || (p.ManagedEgressNode != "" && p.ManagedEgressNode != s.NodeID) {
+	if !json.Valid(raw) || d.Decode(&p) != nil || p.NodeID != s.NodeID || p.AgentID != s.AgentID ||
+		p.ConnectionID != s.ConnectionID || (p.ManagedEgressNode != "" && p.ManagedEgressNode != s.NodeID) {
 		return s, p, errors.New("local policy does not match this native enrollment")
 	}
+	p.agentID = s.AgentID
+	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0) {
+		return s, p, errors.New("Remnawave registration requires a database policy scoped to this connection")
+	}
 	if e = p.WarpControl.validate(); e != nil {
+		return s, p, e
+	}
+	if e = p.Remnawave.Validate(); e != nil {
 		return s, p, e
 	}
 	return s, p, p.validateRestarts()
