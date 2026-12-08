@@ -187,9 +187,12 @@ def poll_reality(client, url, headers):
     report = {'status': 'worker_missing'}
     binary = Path(__file__).resolve().with_name('reality-probe')
     try:
-        if not listener_owned(target['address']):
+        live = listener_owned(target['address'])
+        if not live and not job.get('planned_site_ip'):
             report = {'status': 'listener_missing'}
         elif binary.is_file():
+            if not live:
+                target = dict(target, planned_site_ip=job['planned_site_ip'])
             proc = subprocess.run([str(binary)], input=json.dumps(target), capture_output=True,
                                   text=True, timeout=11, check=True)
             report = json.loads(proc.stdout)

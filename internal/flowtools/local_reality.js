@@ -40,7 +40,9 @@ function watchLocalCompile(input,init,fetcher){
 const localRealityMessages = {
   certificate:'Сертификат не соответствует имени или цепочке доверия.',
   tcp_failed:'Нода не смогла подключиться к локальному порту.',
-  listener_missing:'На этом адресе и порту не найден работающий вход Xray.',
+  listener_missing:'На порту ещё нет входа Xray. Обновите пакет диагностики ноды во вкладке «Установка».',
+  port_occupied:'Локальный порт уже занят. Проверьте владельца порта на ноде.',
+  site_address:'DNS сайта и адреса интерфейсов ноды не совпали.',
   tls_failed:'TLS-соединение с выбранным отпечатком не установлено.',
   tls_version:'Цель не согласовала TLS 1.3.',
   h2_unsupported:'Цель не согласовала HTTP/2.',
@@ -109,7 +111,7 @@ async function presentLocalReview(review,dialog,job,valid){
      result.status!=='compiled'||result.issues?.length!==0||!Number.isFinite(ttl)||ttl<=1000)throw Error('План изменился. Откройте актуальную версию.');
   const opener=previewCommand(dialog);
   if(!opener||!confirmButton(dialog))throw Error('Не удалось обновить окно плана. Откройте его заново.');
-  const proof={dialog,job:job.id,name:job.name,until:started+ttl-1000,response,options:saveReviewOptions(dialog)};
+  const proof={dialog,job:job.id,name:job.name,prepared:job.prepared,until:started+ttl-1000,response,options:saveReviewOptions(dialog)};
   review.refresh=proof;
   opener.click();
   // Only accept the compile caused by this preview refresh. Ordinary later
@@ -144,7 +146,7 @@ function mountLocalReality(flow){
     const footer=button.parentElement;
     if(footer)opsMount(footer,'localverified:'+review.id,box=>{
       box.className=diagText+' mr-auto';
-      box.setAttribute('role','status');box.textContent='Цель REALITY проверена с '+proof.name+'.';
+      box.setAttribute('role','status');box.textContent=proof.prepared?.length?'Порт свободен, сайт проверен с ноды · '+proof.prepared.join(', ')+'. Вход будет создан при применении.':'Цель REALITY проверена с '+proof.name+'.';
     },true);
     return;
   }
@@ -174,17 +176,28 @@ function mountLocalReality(flow){
       if(btn.disabled||!shown||!valid())return;btn.disabled=true;
       try{
         const key={plan:shown.plan,revision:shown.revision};
-        let j=await localRealityRequest(prefix+'check',key);
-        if(!valid())return;status.textContent='Агент '+j.name+' проверяет '+j.target.address+'…';
+        const nodes=shown.nodes||[{name:shown.name}];
+        status.textContent='Проверяем с нод: '+nodes.map(n=>n.name).join(', ')+'…';
         const deadline=Date.now()+100000;
-        while(j.state==='pending'&&Date.now()<deadline){
-          await pause(1500);if(!valid())return;
-          j=await localRealityRequest(prefix+'status?job='+encodeURIComponent(j.id));if(!valid())return;
+        async function verify(node){
+          let job=await localRealityRequest(prefix+'check',{...key,block:node.block});
+          while(job.state==='pending'&&Date.now()<deadline&&valid()){
+            await pause(1500);if(!valid())return;
+            job=await localRealityRequest(prefix+'status?job='+encodeURIComponent(job.id));
+          }
+          if(!valid())return;
+          if(!['ready','planned_ready'].includes(job.state))throw Error(node.name+' · '+(localRealityMessages[job.state]||'Агент не подтвердил проверку.'));
+          return job;
         }
-        if(j.state!=='ready'){status.textContent=localRealityMessages[j.state]||'Нода не подтвердила проверку. Проверьте её агент.';return;}
-        status.textContent='Цель REALITY проверена с '+j.name+'.';
+        const checks=await Promise.allSettled(nodes.map(verify));
+        if(!valid())return;
+        const failed=checks.find(c=>c.status==='rejected');if(failed)throw failed.reason;
+        const jobs=checks.map(c=>c.value);
+        const prepared=jobs.filter(j=>j.state==='planned_ready').map(j=>j.name);
+        const verified={prepared,id:jobs.map(j=>j.id).join(','),name:jobs.map(j=>j.name).join(', ')};
+        status.textContent='Проверено с нод: '+verified.name+'.';
         if(!shown.changes){btn.hidden=true;return;}
-        await presentLocalReview(review,dialog,j,valid);
+        await presentLocalReview(review,dialog,verified,valid);
       }catch(e){if(valid())status.textContent=e.message;}
       finally{if(valid())btn.disabled=false;}
     };

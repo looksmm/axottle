@@ -53,6 +53,21 @@ func TestSavedEdgeMembershipAndAuthorization(t *testing.T) {
 			t.Fatal(tc, w.Code)
 		}
 	}
+	group := "/api/v1/node-groups/g"
+	original := docs[group]
+	for _, tc := range []struct {
+		dial    string
+		visible bool
+	}{
+		{"2606:4700:4700::1111", true}, {"2606:4700:4700::2222", false}, {"::1", false}, {"", false},
+	} {
+		docs[group] = strings.Replace(original, `"advanced":{"listen":"2606:4700:4700::1111"`, `"address":"`+tc.dial+`","advanced":{"listen":"::1"`, 1)
+		w := send("GET", "f/e", "", "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), `"name":"NL"`) != tc.visible {
+			t.Fatal(tc, w.Body.String())
+		}
+	}
+	docs[group] = original
 	docs["/api/v1/nodes/ne/network"] = `{"node_id":"other","addresses":[{"ip":"2606:4700:4700::1111","present":true}]}`
 	if w := send("GET", "f/e", "", ""); !strings.Contains(w.Body.String(), `"targets":[]`) {
 		t.Fatal(w.Body.String())

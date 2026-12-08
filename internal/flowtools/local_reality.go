@@ -68,9 +68,9 @@ type realityPlan struct {
 	}
 }
 type localSelection struct {
-	Node, Name, Agent, Version string
-	Target                     localTarget
-	Changed                    bool
+	Node, Name, Agent, Version, Block, SiteIP string
+	Target                                    localTarget
+	Changed                                   bool
 }
 
 var localName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -81,6 +81,7 @@ func (p *realityPlan) selectTarget() (localSelection, bool) {
 		return s, false
 	}
 	i := p.Issues[0]
+	s.Block = i.Block
 	if i.Code != "flow.reality_target_preflight_failed" || i.Severity != "error" || i.Field != "reality.dest" || i.Params.Source != "panel" || i.Params.Status != "tcp_failed" || i.Block == "" {
 		return s, false
 	}
@@ -121,6 +122,10 @@ func (p *realityPlan) selectTarget() (localSelection, bool) {
 				return s, false
 			}
 			s.Node = nodes[0]
+			ip, e := netip.ParseAddr(in.Listen)
+			if e == nil && ip.Is6() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.Is4In6() && ip.Zone() == "" && addr.Addr() == netip.IPv6Loopback() && in.Port == int(addr.Port()) && in.Port != 443 {
+				s.SiteIP = ip.String()
+			}
 			outer++
 		}
 	}
@@ -144,6 +149,9 @@ func (p *realityPlan) selectTarget() (localSelection, bool) {
 	}
 	for _, t := range p.Reality.Targets {
 		if t.Target == backend && t.SNI == s.Target.SNI && t.Fingerprint == s.Target.Fingerprint && t.Status == "ready" && t.Limit > 0 && t.Limit <= 8192 {
+			if backend != s.Target.SNI+":443" {
+				s.SiteIP = ""
+			}
 			s.Target.Limit = t.Limit
 			return s, true
 		}
@@ -151,59 +159,99 @@ func (p *realityPlan) selectTarget() (localSelection, bool) {
 	return s, false
 }
 
+// Each failed target must map to exactly one issue and a distinct physical
+// node. A proof for ::1 on one node says nothing about ::1 on its neighbour.
+func (p *realityPlan) selections() ([]localSelection, bool) {
+	if len(p.Issues) == 0 || len(p.Issues) > 32 {
+		return nil, false
+	}
+	failed := 0
+	for _, target := range p.Reality.Targets {
+		if target.Status != "ready" {
+			failed++
+		}
+	}
+	if failed != len(p.Issues) {
+		return nil, false
+	}
+	var selections []localSelection
+	nodes := map[string]bool{}
+	for n, i := range p.Issues {
+		part := *p
+		part.Issues = p.Issues[n : n+1]
+		part.Reality.Targets = nil
+		for _, t := range p.Reality.Targets {
+			if t.Status == "ready" || len(t.Blocks) == 1 && t.Blocks[0] == i.Block {
+				part.Reality.Targets = append(part.Reality.Targets, t)
+			}
+		}
+		selected, ok := part.selectTarget()
+		if !ok || nodes[selected.Node] {
+			return nil, false
+		}
+		nodes[selected.Node] = true
+		selections = append(selections, selected)
+	}
+	return selections, true
+}
+
 type localJob struct {
-	ID                                                  string      `json:"id"`
-	State                                               string      `json:"state"`
-	Name                                                string      `json:"name"`
-	Target                                              localTarget `json:"target"`
-	Largest                                             int         `json:"largest,omitempty"`
-	Changed                                             bool        `json:"changes"`
-	project, flow, plan, revision, node, agent, version string
-	expires                                             time.Time
+	siteIP                                                     string
+	ID                                                         string      `json:"id"`
+	State                                                      string      `json:"state"`
+	Name                                                       string      `json:"name"`
+	Target                                                     localTarget `json:"target"`
+	Largest                                                    int         `json:"largest,omitempty"`
+	Changed                                                    bool        `json:"changes"`
+	project, flow, plan, revision, node, agent, version, block string
+	expires                                                    time.Time
 }
 type LocalReality struct {
 	mu   sync.Mutex
 	jobs map[string]*localJob
 }
 
-func localPlan(r *http.Request, read Reader, flow string) (realityPlan, localSelection, int) {
+func localPlan(r *http.Request, read Reader, flow string) (realityPlan, []localSelection, int) {
 	var p realityPlan
-	var s localSelection
+	var selected []localSelection
 	root := "/api/v1/connection-units/" + flow
 	if c := read(r, root+"/compile-plan", &p.document); c != 200 {
-		return p, s, c
+		return p, nil, c
 	}
 	if json.Unmarshal(p.document, &p) != nil {
-		return p, s, 502
+		return p, nil, 502
 	}
 	if p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) {
-		return p, s, 409
+		return p, nil, 409
 	}
-	s, ok := p.selectTarget()
+	selected, ok := p.selections()
 	if !ok {
-		return p, s, 422
+		return p, nil, 422
 	}
-	var n node
-	if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
-		return p, s, c
-	}
-	if n.ID != s.Node {
-		return p, s, 409
-	}
-	s.Name = n.Name
-	var a struct {
-		Agent *struct {
-			ID   string
-			Node string `json:"node_id"`
+	for index := range selected {
+		s := &selected[index]
+		var n node
+		if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
+			return p, nil, c
 		}
+		if n.ID != s.Node {
+			return p, nil, 409
+		}
+		s.Name = n.Name
+		var a struct {
+			Agent *struct {
+				ID   string
+				Node string `json:"node_id"`
+			}
+		}
+		if c := read(r, "/api/v1/nodes/"+s.Node+"/agent", &a); c != 200 {
+			return p, nil, c
+		}
+		if a.Agent == nil || a.Agent.Node != s.Node || !identifier.MatchString(a.Agent.ID) {
+			return p, nil, 424
+		}
+		s.Agent = a.Agent.ID
 	}
-	if c := read(r, "/api/v1/nodes/"+s.Node+"/agent", &a); c != 200 {
-		return p, s, c
-	}
-	if a.Agent == nil || a.Agent.Node != s.Node || !identifier.MatchString(a.Agent.ID) {
-		return p, s, 424
-	}
-	s.Agent = a.Agent.ID
 	var u struct {
 		Active string `json:"active_version_id"`
 		Draft  string `json:"draft_version_id"`
@@ -215,30 +263,33 @@ func localPlan(r *http.Request, read Reader, flow string) (realityPlan, localSel
 		}
 	}
 	if c := read(r, root, &u); c != 200 {
-		return p, s, c
+		return p, nil, c
 	}
 	if u.State.Applied.Transition != "idle" || !identifier.MatchString(p.Draft) || p.Draft != u.Draft {
-		return p, s, 409
+		return p, nil, 409
 	}
-	s.Version = u.Active
-	s.Changed = u.State.Desired.Changes
-	if s.Changed && s.Version != "" {
-		if !identifier.MatchString(s.Version) {
-			return p, s, 409
+	changed := u.State.Desired.Changes
+	if changed && u.Active != "" {
+		if !identifier.MatchString(u.Active) {
+			return p, nil, 409
 		}
 		var v struct {
 			Model struct {
 				Revision string `json:"compile_revision"`
 			} `json:"normalized_model"`
 		}
-		if code := read(r, root+"/versions/"+s.Version, &v); code != 200 {
-			return p, s, code
+		if code := read(r, root+"/versions/"+u.Active, &v); code != 200 {
+			return p, nil, code
 		}
 		if v.Model.Revision == p.Revision {
-			s.Changed = false
+			changed = false
 		}
 	}
-	return p, s, 200
+	for i := range selected {
+		selected[i].Version = u.Active
+		selected[i].Changed = changed
+	}
+	return p, selected, 200
 }
 func (s *LocalReality) expire(now time.Time) {
 	for key, j := range s.jobs {
@@ -269,7 +320,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(c)
 		return
 	}
-	var input struct{ Plan, Revision string }
+	var input struct{ Plan, Revision, Block string }
 	if !get && !readOnlyJSON(r, w, &input) {
 		w.WriteHeader(400)
 		return
@@ -290,29 +341,46 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		response(w, 200, j)
 		return
 	}
-	p, t, c := localPlan(r, read, flow)
+	p, targets, c := localPlan(r, read, flow)
 	if c != 200 {
 		response(w, c, map[string]string{"error": "ineligible"})
 		return
 	}
 	if op == "plan" {
-		response(w, 200, map[string]any{"plan": p.ID, "revision": p.Revision, "name": t.Name, "target": t.Target, "changes": t.Changed, "active": t.Version})
+		type target struct {
+			Block   string `json:"block"`
+			Name    string `json:"name"`
+			Address string `json:"address"`
+		}
+		list := []target{}
+		for _, t := range targets {
+			list = append(list, target{t.Block, t.Name, t.Target.Address})
+		}
+		t := targets[0]
+		response(w, 200, map[string]any{"plan": p.ID, "revision": p.Revision, "name": t.Name, "target": t.Target, "changes": t.Changed, "active": t.Version, "nodes": list})
 		return
 	}
 	if op == "review" {
 		s.mu.Lock()
 		now := time.Now()
 		s.expire(now)
-		j := s.jobs[r.URL.Query().Get("job")]
-		if !j.matches(p, t) {
-			s.mu.Unlock()
+		jobs, ok := s.proofs(r.URL.Query().Get("job"), p, targets)
+		s.mu.Unlock()
+		if !ok {
 			http.Error(w, "Проверка устарела. Проверьте текущий план ещё раз.", 409)
 			return
 		}
-		job := *j
-		s.mu.Unlock()
-		writeLocalReview(w, p, job, now)
+		writeLocalReview(w, p, jobs, now)
 		return
+	}
+	t := targets[0]
+	if input.Block != "" || len(targets) > 1 {
+		index := slices.IndexFunc(targets, func(t localSelection) bool { return t.Block == input.Block })
+		if index < 0 {
+			w.WriteHeader(409)
+			return
+		}
+		t = targets[index]
 	}
 	if input.Plan != p.ID || input.Revision != p.Revision {
 		w.WriteHeader(409)
@@ -328,7 +396,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 			return
 		}
 		if j.agent == t.Agent && j.State == "pending" {
-			if j.project == project && j.flow == flow && j.plan == p.ID {
+			if j.project == project && j.flow == flow && j.plan == p.ID && j.revision == p.Revision && j.block == t.Block && j.siteIP == t.SiteIP && j.Target == t.Target {
 				response(w, 202, j)
 			} else {
 				w.WriteHeader(409)
@@ -345,7 +413,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(500)
 		return
 	}
-	j := &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", Name: t.Name, Target: t.Target, Changed: t.Changed, project: project, flow: flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)}
+	j := &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: project, flow: flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)}
 	if s.jobs == nil {
 		s.jobs = make(map[string]*localJob)
 	}
@@ -355,7 +423,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 
 // A review is a read-only projection of the native preview, bound to the
 // existing Engine plan. Its status cannot authorize a subsequent application.
-func writeLocalReview(w http.ResponseWriter, p realityPlan, j localJob, now time.Time) {
+func writeLocalReview(w http.ResponseWriter, p realityPlan, jobs []localJob, now time.Time) {
 	var doc map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(p.document))
 	decoder.UseNumber()
@@ -364,27 +432,66 @@ func writeLocalReview(w http.ResponseWriter, p realityPlan, j localJob, now time
 		return
 	}
 	preflight := doc["reality_preflight"].(map[string]any)
-	for _, item := range preflight["targets"].([]any) {
-		target := item.(map[string]any)
-		if target["target"] == j.Target.Address && target["status"] == "tcp_failed" {
-			target["status"] = "ready"
-			target["probe_source"] = "node"
-			target["tls_version"] = "TLS 1.3"
-			target["alpn"] = "h2"
-			target["largest_server_record_bytes"] = j.Largest
-			target["server_record_limit_bytes"] = j.Target.Limit
-			target["message"] = "Проверено с ноды " + j.Name
+	expiry := jobs[0].expires
+	for _, j := range jobs {
+		if j.expires.Before(expiry) {
+			expiry = j.expires
+		}
+		for _, item := range preflight["targets"].([]any) {
+			target := item.(map[string]any)
+			blocks, _ := target["block_ids"].([]any)
+			if target["target"] == j.Target.Address && target["server_name"] == j.Target.SNI && target["status"] == "tcp_failed" && slices.Contains(blocks, any(j.block)) {
+				target["status"] = "ready"
+				target["probe_source"] = "node"
+				target["tls_version"] = "TLS 1.3"
+				target["alpn"] = "h2"
+				target["largest_server_record_bytes"] = j.Largest
+				target["server_record_limit_bytes"] = j.Target.Limit
+				target["message"] = "Проверено с ноды " + j.Name
+				if j.State == "planned_ready" {
+					target["probe_source"] = "node_draft"
+					target["message"] = "Порт свободен; HTTPS конечной цели проверен с " + j.Name + ". Локальный вход будет создан при применении."
+				}
+			}
 		}
 	}
 	preflight["status"] = "ready"
 	doc["status"] = "compiled"
 	doc["issues"] = []any{}
-	w.Header().Set("X-Axottle-Review-Ms", strconv.FormatInt(j.expires.Sub(now).Milliseconds(), 10))
+	w.Header().Set("X-Axottle-Review-Ms", strconv.FormatInt(expiry.Sub(now).Milliseconds(), 10))
 	response(w, 200, doc)
 }
 
 func (j *localJob) matches(p realityPlan, t localSelection) bool {
-	return j != nil && j.State == "ready" && j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.revision == p.Revision && j.node == t.Node && j.agent == t.Agent && j.Target == t.Target && j.version == t.Version && t.Changed && j.Changed
+	return j != nil && (j.State == "ready" || j.State == "planned_ready" && j.siteIP != "" && j.Changed) && j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.revision == p.Revision && j.node == t.Node && j.agent == t.Agent && j.block == t.Block && j.siteIP == t.SiteIP && j.Target == t.Target && j.version == t.Version && t.Changed && j.Changed
+}
+
+// A review or apply requires a fresh proof for every failing block.
+func (s *LocalReality) proofs(ids string, p realityPlan, targets []localSelection) ([]localJob, bool) {
+	if len(ids) > 32*33 {
+		return nil, false
+	}
+	parts := strings.Split(ids, ",")
+	if len(parts) != len(targets) {
+		return nil, false
+	}
+	jobs := make([]localJob, 0, len(parts))
+	byBlock := map[string]*localJob{}
+	for _, id := range parts {
+		j := s.jobs[id]
+		if j == nil || byBlock[j.block] != nil {
+			return nil, false
+		}
+		byBlock[j.block] = j
+	}
+	for _, t := range targets {
+		j := byBlock[t.Block]
+		if !j.matches(p, t) {
+			return nil, false
+		}
+		jobs = append(jobs, *j)
+	}
+	return jobs, true
 }
 
 // Only the standard confirmation endpoint may consume the node's proof.
@@ -414,7 +521,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(400)
 		return
 	}
-	p, t, c := localPlan(r, read, flow)
+	p, targets, c := localPlan(r, read, flow)
 	if c != 200 {
 		w.WriteHeader(c)
 		return
@@ -426,8 +533,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 	s.mu.Lock()
 	now := time.Now()
 	s.expire(now)
-	j := s.jobs[r.Header.Get(LocalProofHeader)]
-	if !j.matches(p, t) {
+	if _, ok := s.proofs(r.Header.Get(LocalProofHeader), p, targets); !ok {
 		s.mu.Unlock()
 		http.Error(w, "Проверка устарела. Откройте план и нажмите «Исправить».", 409)
 		return
@@ -490,7 +596,11 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		return
 	}
 	if r.Method == "GET" {
-		response(w, 200, map[string]any{"id": job.ID, "target": job.Target})
+		reply := map[string]any{"id": job.ID, "target": job.Target}
+		if job.Changed && job.siteIP != "" {
+			reply["planned_site_ip"] = job.siteIP
+		}
+		response(w, 200, reply)
 		return
 	}
 	var in struct {
@@ -502,12 +612,16 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		return
 	}
 	switch in.Status {
-	case "ready":
+	case "ready", "planned_ready":
+		if in.Status == "planned_ready" && (job.siteIP == "" || !job.Changed) {
+			w.WriteHeader(422)
+			return
+		}
 		if in.Largest <= 0 || in.Largest > job.Target.Limit {
 			w.WriteHeader(422)
 			return
 		}
-	case "unsupported", "tcp_failed", "certificate", "tls_failed", "tls_version", "h2_unsupported", "record_size", "worker_missing", "listener_missing":
+	case "unsupported", "tcp_failed", "certificate", "tls_failed", "tls_version", "h2_unsupported", "record_size", "worker_missing", "listener_missing", "port_occupied", "site_address":
 	default:
 		w.WriteHeader(422)
 		return

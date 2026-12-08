@@ -97,9 +97,10 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 		t.Fatal("failed evidence accepted")
 	}
 	j = check()
-	if complete(j, "ready", 3450, true) != 204 {
-		t.Fatal("completion")
+	if complete(j, "planned_ready", 3450, true) != 204 || !strings.Contains(review(j).Body.String(), "node_draft") {
+		t.Fatal("verified first deployment")
 	}
+
 	// Even a successful fix and repeated previews must leave Engine untouched.
 	for i := 0; i < 2; i++ {
 		w := review(j)
@@ -132,5 +133,41 @@ func TestLocalRealityCheckedApply(t *testing.T) {
 	j = check()
 	if complete(j, "ready", 3450, true) != 204 || apply(j) != 200 || apply(j) != 409 || count != 1 {
 		t.Fatal("replay", count)
+	}
+}
+
+func TestEachPhysicalNodeRequiresItsOwnLoopbackProof(t *testing.T) {
+	var plan, second realityPlan
+	if err := json.Unmarshal([]byte(realityFixture), &plan); err != nil {
+		t.Fatal(err)
+	}
+	next := strings.NewReplacer("node.example", "second.example", `"node"`, `"second"`, `"outer"`, `"outer2"`, `"inner"`, `"inner2"`).Replace(realityFixture)
+	if err := json.Unmarshal([]byte(next), &second); err != nil {
+		t.Fatal(err)
+	}
+	plan.Issues = append(plan.Issues, second.Issues...)
+	plan.Profiles = append(plan.Profiles, second.Profiles...)
+	plan.Reality.Targets = append(plan.Reality.Targets, second.Reality.Targets...)
+	targets, ok := plan.selections()
+	if !ok || len(targets) != 2 {
+		t.Fatal("missing node-local checks", targets)
+	}
+	state := LocalReality{jobs: map[string]*localJob{}}
+	for i := range targets {
+		s := &targets[i]
+		s.Changed = true
+		state.jobs[s.Node] = &localJob{State: "ready", project: plan.Project, flow: plan.Flow, plan: plan.ID, revision: plan.Revision, node: s.Node, block: s.Block, siteIP: s.SiteIP, Target: s.Target, Changed: true}
+	}
+	for _, tc := range []struct {
+		ids string
+		ok  bool
+	}{{"node,second", true}, {"second,node", true}, {"node", false}, {"node,node", false}, {"node,unknown", false}} {
+		if _, ok := state.proofs(tc.ids, plan, targets); ok != tc.ok {
+			t.Error(tc)
+		}
+	}
+	plan.Issues[1].Code = "warp.config_invalid"
+	if _, ok := plan.selections(); ok {
+		t.Fatal("unrelated failure allowed")
 	}
 }

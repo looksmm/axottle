@@ -23,6 +23,7 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 type block struct {
 	ID   string
 	Data struct {
+		Address  string
 		Assigned []string `json:"assigned_node_ids"`
 		Group    string   `json:"node_group_id"`
 		Advanced struct {
@@ -107,7 +108,11 @@ func endpoints(r *http.Request, read Reader, b block, destination bool) ([]endpo
 					continue
 				}
 				ip, err := netip.ParseAddr(n.IP)
-				if listen != "" && listen != "::" && listen != "0.0.0.0" {
+				if local, parseErr := netip.ParseAddr(listen); parseErr == nil && local.IsLoopback() {
+					// A shared transit accepts connections at its public dial address.
+					// Inventory ownership is checked below, just like a public bind.
+					ip, err = netip.ParseAddr(part.Data.Address)
+				} else if listen != "" && listen != "::" && listen != "0.0.0.0" {
 					ip, err = netip.ParseAddr(listen)
 				}
 				if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {

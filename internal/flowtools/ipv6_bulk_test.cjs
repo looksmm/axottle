@@ -1,7 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
-const lib=vm.createContext({URL,structuredClone});
+const lib=vm.createContext({URL,structuredClone,crypto:require('node:crypto').webcrypto});
 for(const f of ['listeners.js','ipv6.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,f),'utf8'),lib);
 const graphPath='/api/v1/connection-units/f/graph', first='/api/v1/node-groups/a',second='/api/v1/node-groups/b';
 const ip=id=>'2001:db8::'+id;
@@ -149,4 +149,75 @@ test('the switch shows IPv6 enabled only when the dial and listener agree',()=>{
   assert.equal(lib.transitConfiguredV6({...data,address:'node.example'}),false);
   assert.equal(lib.transitConfiguredV6({...data,advanced:{listen:ip(2)}}),false);
   assert.equal(lib.transitConfiguredV6({...data,sockopt:{v6only:false}}),false);
+});
+
+function pairedPools(){
+  const env=setup(),{db,read}=env;
+  const outer=db.get(first),inner=db.get(second);
+  inner.members=[{node_id:'1',enabled:true}];
+  inner.graph.blocks=[block('other','1')];
+  for(const [pool,tag] of [[outer,'one'],[inner,'two']]){
+    const d=pool.graph.blocks[0].data;
+    Object.assign(d,{protocol:'vless',transport:'tcp',security:'reality',flow:'xtls-rprx-vision',
+      reality:{dest:'1.example:443',serverNames:['1.example'],shortIds:[]},role:tag});
+  }
+  const pub=outer.graph.blocks[0].data;
+  Object.assign(pub,{address:ip(1),sockopt:{v6only:true}});pub.advanced.listen=ip(1);
+  for(const [id,address] of [['1','1.1.1.1'],['7','8.8.8.8']])
+    db.get('/api/v1/nodes/'+id+'/network').addresses.push({ip:address,family:'v4',present:true});
+  db.get('/api/v1/flow-tools/transit-dns/1').addresses=['1.1.1.1',ip(1)];
+  async function prepare(side,mode){
+    const c=await lib.inspectTransit('f','edge'+side,read,side==='b'?'b/pool/other':'a/pool/member1',mode);
+    return [c,await lib.validateTransit(c,mode)];
+  }
+  return {...env,prepare};
+}
+test('both pool roles share a physical IPv6 socket, report enabled on either edge, and detach independently',async()=>{
+  for(const detach of ['a','b']){
+    const {db,read,write,writes,prepare}=pairedPools();
+    const [ctx,plan]=await prepare('b','enable');
+    assert.ok(plan.shared);assert.ok(plan.rows.every(r=>!r.issue));
+    await lib.saveTransit(ctx,plan,read,write,()=>{});
+    assert.deepEqual(writes,[second,first]);
+    for(const edge of ['a','b']){
+      const c=await lib.transitTopology('f','edge'+edge,read);
+      const row=c.rows.find(r=>r.id==='1');assert.ok(lib.sharedRoles(row));
+      const [_,again]=await prepare(edge,'enable');assert.ok(again.rows.every(r=>!r.change&&!r.issue));
+    }
+    const before=[first,second].map(path=>db.get(path).graph.blocks[0].data);
+    assert.deepEqual(before.map(d=>d.advanced.listen),[ip(1),'::1']);
+    assert.deepEqual(before.map(d=>d.reality.dest),['[::1]:2053','1.example:443']);
+    assert.ok(before.every(d=>d.address===ip(1)&&d.advanced.port===2053&&d.advanced.sendThrough===ip(7)));
+    assert.notEqual(before[0].reality.shortIds[0],before[1].reality.shortIds[0]);
+    const [undo,undoPlan]=await prepare(detach,'restore');
+    assert.ok(undoPlan.rows.every(r=>!r.issue));
+    await lib.saveTransit(undo,undoPlan,read,write,()=>{});
+    const after=[first,second].map(path=>db.get(path).graph.blocks[0].data);
+    assert.deepEqual(after.map(d=>d.role),['one','two']);assert.ok(after.every(d=>d.reality.dest==='1.example:443'));
+    assert.equal(after[detach==='a'?0:1].advanced.listen,'1.1.1.1');
+    assert.equal(after[detach==='a'?1:0].advanced.listen,ip(1));
+  }
+});
+test('failed paired update rolls back only the confirmed revision',async()=>{
+  const {db,read,write,writes,prepare}=pairedPools(),original=structuredClone(db.get(second).graph);
+  const [ctx,plan]=await prepare('b','enable');
+  await assert.rejects(lib.saveTransit(ctx,plan,read,async(...args)=>{
+    if(args[0]===first)throw Error('offline');await write(...args);
+  },()=>{}),/offline/);
+  assert.deepEqual(writes,[second,second]);assert.deepEqual(db.get(second).graph.blocks,original.blocks);
+});
+test('different services, ambiguous credentials and unpaired local listeners cannot claim a shared port',async()=>{
+  for(const kind of ['different','ids','orphan','third']){
+    const {db,prepare}=pairedPools(),a=db.get(first).graph.blocks[0],b=db.get(second).graph.blocks[0];
+    if(kind==='different')b.data.reality.serverNames=['other.example'];
+    if(kind==='ids'){a.data.reality.shortIds=['aa00'];b.data.reality.shortIds=['aa'];}
+    if(kind==='orphan'){b.data.advanced.listen='::1';b.data.reality.serverNames=['other.example'];}
+    if(kind==='third'){
+      const graph=db.get(graphPath),other=block('third','1');
+      other.data.advanced.listen=ip(1);graph.blocks.push(other);
+    }
+    const [ctx,p]=await prepare('b','enable');
+    assert.ok(p.rows.some(r=>r.issue),kind);
+    await assert.rejects(lib.saveTransit(ctx,p,async()=>{},async()=>assert.fail('write'),()=>{}));
+  }
 });
