@@ -64,6 +64,12 @@ var watchers struct {
 	nodes map[string]*watch
 }
 
+func installInProgress(project, node string) bool {
+	watchers.Lock()
+	defer watchers.Unlock()
+	return watchers.nodes[project+"/"+node] != nil
+}
+
 func FollowInstall(r *http.Request, node string, started time.Time, read, post engineReader, write engineWriter) {
 	project := r.Header.Get("X-Axottle-Project")
 	if !id.MatchString(node) || !id.MatchString(project) {
@@ -107,11 +113,21 @@ func FollowInstall(r *http.Request, node string, started time.Time, read, post e
 				return true
 			}
 		})
-		if verified != "" && ctx.Err() == nil {
+		for verified != "" && ctx.Err() == nil {
 			var s siteDeployment
-			if read(req, "/api/v1/nodes/"+node+"/selfsteal", &s) == 200 && s.Deployment.Node == node && s.Deployment.Metadata.Task == verified && s.Deployment.Enabled {
+			code := read(req, "/api/v1/nodes/"+node+"/selfsteal", &s)
+			if code == 502 || code == 503 || code == 504 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
+			if code == 200 && s.Deployment.Node == node && s.Deployment.Metadata.Task == verified && s.Deployment.Enabled {
 				(publisher{read, write}).start(req, publishKey(req, node, s), s)
 			}
+			return
 		}
 	}()
 }
@@ -123,7 +139,11 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 	retried, verifyScheduled := false, false
 	for sleep(2 * time.Second) {
 		var state watchState
-		if read(r, path+"/selfsteal", &state) != 200 {
+		code := read(r, path+"/selfsteal", &state)
+		if code == 502 || code == 503 || code == 504 {
+			continue
+		}
+		if code != 200 {
 			return ""
 		}
 		d := state.Deployment
@@ -166,7 +186,11 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 			continue
 		}
 		var task installFailure
-		if read(r, path+"/agent/tasks/"+m.Task, &task) != 200 || task.ID != m.Task || task.Node != node || task.Kind != "decoy.install" || task.Status != m.Status || task.Payload.Deployment != d.ID {
+		code = read(r, path+"/agent/tasks/"+m.Task, &task)
+		if code == 502 || code == 503 || code == 504 {
+			continue
+		}
+		if code != 200 || task.ID != m.Task || task.Node != node || task.Kind != "decoy.install" || task.Status != m.Status || task.Payload.Deployment != d.ID {
 			return ""
 		}
 		if m.Status == success {
@@ -186,7 +210,7 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 		}
 		// A timeout or ambiguous write never triggers another install.
 		retryAt := time.Now()
-		code := post(r, path+"/selfsteal/deploy", nil)
+		code = post(r, path+"/selfsteal/deploy", nil)
 		if code < 200 || code >= 300 {
 			return ""
 		}
