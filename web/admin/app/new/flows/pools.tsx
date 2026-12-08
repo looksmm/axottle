@@ -2,8 +2,16 @@
 import { useState } from "react";
 import { Button } from "@/components/new/button";
 import { request } from "@/lib/api";
-import { useText } from "@/lib/state";
+import { useSession, useText } from "@/lib/state";
 
+type Stage = {
+  state: "prepared" | "publishing" | "saved";
+  profile_name: string;
+  ipv6: string;
+  template_node: string;
+  entry_outbounds: number;
+};
+type Node = { id: string; name: string; domain: string; ipv6: string[]; stage?: Stage };
 type Member = { tag: string; address: string; port: number };
 type Pool = {
   block_id: string;
@@ -13,7 +21,7 @@ type Pool = {
   members: Member[];
   choices: (Member & { published: boolean; selected: boolean })[];
   labels: Record<string, string>;
-  unprepared: { name: string; domain: string }[];
+  unprepared: Node[];
   missing?: number;
 };
 type Inventory = {
@@ -181,13 +189,13 @@ export function FlowPools({
                 );
               })}
               {!!b.unprepared.length && (
-                <p className="mt-1 text-xs text-[var(--axo-text-muted)]">
-                  {t(
-                    "В группе из копии, без совпадающего выхода в профиле",
-                    "In restored group without a matching profile outbound",
-                  )}{" "}
-                  · {b.unprepared.map((n) => n.name).join(", ")}
-                </p>
+                <div className="mt-2 border-t border-[var(--axo-border)]">
+                  {b.unprepared.map((node) => <TransitRow key={node.id} node={node} block={b.block_id}
+                    path={path} project={project} inventory={inventory} editable={editable}
+                    onStage={(stage) => setInventory(old => old && ({...old, branches: old.branches.map(branch => ({
+                      ...branch, unprepared: branch.unprepared.map(n => n.id === node.id ? {...n, stage} : n)
+                    }))}))} />)}
+                </div>
               )}
               {!!b.missing && (
                 <p role="status" className="mt-1 text-sm">
@@ -218,4 +226,48 @@ export function FlowPools({
       )}
     </details>
   );
+}
+
+function TransitRow({node,block,project,path,inventory,editable,onStage}:{
+  node: Node; block:string; project:string; path:string; inventory: Inventory;
+  editable:boolean; onStage:(stage:Stage)=>void;
+}){
+ const t=useText(), {can}=useSession();
+ const [chosen,setChosen]=useState(node.stage?.ipv6 ?? (node.ipv6.length===1 ? node.ipv6[0] : ""));
+ const [busy,setBusy]=useState(false),[error,setError]=useState("");
+ const stage=node.stage;
+ const action=stage?.state==="prepared" && can("remnawave.manage") ? "save" : "prepare";
+ async function run(){
+   if(!chosen || busy)return;
+   setBusy(true);setError("");
+   try{
+    const reply=await request<Stage>(path+"/transit",{project,method:"POST",body:{
+     profile_id:inventory.profile_id,host_uuid:inventory.host_uuid,profile_sha256:inventory.profile_sha256,
+     node_id:node.id,block_id:block,ipv6:chosen,action
+    }});
+    onStage(reply);
+   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
+ }
+ return <div className="py-2 text-sm">
+  <div className="flex flex-wrap items-center justify-between gap-2">
+   <span>{node.name} <span className="text-[var(--axo-text-muted)]">{node.domain}</span></span>
+   {editable && <div className="flex items-center gap-2">
+   {!stage && node.ipv6.length>1 && <select aria-label={t("IPv6 ноды","Node IPv6")} value={chosen}
+     onChange={e=>setChosen(e.target.value)}><option value="">{t("Выберите IPv6","Select IPv6")}</option>
+     {node.ipv6.map(ip=><option key={ip}>{ip}</option>)}</select>}
+   {stage?.state!=="saved" && (action!=="prepare" || stage?.state!=="prepared") &&
+    <Button size="sm" type="button" variant="outline" loading={busy} disabled={!chosen || busy} onClick={()=>void run()}>
+      {action==="save" ? t("Сохранить отдельный профиль","Save standalone profile") : stage?.state==="publishing" ?
+       t("Проверить сохранение","Check save status") : t("Подготовить ноду","Prepare node")}
+    </Button>}</div>}
+  </div>
+  {stage && <p role="status" className="mt-1 text-xs text-[var(--axo-text-muted)]">
+   {stage.state==="saved" ? t("Сохранён отдельно","Saved separately") : stage.state==="publishing" ?
+    t("Ожидает подтверждения","Awaiting confirmation") : t("Черновик готов","Draft ready")} · {stage.profile_name}
+    {" · ["+stage.ipv6+"]:2053 · "}{t("Образец","Template")} {stage.template_node}
+    {" · "}{t("Выходов на входной ноде","Entry outbounds")} {stage.entry_outbounds}
+  </p>}
+  {!node.ipv6.length && <p className="text-xs">{t("В инвентаре нет публичного IPv6 интерфейса","No public interface IPv6 in the inventory")}</p>}
+  {error && <p role="alert" className="mt-1 text-xs">{error}</p>}
+ </div>
 }

@@ -3,8 +3,10 @@ package coreapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/looksmm/axottle/internal/auth"
@@ -13,13 +15,19 @@ import (
 )
 
 type catalogNode struct {
-	Name   string `json:"name"`
-	Domain string `json:"domain"`
+	Stage   *transitSummary `json:"stage,omitempty"`
+	ID      string          `json:"id"`
+	Remote  string          `json:"-"`
+	Address string          `json:"-"`
+	IPv6    []string        `json:"ipv6"`
+	Name    string          `json:"name"`
+	Domain  string          `json:"domain"`
 }
 type poolDisplay struct {
 	bridgecompile.Branch
-	Labels     map[string]string `json:"labels"`
-	Unprepared []catalogNode     `json:"unprepared"`
+	Sources    map[string]catalogNode `json:"-"`
+	Labels     map[string]string      `json:"labels"`
+	Unprepared []catalogNode          `json:"unprepared"`
 }
 
 // Legacy inventory is read only from a separately restored project database.
@@ -27,12 +35,12 @@ type poolDisplay struct {
 func (s *Server) describePools(ctx context.Context, project string, branches []bridgecompile.Branch) ([]poolDisplay, error) {
 	out := make([]poolDisplay, len(branches))
 	for i, b := range branches {
-		out[i] = poolDisplay{Branch: b, Labels: map[string]string{}, Unprepared: []catalogNode{}}
+		out[i] = poolDisplay{Branch: b, Sources: map[string]catalogNode{}, Labels: map[string]string{}, Unprepared: []catalogNode{}}
 	}
 	if !s.restoredInventory || !auth.AdminFromContext(ctx).Can(auth.PermNodesView) {
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT g.id,g.name,n.name,COALESCE(n.domain,''),COALESCE(n.ip,'')
+	rows, err := s.db.QueryContext(ctx, `SELECT g.id,g.name,n.name,COALESCE(n.domain,''),COALESCE(n.ip,''),COALESCE(n.id,''),COALESCE(n.remnawave_node_id,''), to_json(ARRAY(SELECT DISTINCT x.ip FROM node_ips x WHERE x.node_id=n.id AND x.family='v6' AND x.present AND NOT x.standby ORDER BY x.ip))
  FROM node_groups g LEFT JOIN (node_group_members m JOIN nodes n ON n.id=m.node_id AND n.remnawave_deleted_at IS NULL)
  ON m.group_id=g.id AND n.project_id=g.project_id AND m.enabled AND NOT m.drained WHERE g.project_id=$1 ORDER BY g.id,n.name,n.id`, project)
 	if err != nil {
@@ -42,8 +50,22 @@ func (s *Server) describePools(ctx context.Context, project string, branches []b
 	for rows.Next() {
 		var group, name, domain, ip string
 		var node sql.NullString
-		if err := rows.Scan(&group, &name, &node, &domain, &ip); err != nil {
+		var record catalogNode
+		var addresses []byte
+		if err := rows.Scan(&group, &name, &node, &domain, &ip, &record.ID, &record.Remote, &addresses); err != nil {
 			return nil, err
+		}
+		record.Name, record.Domain, record.Address = node.String, strings.ToLower(strings.TrimSuffix(domain, ".")), ip
+		var ips []string
+		if err := json.Unmarshal(addresses, &ips); err != nil {
+			return nil, err
+		}
+		record.IPv6 = []string{}
+		for _, ip := range ips {
+			a, err := netip.ParseAddr(ip)
+			if err == nil && netip.MustParsePrefix("2000::/3").Contains(a) && a.Zone() == "" {
+				record.IPv6 = append(record.IPv6, a.String())
+			}
 		}
 		for i := range out {
 			b := &out[i]
@@ -60,14 +82,16 @@ func (s *Server) describePools(ctx context.Context, project string, branches []b
 					// Only endpoints from the live profile are selectable. Labels are informational.
 					if _, ok := b.Labels[m.Tag]; ok {
 						b.Labels[m.Tag] = ""
+						delete(b.Sources, m.Tag)
 					} else {
 						b.Labels[m.Tag] = node.String
+						b.Sources[m.Tag] = record
 					}
 					matched = true
 				}
 			}
 			if !matched {
-				b.Unprepared = append(b.Unprepared, catalogNode{Name: node.String, Domain: domain})
+				b.Unprepared = append(b.Unprepared, record)
 			}
 		}
 	}
@@ -156,5 +180,37 @@ func (s *Server) poolMembers(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, "Не удалось получить состав групп")
 		return
 	}
+	if err = s.poolStageSummaries(ctx, flow, origin, host, profile.ID, branches); err != nil {
+		failure(w, 503, "Не удалось прочитать подготовленные профили")
+		return
+	}
 	respond(w, 200, map[string]any{"profile_id": profile.ID, "host_uuid": host, "profile_sha256": digest, "branches": branches})
+}
+
+func (s *Server) poolStageSummaries(ctx context.Context, flow, origin, host, entry string, branches []poolDisplay) error {
+	rows, err := s.db.QueryContext(ctx, "SELECT node_id,state,summary FROM fork_transit_drafts WHERE flow_id=$1 AND origin=$2 AND host=$3 AND entry=$4", flow, origin, host, entry)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	stages := map[string]*transitSummary{}
+	for rows.Next() {
+		var id, state string
+		var raw []byte
+		var summary transitSummary
+		if err := rows.Scan(&id, &state, &raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &summary); err != nil {
+			return err
+		}
+		summary.State = state
+		stages[id] = &summary
+	}
+	for _, b := range branches {
+		for i, n := range b.Unprepared {
+			b.Unprepared[i].Stage = stages[n.ID]
+		}
+	}
+	return rows.Err()
 }

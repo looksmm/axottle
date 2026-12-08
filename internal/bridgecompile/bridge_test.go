@@ -81,6 +81,22 @@ func TestPreparedTransitIdentities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		adopted, err := PrepareBoundTransit(spec, d.Profile)
+		if err != nil || string(encode(t, adopted)) != string(encode(t, d)) {
+			t.Fatalf("reuse did not preserve the paired identities: %v", err)
+		}
+		candidate, err := TransitEntryCandidate(spec.Entry, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := TransitEntryCandidate(candidate, d); err == nil {
+			t.Fatal("accepted duplicate staged tags")
+		}
+		foreign, _ := parse(d.Profile)
+		foreign["unexpected"] = true
+		if _, err := PrepareBoundTransit(spec, encode(t, foreign)); err == nil {
+			t.Fatal("adopted a different profile")
+		}
 		cfg, _ := parse(d.Profile)
 		ins := array(cfg, "inbounds")
 		if len(ins) != 2 || len(d.Outbounds) != 2 || len(d.Replacements) != 2 {

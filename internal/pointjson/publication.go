@@ -38,22 +38,12 @@ func ProfileConsumers(ctx context.Context, origin, token, id string) (Consumers,
 			c.Hosts = append(c.Hosts, h.ID)
 		}
 	}
-	var res struct {
-		Nodes []struct {
-			ID      string `json:"uuid"`
-			Profile struct {
-				Active string `json:"activeConfigProfileUuid"`
-			} `json:"configProfile"`
-		}
-	}
-	if err = (upstream{origin, token}).call(ctx, "GET", "/nodes", nil, &res); err != nil {
+	nodes, err := TransitNodes(ctx, origin, token)
+	if err != nil {
 		return c, err
 	}
-	if res.Nodes == nil {
-		return c, errors.New("unknown Remnawave node inventory")
-	}
-	for _, n := range res.Nodes {
-		if n.Profile.Active == id {
+	for _, n := range nodes {
+		if n.Profile.ID == id {
 			c.Nodes = append(c.Nodes, n.ID)
 		}
 	}

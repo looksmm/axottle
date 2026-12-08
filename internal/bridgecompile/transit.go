@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -33,6 +34,12 @@ var slug = regexp.MustCompile(`^[a-zA-Z0-9-]{8,64}$`)
 var domainName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func PrepareTransit(spec TransitSpec) (TransitDraft, error) {
+	return PrepareBoundTransit(spec, nil)
+}
+
+// Reconstruct the entry counterparts of a previously staged profile. Only the
+// per-listener keys and short IDs may differ from a fresh projection.
+func PrepareBoundTransit(spec TransitSpec, existing json.RawMessage) (TransitDraft, error) {
 	result := TransitDraft{Replacements: map[string]string{}}
 	addr, err := netip.ParseAddr(spec.IPv6)
 	if err != nil || !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.Zone() != "" || addr.Is4In6() || !slug.MatchString(spec.NodeID) || !domainName.MatchString(spec.Domain) || !domainName.MatchString(spec.TemplateDomain) || spec.Domain == spec.TemplateDomain {
@@ -46,6 +53,15 @@ func PrepareTransit(spec TransitSpec) (TransitDraft, error) {
 	if err != nil {
 		return result, err
 	}
+	var oldProfile object
+	if existing != nil {
+		oldProfile, err = parse(existing)
+		if err != nil {
+			return result, err
+		}
+	}
+	seenKeys := map[string]bool{}
+	seenShortIDs := map[string]bool{}
 	rename := map[string]string{}
 	removed := map[string]bool{}
 	roles := map[string]bool{}
@@ -115,20 +131,59 @@ func PrepareTransit(spec TransitSpec) (TransitDraft, error) {
 		if member == nil {
 			return result, errors.New("no published outbound matches the template listener key")
 		}
-		fresh, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return result, err
+		newTag := "stage-" + spec.NodeID + "-" + role
+		var fresh *ecdh.PrivateKey
+		var id string
+		if oldProfile != nil {
+			prior, err := named(array(oldProfile, "inbounds"), "tag", newTag, false)
+			if err != nil {
+				return result, errors.New("у существующего профиля другие входы")
+			}
+			identity := obj(obj(prior, "streamSettings"), "realitySettings")
+			raw, err := base64.RawURLEncoding.DecodeString(str(identity, "privateKey"))
+			if err != nil {
+				return result, errors.New("некорректный ключ существующего профиля")
+			}
+			fresh, err = ecdh.X25519().NewPrivateKey(raw)
+			if err != nil {
+				return result, errors.New("некорректный ключ существующего профиля")
+			}
+			ids := array(identity, "shortIds")
+			if len(ids) == 1 {
+				id, _ = ids[0].(string)
+			}
+			if rawID, err := hex.DecodeString(id); err != nil || len(rawID) != 8 {
+				return result, errors.New("некорректный short ID существующего профиля")
+			}
+		} else {
+			fresh, err = ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				return result, err
+			}
+			var short [8]byte
+			if _, err = rand.Read(short[:]); err != nil {
+				return result, err
+			}
+			id = hex.EncodeToString(short[:])
 		}
-		var short [8]byte
-		if _, err = rand.Read(short[:]); err != nil {
-			return result, err
+		priv := base64.RawURLEncoding.EncodeToString(fresh.Bytes())
+		pub := base64.RawURLEncoding.EncodeToString(fresh.PublicKey().Bytes())
+		if seenKeys[pub] || seenShortIDs[id] {
+			return result, errors.New("идентификаторы двух входов должны быть разными")
 		}
-		id := hex.EncodeToString(short[:])
-		reality["privateKey"] = base64.RawURLEncoding.EncodeToString(fresh.Bytes())
+		for _, source := range array(entry, "outbounds") {
+			o, _ := source.(object)
+			r := obj(obj(o, "streamSettings"), "realitySettings")
+			if str(r, "password") == pub || str(r, "publicKey") == pub {
+				return result, errors.New("ключ новой ноды уже используется входным профилем")
+			}
+		}
+		seenKeys[pub] = true
+		seenShortIDs[id] = true
+		reality["privateKey"] = priv
 		reality["shortIds"] = []string{id}
 		reality["serverNames"] = []string{spec.Domain}
 		in["listen"] = listen
-		newTag := "stage-" + spec.NodeID + "-" + role
 		in["tag"] = newTag
 		rename[old] = newTag
 		newIn = append(newIn, in)
@@ -150,7 +205,6 @@ func PrepareTransit(spec TransitSpec) (TransitDraft, error) {
 		to["address"] = spec.Domain
 		streamOut := obj(clone, "streamSettings")
 		rOut := obj(streamOut, "realitySettings")
-		pub := base64.RawURLEncoding.EncodeToString(fresh.PublicKey().Bytes())
 		rOut["serverName"] = spec.Domain
 		rOut["shortId"] = id
 		rOut["password"] = pub
@@ -209,5 +263,45 @@ func PrepareTransit(spec TransitSpec) (TransitDraft, error) {
 	}
 	routing["rules"] = rules
 	result.Profile, err = json.Marshal(transit)
+	if err == nil && existing != nil {
+		normalized, parseErr := parse(result.Profile)
+		if parseErr != nil || !reflect.DeepEqual(oldProfile, normalized) {
+			return TransitDraft{}, errors.New("существующий профиль отличается от конфигурации для этой ноды")
+		}
+	}
 	return result, err
+}
+
+// Append the authenticated counterparts to an entry candidate without enabling them.
+// A prefix collision could silently activate a new relay in an existing Xray selector.
+func TransitEntryCandidate(entry json.RawMessage, d TransitDraft) (json.RawMessage, error) {
+	cfg, err := parse(entry)
+	if err != nil {
+		return nil, err
+	}
+	outs := array(cfg, "outbounds")
+	for _, member := range d.Outbounds {
+		tag := str(member, "tag")
+		if tag == "" {
+			return nil, errors.New("выход без тега")
+		}
+		for _, x := range outs {
+			o, _ := x.(object)
+			other := str(o, "tag")
+			if other != "" && (strings.HasPrefix(tag, other) || strings.HasPrefix(other, tag)) {
+				return nil, errors.New("тег подготовленного выхода пересекается с существующим")
+			}
+		}
+		for _, v := range array(obj(cfg, "routing"), "balancers") {
+			b, _ := v.(object)
+			for _, v := range array(b, "selector") {
+				if prefix, ok := v.(string); ok && strings.HasPrefix(tag, prefix) {
+					return nil, errors.New("новый выход уже подходит под действующий балансировщик")
+				}
+			}
+		}
+		outs = append(outs, member)
+	}
+	cfg["outbounds"] = outs
+	return json.Marshal(cfg)
 }
