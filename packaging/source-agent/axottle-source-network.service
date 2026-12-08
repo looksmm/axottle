@@ -4,6 +4,9 @@ After=local-fs.target
 [Service]
 Type=oneshot
 Group=axottle-source-agent
+# UFW takes the host lock even for status. Keep it shared with real writers.
+ExecStartPre=+/usr/bin/systemd-tmpfiles --create /usr/local/lib/axottle-source/current/systemd/network-locks.conf
+ReadWritePaths=-/run/ufw.lock -/run/xtables.lock
 ExecStart=/usr/local/lib/axottle-source/current/axottle-agent collect-network
 RuntimeDirectory=axottle-source-network
 RuntimeDirectoryMode=0750

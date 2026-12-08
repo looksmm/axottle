@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/looksmm/axottle/internal/version"
+)
+
+var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+// A dedicated canary identity exercises the stable Engine's native queue.
+// The production agent state cannot be supplied here: it has no canary marker.
+func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) error {
+	var reg struct {
+		Purpose string `json:"purpose"`
+		Panel   string `json:"panel"`
+		Token   string `json:"token"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, 4097))
+	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &reg) != nil || reg.Purpose != "isolated-queue-check" ||
+		!strings.HasPrefix(reg.Token, "axa_") || len(reg.Token) < 32 || len(reg.Token) > 256 || strings.ContainsAny(reg.Token, "\r\n\t ") {
+		return errors.New("expected a dedicated native queue check registration on stdin")
+	}
+	origin, err := panelOrigin(reg.Panel)
+	if err != nil {
+		return err
+	}
+	httpClient := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if !continuous {
+		return nativeQueueOnce(ctx, httpClient, origin, reg.Token)
+	}
+	return serveNativeQueue(ctx, httpClient, origin, reg.Token)
+
+}
+
+func nativeRequest(ctx context.Context, c *http.Client, origin, key, method, path string, body any) (*http.Response, error) {
+	var input io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		input = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, origin+path, input)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return c.Do(req)
+}
+
+func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string) error {
+	host, err := os.Hostname()
+	if err != nil {
+		return err
+	}
+	heartbeat := map[string]string{"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok"}
+	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/heartbeat", heartbeat)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		return fmt.Errorf("native heartbeat returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+func pollNativeTask(ctx context.Context, c *http.Client, origin, key string) (*productionTask, error) {
+	res, err := nativeRequest(ctx, c, origin, key, "GET", "/agent/v1/tasks/poll?wait=25", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 204 {
+		return nil, nil
+	}
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("native poll returned HTTP %d", res.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+	if err != nil {
+		return nil, err
+	}
+	var task productionTask
+	if len(raw) > 65536 || json.Unmarshal(raw, &task) != nil || !nativeTaskID.MatchString(task.ID) || len(task.Payload) == 0 {
+		return nil, errors.New("invalid native queue response")
+	}
+	return &task, nil
+}
+
+func submitNativeResult(ctx context.Context, c *http.Client, origin, key, id string, result productionResult) error {
+	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/tasks/"+id+"/result", result)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 && res.StatusCode != 204 {
+		return fmt.Errorf("native task result returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string) error {
+	if err := nativeHeartbeat(ctx, c, origin, key); err != nil {
+		return err
+	}
+	task, err := pollNativeTask(ctx, c, origin, key)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return errors.New("no native task was available for verification")
+	}
+	result := executeProductionTask(ctx, *task)
+	if err := submitNativeResult(ctx, c, origin, key, task.ID, result); err != nil {
+		return err
+	}
+	if result.Status != "succeeded" {
+		return fmt.Errorf("native task failed: %s", result.Error)
+	}
+	return nil
+}
+
+// The native canary only handles read-only operations. A process restart can
+// replay a read after its lease expires. During a network outage retain the
+// observed result and send it before acquiring another lease.
+func serveNativeQueue(ctx context.Context, c *http.Client, origin, key string) error {
+	lastHeartbeat := time.Time{}
+	var task *productionTask
+	var result productionResult
+	backoff := time.Second
+	for ctx.Err() == nil {
+		var err error
+		if time.Since(lastHeartbeat) >= 25*time.Second {
+			err = nativeHeartbeat(ctx, c, origin, key)
+			if err == nil {
+				lastHeartbeat = time.Now()
+			}
+		}
+		if err == nil && task == nil {
+			task, err = pollNativeTask(ctx, c, origin, key)
+			if err == nil && task != nil {
+				result = executeProductionTask(ctx, *task)
+			}
+		}
+		if err == nil && task != nil {
+			err = submitNativeResult(ctx, c, origin, key, task.ID, result)
+			if err == nil {
+				task = nil
+			}
+		}
+		delay := time.Second
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			log.Printf("native agent: %v", err)
+			delay = backoff
+			backoff = min(2*backoff, 30*time.Second)
+		} else {
+			backoff = time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+	return nil
+}

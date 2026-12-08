@@ -170,6 +170,12 @@ func verifyIdentity(ctx context.Context, s state) error {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) == 1 && (args[0] == "check-native-queue" || args[0] == "serve-native-canary") {
+		return checkNativeQueue(ctx, os.Stdin, args[0] == "serve-native-canary")
+	}
+	if len(args) == 1 && args[0] == "inspect-production-task" {
+		return replayProductionTask(ctx, os.Stdin, os.Stdout)
+	}
 	if len(args) == 1 && args[0] == "version" {
 		fmt.Println(version.Current())
 		return nil

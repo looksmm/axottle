@@ -12,6 +12,7 @@ base=/usr/local/lib/axottle-source
 state=/var/lib/axottle-source-agent
 user=axottle-source-agent
 units=(axottle-source-agent.service axottle-source-health.service axottle-source-health.timer axottle-source-network.service axottle-source-update.service axottle-source-update.timer)
+unit_files=("${units[@]}" network-locks.conf)
 exec 9>/run/lock/axottle-source-install.lock
 flock -n 9 || { echo 'Another source-agent installation is in progress' >&2; exit 1; }
 version=$(python3 - "$bundle" "$panel" <<'PY'
@@ -61,12 +62,12 @@ if [[ ! -d $dst ]]; then
     install -d -m 0755 "$tmp/build/systemd"
     install -m 0644 "$bundle/update.py" "$bundle/release.pub" "$tmp/build/"
     install -m 0755 "$bundle/axottle-agent" "$bundle/xray" "$tmp/build/"
-    for unit in "${units[@]}"; do install -m 0644 "$bundle/systemd/$unit" "$tmp/build/systemd/$unit"; done
+    for unit in "${unit_files[@]}"; do install -m 0644 "$bundle/systemd/$unit" "$tmp/build/systemd/$unit"; done
     chmod 0755 "$tmp/build"
     mv -T "$tmp/build" "$dst"
 else
     for f in axottle-agent xray update.py release.pub; do cmp -s "$bundle/$f" "$dst/$f" || { echo "Installed release differs: $f" >&2; exit 1; }; done
-    for unit in "${units[@]}"; do cmp -s "$bundle/systemd/$unit" "$dst/systemd/$unit" || exit 1; done
+    for unit in "${unit_files[@]}"; do cmp -s "$bundle/systemd/$unit" "$dst/systemd/$unit" || exit 1; done
 fi
 # Probe with the existing credential on upgrades. Only enroll if a credential has not yet been accepted.
 if ! runuser -u "$user" -- "$dst/axottle-agent" ping --panel "$panel" --state "$state/agent.json" </dev/null >/dev/null 2>&1; then
