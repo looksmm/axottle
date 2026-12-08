@@ -89,7 +89,12 @@ func (s *Service) Serve(w http.ResponseWriter, r *http.Request, project, flow, i
 		sendError(err)
 		return
 	}
-	ed, err := view(ctx, p, v, r.URL.Query().Get("template"))
+	var ed editor
+	if r.URL.Query().Get("summary") == "1" {
+		ed, err = summary(ctx, p, v)
+	} else {
+		ed, err = view(ctx, p, v, r.URL.Query().Get("template"))
+	}
 	if err != nil {
 		sendError(err)
 		return

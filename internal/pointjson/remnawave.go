@@ -27,6 +27,14 @@ func fail(code int, msg string) error { return problem{code, msg} }
 
 type upstream struct{ base, token string }
 
+// The response is decoded before its bounded input buffer goes out of scope.
+type responseField []byte
+
+func (f *responseField) UnmarshalJSON(data []byte) error {
+	*f = data
+	return nil
+}
+
 var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func (a upstream) call(ctx context.Context, method, path string, payload, result any) error {
@@ -61,17 +69,29 @@ func (a upstream) call(ctx context.Context, method, path string, payload, result
 		return nil
 	}
 	const max = 16 << 20
-	raw, err := io.ReadAll(io.LimitReader(res.Body, max+1))
-	if err != nil || len(raw) > max {
+	if res.ContentLength > max {
 		return fail(502, "Не удалось прочитать ответ Remnawave.")
 	}
-	var env struct{ Response json.RawMessage }
-	if json.Unmarshal(raw, &env) != nil || len(env.Response) == 0 || json.Unmarshal(env.Response, result) != nil {
+	var buf bytes.Buffer
+	if res.ContentLength > 0 {
+		buf.Grow(int(res.ContentLength) + bytes.MinRead)
+	}
+	n, err := buf.ReadFrom(io.LimitReader(res.Body, max+1))
+	if err != nil || n > max {
+		return fail(502, "Не удалось прочитать ответ Remnawave.")
+	}
+	var env struct{ Response responseField }
+	if json.Unmarshal(buf.Bytes(), &env) != nil || len(env.Response) == 0 || json.Unmarshal(env.Response, result) != nil {
 		return fail(502, "Неизвестный формат ответа Remnawave.")
 	}
 	return nil
 }
 
+type templateLabel struct {
+	ID   string `json:"uuid"`
+	Name string `json:"name"`
+	Type string `json:"templateType"`
+}
 type template struct {
 	ID       string          `json:"uuid"`
 	Name     string          `json:"name"`
@@ -86,7 +106,7 @@ type host struct {
 }
 
 func (a upstream) templates(ctx context.Context) ([]template, error) {
-	var r struct{ Templates []template }
+	var r struct{ Templates []templateLabel }
 	err := a.call(ctx, "GET", "/subscription-templates", nil, &r)
 	if err != nil {
 		return nil, err
@@ -94,8 +114,7 @@ func (a upstream) templates(ctx context.Context) ([]template, error) {
 	var out []template
 	for _, t := range r.Templates {
 		if t.Type == "XRAY_JSON" && uuid.MatchString(t.ID) {
-			t.Document = nil
-			out = append(out, t)
+			out = append(out, template{ID: t.ID, Name: t.Name, Type: t.Type})
 		}
 	}
 	if len(out) == 0 {

@@ -98,7 +98,7 @@ async function pointEditor(box,flow){
   const guarded=fn=>async()=>{if(busy)return;try{await fn();}catch(e){if(live())say(e.message,true);}};
   const okayToLeave=()=>!dirty||window.confirm('Сбросить несохранённые изменения Xray JSON?');
   const current=n=>live()&&gen===n;
-  const name=id=>(id&&id===ed?.owned)?'Свой шаблон':ed?.templates.find(t=>t.uuid===id)?.name;
+  const name=id=>(id&&id===ed?.owned)?'Свой шаблон':ed?.templates?.find(t=>t.uuid===id)?.name;
   function setDirty(){dirty=true;say('Есть несохранённые изменения.');}
   function parseRaw(){
     if(mode!=='json')return;
@@ -110,13 +110,13 @@ async function pointEditor(box,flow){
     try{const next=structuredClone(doc);fn(next);doc=next;raw=JSON.stringify(doc,null,2);setDirty();draw();}
     catch(e){say(e.message,true);}
   }
-  async function load(id,source=''){
+  async function load(id,source='',detailed=open){
     const n=++gen;busy=true;panel.inert=true;controls.inert=true;
     try{
-      const data=await xjApi(flow+'/'+encodeURIComponent(id)+(source?'?template='+encodeURIComponent(source):''));
+      const data=await xjApi(flow+'/'+encodeURIComponent(id)+(source?'?template='+encodeURIComponent(source):(detailed?'':'?summary=1')));
       if(!current(n))return;
       if(id!==point){hosts=null;groups=[];choicesRequest=null;}
-      point=id;ed=data;doc=structuredClone(ed.document);raw=JSON.stringify(doc,null,2);dirty=false;editing=-1;
+      point=id;ed=data;doc=data.document||null;raw=doc?JSON.stringify(doc,null,2):'';dirty=false;editing=-1;
       say(ed.issue||'');draw();
     }finally{if(current(n)){busy=false;panel.inert=false;controls.inert=false;}}
   }
@@ -144,7 +144,7 @@ async function pointEditor(box,flow){
     if(points.length>1){
       const ps=xjSelect(controls,'Точка',points.map(p=>[p.id,p.name]));ps.value=point;ps.onchange=guarded(async()=>{if(!okayToLeave()){ps.value=point;return;}try{await load(ps.value);}catch(e){ps.value=point;throw e;}});
     }
-    const toggle=xjButton(controls,open?'Свернуть':'Настроить',()=>{open=!open;draw();});toggle.setAttribute('aria-expanded',String(open));
+    const toggle=xjButton(controls,open?'Свернуть':'Настроить',guarded(async()=>{if(!open&&!doc)await load(point,'',true);if(live()){open=!open;draw();}}));toggle.setAttribute('aria-expanded',String(open));
     if(!open)return;
     const chooser=element('div','','xj-row');
     const select=xjSelect(xjField(chooser,'Шаблон точки'),'Шаблон точки',ed.templates.map(t=>[t.uuid,name(t.uuid)]));select.value=ed.source;
