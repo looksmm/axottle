@@ -68,6 +68,11 @@ function ProjectNodes({ project }: { project: string }) {
     runner_error: t("Процесс проверки завершился с ошибкой", "Check process failed"),
     timeout: t("Проверка превысила 15 секунд", "Check exceeded 15 seconds"),
   };
+  async function inviteNode(n:Node) {
+    setBusy(true);setError("");setInvite(null);
+    try { setInvite(await request<Invitation>(path+"/"+encodeURIComponent(n.id)+"/invitation",{project,method:"POST"}));await refresh(); }
+    catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
+  }
   async function revoke(n: Node) {
     if (busy || !window.confirm(t("Удалить ноду и отозвать доступ агента?", "Remove this node and revoke its agent credential?"))) return;
     setBusy(true); setError("");
@@ -75,7 +80,7 @@ function ProjectNodes({ project }: { project: string }) {
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   }
-  const status: Record<string, string> = { online: t("На связи", "Online"), offline: t("Нет связи", "Offline"), pending: t("Ожидает агента", "Awaiting agent"), expired: t("Токен истёк", "Invitation expired") };
+  const status: Record<string, string> = { imported: t("Ожидает подключения","Ready to enroll"), online: t("На связи", "Online"), offline: t("Нет связи", "Offline"), pending: t("Ожидает агента", "Awaiting agent"), expired: t("Токен истёк", "Invitation expired") };
   return <>
     <PageHeader title={t("Ноды", "Nodes")} />
     {error && <p role="alert">{error}</p>}
@@ -86,6 +91,7 @@ function ProjectNodes({ project }: { project: string }) {
         </FormField>
         <Button type="submit" disabled={busy || !name.trim()}>{t("Добавить ноду", "Add node")}</Button>
       </form>
+    </Card>}
       {invite && <div className="mt-4 space-y-2" role="status">
         <FormField label={t("Одноразовый токен", "Single-use token")} htmlFor="agent-invitation">
           <Input id="agent-invitation" readOnly value={invite.enrollment_token} onFocus={e => e.currentTarget.select()} autoComplete="off" />
@@ -93,7 +99,6 @@ function ProjectNodes({ project }: { project: string }) {
         <small>{t("Действует до", "Valid until")} {new Date(invite.expires_at).toLocaleTimeString()}</small>
         <Button type="button" onClick={() => setInvite(null)}>{t("Скрыть", "Hide")}</Button>
       </div>}
-    </Card>}
     <Card className="space-y-3 p-4">
       {nodes === null ? t("Загрузка…", "Loading…") : nodes.length === 0 ? t("В проекте пока нет нод", "No nodes in this project yet") :
         nodes.map(n => <div key={n.id} className="flex flex-wrap items-center justify-between gap-3">
@@ -107,6 +112,7 @@ function ProjectNodes({ project }: { project: string }) {
             </div>}
           </div>
           <div className="flex items-center gap-2">
+          {session.can("nodes.operate") && ["imported","expired"].includes(n.status) && <Button disabled={busy} onClick={()=>void inviteNode(n)}>{t("Подключить агента","Enroll agent")}</Button>}
           {session.can("nodes.operate") && n.can_check_xray && <Button disabled={busy || (!!n.xray_check && n.xray_check.state !== "done")}
             onClick={() => void check(n)}>{t("Проверить Xray", "Check Xray")}</Button>}
           {session.can("nodes.delete") && <Button disabled={busy} onClick={() => void revoke(n)}>{t("Удалить", "Remove")}</Button>}

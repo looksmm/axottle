@@ -220,6 +220,14 @@ export function BridgeCheck({
         )}
       </div>
       {error && <p role="alert">{error}</p>}
+      {host &&
+        session.can("connection_units.apply") &&
+        session.can("connection_units.edit") && (
+          <Publication
+            project={project}
+            path={path.replace(/\/bridge$/, "/publication")}
+          />
+        )}
       {report && (
         <div role="status" className="text-sm">
           <strong>
@@ -248,6 +256,129 @@ export function BridgeCheck({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+type PublicationState = {
+  id: string;
+  state: string;
+  hosts: number;
+  nodes: number;
+};
+function Publication({ path, project }: { path: string; project: string }) {
+  const t = useText();
+  const [plan, setPlan] = useState<PublicationState | null>(null),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  useEffect(() => {
+    const c = new AbortController();
+    setError("");
+    setPlan(null);
+    request<PublicationState>(path, { project, signal: c.signal })
+      .then((p) => {
+        if (!c.signal.aborted) setPlan(p);
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) setError(e.message);
+      });
+    return () => c.abort();
+  }, [path, project]);
+  async function act(action: string) {
+    setBusy(true);
+    setError("");
+    try {
+      setPlan(
+        await request<PublicationState>(path, {
+          project,
+          method: "POST",
+          body: { action, id: plan?.id || "" },
+        }),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      try {
+        setPlan(await request<PublicationState>(path, { project }));
+      } catch {}
+    } finally {
+      setBusy(false);
+    }
+  }
+  const state = plan?.state;
+  const messages: Record<string, string> = {
+    unchanged: t(
+      "Опубликованный профиль совпадает",
+      "Published profile matches",
+    ),
+    prepared: t("Xray проверен", "Validated by Xray"),
+    applying: t(
+      "Ожидается подтверждение от Remnawave",
+      "Waiting for Remnawave",
+    ),
+    rolling_back: t(
+      "Ожидается подтверждение отката",
+      "Waiting for rollback confirmation",
+    ),
+    applied: t("Профиль применён", "Profile applied"),
+    rolled_back: t(
+      "Предыдущий профиль восстановлен",
+      "Previous profile restored",
+    ),
+    rejected: t(
+      "Remnawave отклонил изменение",
+      "Remnawave rejected the change",
+    ),
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {plan &&
+        !["applying", "rolling_back", "prepared"].includes(state || "") && (
+          <Button
+            disabled={busy}
+            variant="outline"
+            onClick={() => void act("prepare")}
+          >
+            {t("Подготовить применение", "Prepare publication")}
+          </Button>
+        )}
+      {state === "prepared" && (
+        <Button loading={busy} onClick={() => void act("apply")}>
+          {t("Применить профиль", "Apply profile")}
+        </Button>
+      )}
+      {state === "applied" && (
+        <Button
+          disabled={busy}
+          variant="outline"
+          onClick={() => void act("rollback")}
+        >
+          {t("Откатить профиль", "Roll back profile")}
+        </Button>
+      )}
+      {(state === "applying" || state === "rolling_back") && (
+        <Button
+          loading={busy}
+          variant="outline"
+          onClick={() => void act("check")}
+        >
+          {t("Сверить результат", "Reconcile result")}
+        </Button>
+      )}
+      {state && (
+        <span role="status">
+          {messages[state]}
+          {state === "prepared" &&
+            " · " +
+              t("Точки", "Hosts") +
+              " " +
+              plan?.hosts +
+              " · " +
+              t("Ноды", "Nodes") +
+              " " +
+              plan?.nodes}
+        </span>
+      )}
+      {error && <span role="alert">{error}</span>}
     </div>
   );
 }

@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -20,6 +22,23 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "migrate-restored" {
+		d, err := sql.Open("pgx", os.Getenv("AXOTTLE_DB_URL"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer d.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		r, err := coreapi.MigrateRestored(ctx, d, os.Getenv("AXOTTLE_SECRET_KEY"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "prepare-bridge-transit" {
 		if err := prepareTransit(); err != nil {
 			log.Fatal(err)

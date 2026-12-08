@@ -25,6 +25,27 @@ type problem struct {
 func (e problem) Error() string       { return e.msg }
 func fail(code int, msg string) error { return problem{code, msg} }
 
+type upstreamResponseError struct {
+	status    int
+	operation string
+}
+
+func (e upstreamResponseError) Error() string {
+	return fmt.Sprintf("Remnawave вернул HTTP %d при обращении к %s.", e.status, e.operation)
+}
+func (e upstreamResponseError) Unwrap() error { return problem{502, e.Error()} }
+func updateRejected(err error) bool {
+	var e upstreamResponseError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.status {
+	case 400, 401, 403, 404, 409, 422:
+		return true
+	}
+	return false
+}
+
 type upstream struct{ base, token string }
 
 // The response is decoded before its bounded input buffer goes out of scope.
@@ -63,7 +84,7 @@ func (a upstream) call(ctx context.Context, method, path string, payload, result
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fail(502, fmt.Sprintf("Remnawave вернул HTTP %d при обращении к %s.", res.StatusCode, strings.Split(strings.TrimPrefix(path, "/"), "/")[0]))
+		return upstreamResponseError{res.StatusCode, strings.Split(strings.TrimPrefix(path, "/"), "/")[0]}
 	}
 	if result == nil {
 		return nil

@@ -42,7 +42,8 @@ func (s *Server) projectNodes(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) listAgentNodes(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `SELECT n.id,n.name,n.agent_version,n.last_seen_at,
- CASE WHEN n.enrolled_at IS NULL AND n.enroll_until <= NOW() THEN 'expired'
+ CASE WHEN n.enrolled_at IS NULL AND n.enroll_hash IS NULL THEN 'imported'
+      WHEN n.enrolled_at IS NULL AND n.enroll_until <= NOW() THEN 'expired'
       WHEN n.enrolled_at IS NULL THEN 'pending'
       WHEN n.last_seen_at > NOW()-interval '90 seconds' THEN 'online' ELSE 'offline' END,
  n.can_check_xray,COALESCE(c.state,''),COALESCE(c.result,''),COALESCE(c.digest,''),c.finished_at
@@ -96,6 +97,26 @@ func (s *Server) createAgentNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log(r, "node.created", "node", id)
+	respond(w, 201, map[string]any{"id": id, "enrollment_token": token, "expires_at": expires})
+}
+
+func (s *Server) inviteExistingAgent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("node")
+	token := "enroll_" + rand.Text() + rand.Text()
+	hash := sha256.Sum256([]byte(token))
+	var expires time.Time
+	err := s.db.QueryRowContext(r.Context(), `UPDATE fork_agent_nodes SET enroll_hash=$3,enroll_until=now()+interval '30 minutes'
+ WHERE project_id=$1 AND id=$2 AND enrolled_at IS NULL RETURNING enroll_until`, r.PathValue("id"), id, hash[:]).Scan(&expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		failure(w, 409, "Нода недоступна или агент уже зарегистрирован")
+		return
+	}
+	if err != nil {
+		failure(w, 503, "Не удалось выдать приглашение")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.log(r, "node.enrollment.reissued", "node", id)
 	respond(w, 201, map[string]any{"id": id, "enrollment_token": token, "expires_at": expires})
 }
 

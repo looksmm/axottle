@@ -9,7 +9,7 @@ import { useSession, useText } from "@/lib/state";
 
 import {BridgeConnection,BridgeCheck} from "./bridge";
 
-type Flow = { bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
+type Flow = { restored_active?:number; bridge_host?: string; id: string; name: string; revision: number; blocks: number; edges: number; saved_at: string };
 export default function Flows() {
   const { project } = useSession(), t = useText();
   return project ? <Archive key={project.id} project={project.id} /> : <PageHeader title={t("Выберите проект", "Select a project")} />;
@@ -95,7 +95,7 @@ function Archive({ project }: { project: string }) {
       {flows === null ? t("Загрузка…", "Loading…") : flows.length === 0 ? t("В проекте ещё нет сохранённых Flow", "No archived flows in this project") :
         flows.map(f => <div key={f.id} className="flex flex-wrap items-center justify-between gap-3">
           <div><strong>{f.name}</strong><div className="text-sm text-[var(--axo-text-muted)]">
-            v{f.revision} · {t("Блоки", "Blocks")} {f.blocks} · {t("Связи", "Edges")} {f.edges}
+            {f.restored_active ? t("Импортирована активная v","Imported active v")+f.restored_active+" · "+t("Черновик ","Draft "):""}v{f.revision} · {t("Блоки", "Blocks")} {f.blocks} · {t("Связи", "Edges")} {f.edges}
           </div></div>
           {session.can("connection_units.edit") && <div className="flex flex-wrap items-center gap-2">
             <label>{t("Версия", "Version")} <input type="number" className="w-16" min={1} max={f.revision} value={versions[f.id] ?? f.revision}
