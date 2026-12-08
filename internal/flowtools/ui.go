@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	buttontheme "github.com/looksmm/axottle/web/admin/components/new/button-theme"
 )
 
 //go:embed canvas.js
@@ -51,7 +53,7 @@ var ChannelOnly string
 var scriptAsset = sync.OnceValues(func() ([]byte, string) {
 	body := bytes.Join([][]byte{
 		[]byte("const flowLinksEnabled = " + strconv.FormatBool(ChannelOnly != "true") + ";\n"),
-		script, diagnosticsScript, ipv6Script, warpScript, regionScript, listenersScript, localRealityScript, pointJSONScript, operationsScript,
+		[]byte("const nativeButtonTheme = "), buttontheme.JSON, []byte(";\n"), script, diagnosticsScript, ipv6Script, warpScript, regionScript, listenersScript, localRealityScript, pointJSONScript, operationsScript,
 	}, nil)
 	return body, assetETag(body)
 })

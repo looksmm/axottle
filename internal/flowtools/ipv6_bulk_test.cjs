@@ -104,3 +104,49 @@ test('transient reads retry once and persistent failures explain the affected re
   await assert.rejects(lib.readTransit('/api/v1/nodes','test',()=>true,async()=>{calls++;return {status:403};},async()=>{}),/Недостаточно прав/);
   assert.equal(calls,1);
 });
+test('a switch reads network evidence for just its bridge and writes only the selected pool member',async()=>{
+  const {db,read,write,writes}=setup(),paths=[];
+  const tracked=async path=>{paths.push(path);return read(path);};
+  db.get(second).protected=true;
+  const before=await lib.transitTopology('f','',tracked);
+  assert.equal(before.rows.length,6);
+  assert.ok(before.rows.find(r=>r.id==='4').problem);
+  assert.ok(paths.every(p=>!p.includes('/network')&&!p.includes('transit-dns')));
+  db.get('/api/v1/flow-tools/transit-dns/2').addresses=[];
+  const siblings=structuredClone(db.get(first).graph.blocks.slice(1));
+  const original=structuredClone(db.get(first).graph.blocks);
+  const c=await lib.inspectTransit('f','edgea',tracked,'a/pool/member1');
+  assert.deepEqual(paths.filter(p=>p.endsWith('/network')).sort(),['/api/v1/nodes/1/network','/api/v1/nodes/7/network']);
+  const p=await lib.validateTransit(c,'enable');
+  assert.equal(p.rows.length,1);assert.equal(p.rows[0].issue,undefined);
+  await lib.saveTransit(c,p,tracked,write,()=>{});
+  assert.deepEqual(writes,[first]);assert.deepEqual(db.get(first).graph.blocks.slice(1),siblings);
+  const undo=await lib.inspectTransit('f','edgea',tracked,'a/pool/member1','restore');
+  await lib.saveTransit(undo,await lib.validateTransit(undo,'restore'),tracked,write,()=>{});
+  assert.deepEqual(db.get(first).graph.blocks,original);
+});
+
+test('manual IPv6 switches back only with a matching public IPv4 and preserves the transport',async()=>{
+  const {db,read}=setup(),member=db.get(first).graph.blocks[0];
+  Object.assign(member.data,{address:ip(1),sockopt:{v6only:true},transport:'grpc'});
+  Object.assign(member.data.advanced,{listen:ip(1),sendThrough:ip(7)});
+  // An old snapshot may already point at IPv6.
+  member.data.axottle_transit_v1={address:ip(1),listen:ip(1),v6only:true,port:2053};
+  const add=(id,v)=>db.get('/api/v1/nodes/'+id+'/network').addresses.push({ip:v,present:true,family:'v4'});
+  add('1','10.0.0.1');add('1','1.1.1.1');add('7','8.8.8.8');
+  const dns=db.get('/api/v1/flow-tools/transit-dns/1');
+  const plan=async()=>lib.validateTransit(await lib.inspectTransit('f','edgea',read,'a/pool/member1','restore'),'restore');
+  dns.addresses=['10.0.0.1'];assert.match((await plan()).rows[0].issue,/IPv4/);
+  dns.addresses=['1.1.1.1'];const r=(await plan()).rows[0];
+  assert.equal(r.issue,undefined);assert.equal(r.wanted.advanced.listen,'1.1.1.1');assert.equal(r.wanted.advanced.sendThrough,'8.8.8.8');
+  assert.equal(r.wanted.transport,'grpc');assert.equal(r.wanted.advanced.port,2053);assert.equal(lib.transitUsesV6(r.wanted),false);
+  assert.equal(r.wanted.axottle_transit_v1,undefined);
+});
+
+test('the switch shows IPv6 enabled only when the dial and listener agree',()=>{
+  const data={address:ip(1),advanced:{listen:ip(1)},sockopt:{v6only:true}};
+  assert.equal(lib.transitConfiguredV6(data),true);
+  assert.equal(lib.transitConfiguredV6({...data,address:'node.example'}),false);
+  assert.equal(lib.transitConfiguredV6({...data,advanced:{listen:ip(2)}}),false);
+  assert.equal(lib.transitConfiguredV6({...data,sockopt:{v6only:false}}),false);
+});

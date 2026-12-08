@@ -116,7 +116,7 @@ export function BridgeCheck({
   const [hosts, setHosts] = useState<Host[] | null>(null),
     [selection, setSelection] = useState(host || "");
   const [report, setReport] = useState<Report | null>(null),
-    [busy, setBusy] = useState(false),
+    [pending, setPending] = useState<"list" | "bind" | "check" | null>(null),
     [error, setError] = useState("");
   const root = "projects/" + encodeURIComponent(project),
     path =
@@ -126,8 +126,10 @@ export function BridgeCheck({
       "/" +
       revision +
       "/bridge";
+  const busy = pending !== null;
   async function action(mode: "list" | "bind" | "check") {
-    setBusy(true);
+    if (busy) return;
+    setPending(mode);
     setError("");
     setReport(null);
     try {
@@ -161,7 +163,7 @@ export function BridgeCheck({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   return (
@@ -170,7 +172,8 @@ export function BridgeCheck({
         {host && (
           <Button
             variant="outline"
-            loading={busy}
+            disabled={busy}
+            loading={pending === "check"}
             onClick={() => void action("check")}
           >
             {t("Сверить с Remnawave", "Compare with Remnawave")}
@@ -179,6 +182,7 @@ export function BridgeCheck({
         {session.can("connection_units.edit") && hosts === null && (
           <Button
             variant="ghost"
+            loading={pending === "list"}
             disabled={busy}
             onClick={() => void action("list")}
           >
@@ -192,6 +196,7 @@ export function BridgeCheck({
             <select
               aria-label={t("Точка Remnawave", "Remnawave host")}
               className="max-w-full rounded-lg border p-2"
+              disabled={busy}
               value={selection}
               onChange={(e) => setSelection(e.target.value)}
             >
@@ -203,8 +208,8 @@ export function BridgeCheck({
               ))}
             </select>
             <Button
-              loading={busy}
-              disabled={!selection}
+              loading={pending === "bind"}
+              disabled={!selection || busy}
               onClick={() => void action("bind")}
             >
               {t("Привязать и сверить", "Bind and compare")}
@@ -270,7 +275,7 @@ type PublicationState = {
 function Publication({ path, project }: { path: string; project: string }) {
   const t = useText();
   const [plan, setPlan] = useState<PublicationState | null>(null),
-    [busy, setBusy] = useState(false),
+    [pending, setPending] = useState<"prepare" | "apply" | "rollback" | "check" | null>(null),
     [error, setError] = useState("");
   useEffect(() => {
     const c = new AbortController();
@@ -285,8 +290,10 @@ function Publication({ path, project }: { path: string; project: string }) {
       });
     return () => c.abort();
   }, [path, project]);
-  async function act(action: string) {
-    setBusy(true);
+  const busy = pending !== null;
+  async function act(action: "prepare" | "apply" | "rollback" | "check") {
+    if (busy) return;
+    setPending(action);
     setError("");
     try {
       setPlan(
@@ -302,7 +309,7 @@ function Publication({ path, project }: { path: string; project: string }) {
         setPlan(await request<PublicationState>(path, { project }));
       } catch {}
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   const state = plan?.state;
@@ -335,6 +342,7 @@ function Publication({ path, project }: { path: string; project: string }) {
       {plan &&
         !["applying", "rolling_back", "prepared"].includes(state || "") && (
           <Button
+            loading={pending === "prepare"}
             disabled={busy}
             variant="outline"
             onClick={() => void act("prepare")}
@@ -343,12 +351,13 @@ function Publication({ path, project }: { path: string; project: string }) {
           </Button>
         )}
       {state === "prepared" && (
-        <Button loading={busy} onClick={() => void act("apply")}>
+        <Button disabled={busy} loading={pending === "apply"} onClick={() => void act("apply")}>
           {t("Применить профиль", "Apply profile")}
         </Button>
       )}
       {state === "applied" && (
         <Button
+          loading={pending === "rollback"}
           disabled={busy}
           variant="outline"
           onClick={() => void act("rollback")}
@@ -358,7 +367,8 @@ function Publication({ path, project }: { path: string; project: string }) {
       )}
       {(state === "applying" || state === "rolling_back") && (
         <Button
-          loading={busy}
+          disabled={busy}
+          loading={pending === "check"}
           variant="outline"
           onClick={() => void act("check")}
         >

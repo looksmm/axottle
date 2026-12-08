@@ -7,6 +7,32 @@ const element = (tag, text, classes = '') => {
   el.className = classes;
   return el;
 };
+// The React Button and canvas actions share the same size, color and focus tokens.
+function flowButton(title,variant='outline') {
+  const b=element('button',title,[nativeButtonTheme.base,nativeButtonTheme.variants[variant],nativeButtonTheme.sizes.sm].join(' '));
+  b.type='button';
+  return b;
+}
+function flowBusy(button,busy) {
+  button.disabled=busy;button.toggleAttribute('data-flow-pending',busy);
+  if(busy)button.setAttribute('aria-busy','true');else button.removeAttribute('aria-busy');
+}
+function flowDialog(title,trigger) {
+  const dialog=element('dialog','','axo-transit');
+  const head=element('div','','axo-transit-head'),heading=element('h2',title);
+  const close=element('button','×','axo-focus-ring shrink-0 w-10 h-10 sm:w-9 sm:h-9 rounded-[12px] inline-flex items-center justify-center text-[var(--axo-text-muted)] hover:text-[var(--axo-text)] hover:bg-[var(--axo-surface-2)]');
+  close.type='button';close.setAttribute('aria-label','Закрыть');
+  dialog.setAttribute('aria-label',title);
+  head.append(heading,close);dialog.append(head);(trigger.closest('[data-axo-new]')||document.body).append(dialog);
+  trigger.setAttribute('aria-haspopup','dialog');trigger.setAttribute('aria-expanded','true');
+  dialog.addEventListener('close',()=>{
+    dialog.remove();trigger.setAttribute('aria-expanded','false');
+    requestAnimationFrame(()=>{if(trigger.isConnected&&!document.querySelector('dialog[open]'))trigger.focus();});
+  },{once:true});
+  close.onclick=()=>dialog.close();
+  dialog.showModal();
+  return {dialog,close};
+}
 const errors = {
   source_not_enrolled: 'Для исходной ноды ещё не настроен замер.',
   source_unreachable: 'Не удалось связаться с исходной нодой.',

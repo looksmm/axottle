@@ -62,10 +62,12 @@ export function FlowPools({
   const t = useText();
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [draft, setDraft] = useState<Record<string, string[]>>({});
-  const [busy, setBusy] = useState(false),
+  const [pending, setPending] = useState<"load" | "save" | null>(null),
     [error, setError] = useState("");
+  const busy = pending !== null;
   async function load() {
-    setBusy(true);
+    if (busy) return;
+    setPending("load");
     setError("");
     try {
       const current = await request<Inventory>(path, { project });
@@ -81,7 +83,7 @@ export function FlowPools({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   async function refreshPlacement(
@@ -126,7 +128,7 @@ export function FlowPools({
   const empty = inventory?.branches.some((b) => !draft[b.block_id]?.length);
   async function save() {
     if (!inventory || busy || empty || !Object.keys(edits).length) return;
-    setBusy(true);
+    setPending("save");
     setError("");
     try {
       const { revision } = await request<{ revision: number }>(path, {
@@ -143,7 +145,7 @@ export function FlowPools({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   return (
@@ -170,6 +172,7 @@ export function FlowPools({
             size="sm"
             variant="ghost"
             disabled={busy}
+            loading={pending === "load"}
             onClick={() => void load()}
           >
             {t("Обновить список", "Reload list")}
@@ -275,8 +278,8 @@ export function FlowPools({
           {editable && (
             <Button
               size="sm"
-              disabled={empty || !Object.keys(edits).length}
-              loading={busy}
+              disabled={busy || empty || !Object.keys(edits).length}
+              loading={pending === "save"}
               onClick={() => void save()}
             >
               {t("Сохранить черновик", "Save draft")}
@@ -316,8 +319,9 @@ function TransitRow({
   const [chosen, setChosen] = useState(
     node.stage?.ipv6 ?? (node.ipv6.length === 1 ? node.ipv6[0] : ""),
   );
-  const [busy, setBusy] = useState(false),
+  const [pending, setPending] = useState<"preview" | "install" | "resume" | "restore" | "prepare" | "save" | null>(null),
     [error, setError] = useState("");
+  const busy = pending !== null;
   const stage = node.stage;
   const action = stage && can("remnawave.manage") ? "save" : "prepare";
   const [placement, setPlacement] = useState<Placement | null>(null);
@@ -326,7 +330,8 @@ function TransitRow({
     can("connection_units.apply") &&
     can("remnawave.manage");
   async function place(action: "preview" | "install" | "resume" | "restore") {
-    setBusy(true);
+    if (busy) return;
+    setPending(action);
     setError("");
     try {
       const data = await request<Placement>(path + "/placement", {
@@ -353,12 +358,12 @@ function TransitRow({
       setError(e instanceof Error ? e.message : String(e));
       setPlacement(null);
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   async function run() {
     if (!chosen || busy) return;
-    setBusy(true);
+    setPending(action);
     setError("");
     try {
       const reply = await request<Stage>(path + "/transit", {
@@ -378,7 +383,7 @@ function TransitRow({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
   return (
@@ -393,6 +398,7 @@ function TransitRow({
             {!stage && node.ipv6.length > 1 && (
               <select
                 aria-label={t("IPv6 ноды", "Node IPv6")}
+                disabled={busy}
                 value={chosen}
                 onChange={(e) => setChosen(e.target.value)}
               >
@@ -408,7 +414,7 @@ function TransitRow({
                   size="sm"
                   type="button"
                   variant="outline"
-                  loading={busy}
+                  loading={pending === action}
                   disabled={!chosen || busy}
                   onClick={() => void run()}
                 >
@@ -432,7 +438,8 @@ function TransitRow({
               size="sm"
               type="button"
               variant="outline"
-              loading={busy}
+              disabled={busy}
+              loading={pending === "preview"}
               onClick={() => void place("preview")}
             >
               {stage.placement === "ready"
@@ -476,7 +483,8 @@ function TransitRow({
                   <Button
                     size="sm"
                     type="button"
-                    loading={busy}
+                    disabled={busy}
+                    loading={pending === "install"}
                     onClick={() => void place("install")}
                   >
                     {t("Назначить профиль ноде", "Assign profile to node")}
@@ -487,7 +495,8 @@ function TransitRow({
                   <Button
                     size="sm"
                     type="button"
-                    loading={busy}
+                    disabled={busy}
+                    loading={pending === "resume"}
                     onClick={() => void place("resume")}
                   >
                     {t("Сверить и продолжить", "Reconcile and continue")}
@@ -499,6 +508,7 @@ function TransitRow({
                   type="button"
                   variant="outline"
                   disabled={busy}
+                  loading={pending === "restore"}
                   onClick={() => void place("restore")}
                 >
                   {t("Вернуть исходный профиль", "Restore original profile")}

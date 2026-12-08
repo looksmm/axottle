@@ -54,11 +54,11 @@ async function draftIPv6Peer(graph,loadGroup,own,node,ip,port,v6only=true) {
     const group=groups.get(parent.data.node_group_id);
     if(group&&!group.members.some(m=>m.node_id===node&&m.enabled&&!m.drained))continue;
     for(const b of group?group.graph.blocks:[parent]){
-      if(!['entry_node','transit_node'].includes(b.type)||!(b.data.assigned_node_ids||[b.data.assigned_node_id]).includes(node))continue;
+      if(!transitNode(b)||!transitIDs(b).includes(node))continue;
       const id=group?parent.id+'/pool/'+b.id:b.id;
       const udp=['udp','hysteria','hysteria2','tuic','quic','kcp','mkcp','wireguard'];
-      if(id===own||[b.data.transport,b.data.protocol].some(v=>udp.includes(String(v).toLowerCase())))continue;
-      const listen=b.data.advanced?.listen,otherPort=Number(b.data.advanced?.port??b.data.port);
+      if(id===own||[b.data.transport||parent.data.transport,b.data.protocol||parent.data.protocol].some(v=>udp.includes(String(v).toLowerCase())))continue;
+      const listen=b.data.advanced?.listen??parent.data.advanced?.listen,otherPort=Number(b.data.advanced?.port??b.data.port??parent.data.advanced?.port??parent.data.port);
       if(otherPort===Number(port)&&transitOverlap(listen,b.data.sockopt?.v6only,ip,v6only))return group?.name||b.data.name||b.id;
     }
   }
@@ -71,7 +71,7 @@ function nativeGraph(g) {
 const transitNode = b => ['entry_node','transit_node'].includes(b.type);
 const transitIDs = b => b.data.assigned_node_ids?.length ? b.data.assigned_node_ids : [b.data.assigned_node_id].filter(Boolean);
 const poolPath = id => '/api/v1/node-groups/'+encodeURIComponent(id);
-const sameV6 = (a,b) => !!a && !!b && a.includes(':') && portIP(a)!=='' && portIP(a)===portIP(b);
+const sameV6 = (a,b) => portIP(a).includes(':') && portIP(a)===portIP(b);
 function transitAddress(row,choice) {
   const {data,ips,dns}=row;
   if(!ips.length)throw Error('Нет публичного IPv6 в сетевых данных ноды.');
@@ -96,52 +96,102 @@ function cachedRead(read){
     return cache.get(path);
   };
 }
-async function inspectTransit(flow,edge,read) {
+// Inventory and editability are visible before any network diagnostics start.
+async function transitTopology(flow,edge,read) {
   const get=cachedRead(read),path='/api/v1/connection-units/'+encodeURIComponent(flow)+'/graph';
-  const [graph,{nodes}]=await Promise.all([get(path),get('/api/v1/nodes')]);
+  const [reply,{nodes}]=await Promise.all([get(path),get('/api/v1/nodes')]);
+  const graph=reply.graph||reply;
   const names=new Map(nodes.map(n=>[n.id,n.name])),groups=new Map();
-  const links=graph.edges.map(link=>({link,from:graph.blocks.find(b=>b.id===link.source_block_id),to:graph.blocks.find(b=>b.id===link.target_block_id)}))
+  const byID=new Map(graph.blocks.map(b=>[b.id,b]));
+  const links=graph.edges.map(link=>({link,from:byID.get(link.source_block_id),to:byID.get(link.target_block_id)}))
     .filter(x=>(!edge||x.link.id===edge)&&x.from&&transitNode(x.from)&&x.to?.type==='transit_node');
   if(!links.length)throw Error('В этой части холста нет связей между нодами.');
   await Promise.all([...new Set(graph.blocks.filter(transitNode).map(b=>b.data.node_group_id).filter(Boolean))].map(async id=>groups.set(id,await get(poolPath(id)))));
-  function members(b){
-    const g=groups.get(b.data.node_group_id);
-    if(!g)return transitIDs(b).map(id=>({id,b}));
-    const allowed=new Set(g.members.filter(m=>m.enabled&&!m.drained).map(m=>m.node_id));
-    const list=g.graph.blocks.filter(transitNode).flatMap(b=>transitIDs(b).filter(id=>allowed.has(id)).map(id=>({id,b})));
-    if([...allowed].some(id=>!list.some(m=>m.id===id)))throw Error((g.name||'Пул')+' · у участника нет блока ноды.');
+  function members(b) {
+    const group=groups.get(b.data.node_group_id);
+    if(!group)return transitIDs(b).map(id=>({id,b}));
+    const allowed=new Set(group.members.filter(m=>m.enabled&&!m.drained).map(m=>m.node_id));
+    const list=group.graph.blocks.filter(transitNode).flatMap(b=>transitIDs(b).filter(id=>allowed.has(id)).map(id=>({id,b})));
+    for(const id of allowed)if(!list.some(m=>m.id===id))list.push({id});
     return list;
   }
-  const network=id=>get('/api/v1/nodes/'+encodeURIComponent(id)+'/network').then(n=>n.node_id===id?n:null);
   const rows=[];
   for(const {link,from,to} of links){
     const gid=to.data.node_group_id,group=groups.get(gid),sources=members(from),targets=members(to);
-    if(!sources.length||!targets.length)throw Error('У связи нет активных нод с обеих сторон.');
-    if(group&&(group.protected||group.flow_usage_count!==1||graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1))
-      throw Error(group.name+' · для этой связи нужен отдельный редактируемый пул.');
-    if(graph.edges.filter(e=>e.target_block_id===to.id).length>1)throw Error('Этот вход используется несколькими связями. Выделите для него отдельный блок.');
-    const src=await Promise.all(sources.map(s=>network(s.id).catch(()=>null)));
-    for(const {id,b} of targets){
-      if(transitIDs(b).length!==1 || group&&group.graph.edges.filter(e=>e.target_block_id===b.id).length>1)
-        throw Error((names.get(id)||id)+' · нужен отдельный блок ноды.');
-      const own=group?to.id+'/pool/'+b.id:b.id;
-      rows.push({id,key:own,name:names.get(id)||id,b,data:b.data,src,sources,edge:link.id,group,gid,
-        parent:to.id,path:group?poolPath(gid):path,port:b.data.advanced?.port??b.data.port});
+    const shared=group&&(group.protected||group.flow_usage_count!==1||graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1);
+    const multiple=graph.edges.filter(e=>e.target_block_id===to.id).length>1;
+    for(const {id,b} of targets.length?targets:[{id:''}]){
+      let problem='';
+      if(shared)problem='Для этой связи нужен отдельный редактируемый пул.';
+      else if(multiple)problem='У этого входа несколько связей. Выделите для него отдельный блок.';
+      else if(!sources.length||!targets.length)problem='У связи нет активных нод с обеих сторон.';
+      else if(!b||sources.some(s=>!s.b)||transitIDs(b).length!==1||group&&(group.graph.edges||[]).filter(e=>e.target_block_id===b.id).length>1)
+        problem='У участника нет отдельного блока ноды.';
+      const member=b?.id||id;
+      rows.push({id,key:group?to.id+'/pool/'+member:to.id,name:names.get(id)||id||to.label||'Выход',b,data:b?.data||{},
+        sources,edge:link.id,group,gid,parent:to.id,path:group?poolPath(gid):path,
+        port:b?.data?.advanced?.port??b?.data?.port??to.data.advanced?.port??to.data.port,problem});
     }
   }
-  // Limit concurrent requests to the Engine when opening large pools.
-  const queue=rows.slice();
+  return {path,graph,groups,names,rows,get};
+}
+async function inspectTransit(flow,edge,read,key,mode='enable') {
+  const ctx=await transitTopology(flow,edge,read);
+  if(key!==undefined){
+    ctx.rows=ctx.rows.filter(r=>r.key===key);
+    if(ctx.rows.length!==1)throw Error('Состав моста изменился. Откройте список заново.');
+  }
+  const network=id=>ctx.get('/api/v1/nodes/'+encodeURIComponent(id)+'/network').then(n=>n.node_id===id?n:null);
+  const queue=ctx.rows.slice();
   async function worker(){
     while(queue.length){
       const row=queue.shift();
+      if(row.problem)throw Error(row.problem);
+      if(mode==='restore'&&row.data.axottle_transit_v1&&!transitUsesV6(restoreTransit(row.data)))continue;
       try{
-        const [net,dns]=await Promise.all([network(row.id),row.group?get('/api/v1/flow-tools/transit-dns/'+encodeURIComponent(row.id)):null]);
-        row.ips=transitChoices(net,[]);row.dns=dns;
-      }catch{row.issue='Не удалось получить сетевые данные или DNS.';}
+        const [net,dns,src]=await Promise.all([network(row.id),row.group?ctx.get('/api/v1/flow-tools/transit-dns/'+encodeURIComponent(row.id)):null,
+          Promise.all(row.sources.map(s=>network(s.id)))]);
+        row.net=net;row.ips=transitChoices(net,[]);row.dns=dns;row.src=src;
+      }catch(e){row.issue=e.message||'Не удалось получить сетевые данные или DNS.';}
     }
   }
-  await Promise.all(Array.from({length:Math.min(3,rows.length)},worker));
-  return {path,graph,groups,names,rows};
+  await Promise.all(Array.from({length:Math.min(3,queue.length)},worker));
+  return ctx;
+}
+function transitUsesV6(data){
+  const bind=portIP(data.advanced?.listen);
+  return (bind.includes(':')&&bind!=='::') || portIP(data.address).includes(':') || data.sockopt?.v6only===true;
+}
+function transitConfiguredV6(data){
+  return data.sockopt?.v6only===true && sameV6(data.address,data.advanced?.listen);
+}
+// A manually configured IPv6 listener has no saved IPv4 settings. Only move
+// it when the inventory identifies a single matching IPv4 for this endpoint.
+function manualIPv4(row) {
+  if(row.issue)throw Error(row.issue);
+  const publicV4=ip=>{
+    if(typeof ip!=='string'||!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip))return false;
+    const octets=ip.split('.').map(Number),[a,b,c]=octets;
+    return octets.every(n=>n<256)&&a>0&&a<224&&a!==10&&a!==127&&!(a===169&&b===254)&&
+      !(a===172&&b>=16&&b<=31)&&!(a===192&&(b===168||b===0&&[0,2].includes(c)))&&
+      !(a===100&&b>=64&&b<=127)&&!(a===198&&(b===18||b===19||b===51&&c===100))&&!(a===203&&b===0&&c===113);
+  };
+  const addresses=n=>n?.availability==='ready'&&n.status==='ok'?
+    [...new Set((n.addresses||[]).filter(a=>a.family==='v4'&&a.present&&!a.standby&&publicV4(a.ip)).map(a=>a.ip))]:[];
+  const v4=addresses(row.net);
+  const dns=row.dns?.addresses?.filter(ip=>!ip.includes(':'));
+  const ip=dns?(dns.length===1&&v4.includes(dns[0])?dns[0]:null):(v4.length===1?v4[0]:null);
+  if(!ip)throw Error('Для возврата на IPv4 нужен однозначный IPv4 ноды'+(row.dns?' и совпадающая A-запись '+row.dns.host:'')+'.');
+  if(!row.src?.length||row.src.some(n=>!addresses(n).length))throw Error('У входа нет подтверждённого IPv4.');
+  const data=row.data,advanced={...data.advanced,listen:ip};
+  for(const k of ['sendThrough','send_through']){
+    if(!portIP(advanced[k]).includes(':'))continue;
+    const source=row.src.length===1&&row.src[0];
+    const ips=addresses(source);
+    if(ips.length!==1||!transitChoices(source,[]).some(ip=>sameV6(ip,advanced[k])))throw Error('Проверьте исходящий адрес на входной ноде.');
+    advanced[k]=ips[0];
+  }
+  return {...data,address:ip,advanced,sockopt:{...data.sockopt,v6only:false}};
 }
 function transitPlan(ctx,mode,choices=new Map()){
   const graph=nativeGraph(ctx.graph),drafts=new Map([[ctx.path,graph]]),groups=new Map(ctx.groups);
@@ -150,8 +200,9 @@ function transitPlan(ctx,mode,choices=new Map()){
     try{
       const data=row.data;
       if(mode==='restore'){
-        if(!data.axottle_transit_v1)continue;
-        row.wanted=restoreTransit(data);
+        if(!data.axottle_transit_v1&&!transitUsesV6(data))continue;
+        const prior=data.axottle_transit_v1?restoreTransit(data):data;
+        row.wanted=transitUsesV6(prior)?manualIPv4({...ctx.rows[i],data:prior}):prior;
       }else{
         if(ctx.rows[i].issue)throw Error(ctx.rows[i].issue);
         const unread=row.sources.find((_,i)=>!row.src[i]);
@@ -207,7 +258,7 @@ async function saveTransit(ctx,plan,read,write,progress){
   let confirmed=0;
   for(const path of paths){
     const rows=changed.filter(r=>r.path===path),group=rows[0].group;
-    const fresh=await read(ctx.path);
+    const reply=await read(ctx.path),fresh=reply.graph||reply;
     if(fresh.id!==ctx.graph.id||fresh.updated_at!==ctx.graph.updated_at)throw Error('Холст изменился. Обновите проверку.');
     const headers={'Content-Type':'application/json'},edited=plan.drafts.get(path);
     let body=edited;
@@ -219,11 +270,11 @@ async function saveTransit(ctx,plan,read,write,progress){
     let cause;
     try{await write(path,headers,body);}catch(e){cause=e;}
     // Engine may have committed even if the HTTP response was lost.
-    let saved;
-    try{const actual=await read(path);saved=group?actual.graph:actual;}catch{}
+    let actual,saved;
+    try{actual=await read(path);saved=actual.graph||actual;}catch{}
     if(!rows.every(r=>transitEqual(saved?.blocks?.find(b=>b.id===r.b.id)?.data,r.wanted)))
       throw Error(cause?.message||'Панель не подтвердила запись. Обновите проверку.');
-    confirmed+=rows.length;progress(confirmed,changed.length);
+    confirmed+=rows.length;progress(confirmed,changed.length,actual);
   }
   return confirmed;
 }
@@ -249,7 +300,7 @@ async function readTransit(path,workspace,live,request=fetch,wait=ms=>new Promis
 }
 function openTransitEditor(trigger,flow,edge=''){
   if(document.querySelector('dialog.axo-transit'))return;
-  const dialog=element('dialog','','axo-transit');
+  const {dialog,close}=flowDialog('IPv6 каскадов',trigger);
   const workspace=project(),url=location.pathname;
   const live=()=>dialog.isConnected&&workspace===project()&&url===location.pathname;
   const read=path=>readTransit(path,workspace,live);
@@ -260,120 +311,117 @@ function openTransitEditor(trigger,flow,edge=''){
     catch{throw Error('Ответ на сохранение не получен. Проверьте черновик ещё раз.');}
     if(!res.ok)throw Error(res.status===409?'Черновик изменился. Обновите проверку.':'Ошибка сохранения · HTTP '+res.status);
   };
-  const top=element('div','','axo-transit-head'),title=element('h2','Каскад по IPv6');
-  title.id='axo-transit-title';dialog.setAttribute('aria-labelledby',title.id);
-  const close=element('button','×','xj-btn xj-icon');close.type='button';close.setAttribute('aria-label','Закрыть');
-  top.append(title,close);
-  const status=element('p','','axo-transit-status');status.setAttribute('role','status');
   const list=element('div','','axo-transit-list');
-  const details=element('details','','axo-transit-details'),summary=element('summary','Подробности'),extra=element('div','','axo-transit-extra');
-  details.append(summary,extra);
-  const foot=element('div','','axo-transit-foot'),primary=element('button','','xj-btn xj-primary');primary.type='button';
-  foot.append(primary);dialog.append(top,status,list,details,foot);document.body.append(dialog);dialog.showModal();
-  let ctx,plan,mode='enable',busy=false,writing=false,dirty=false,confirmed=0,generation=0,saved=false;
-  const choices=new Map();
+  const status=element('p','Загружаем мосты…','axo-transit-status');
+  status.setAttribute('role','status');status.dataset.state='busy';
+  dialog.append(status,list);
+  let snapshot,dirty=false,saving=false;
   function message(value,state=''){status.textContent=value;status.dataset.state=state;}
-  function button(label,disabled=false){primary.textContent=label;primary.disabled=disabled;}
-  function dismiss(){
-    if(writing)return;
-    const refresh=dirty&&live();dialog.close();dialog.remove();
-    if(refresh)location.reload();else if(trigger.isConnected)trigger.focus();
-  }
-  close.onclick=dismiss;dialog.oncancel=e=>{e.preventDefault();dismiss();};
-  dialog.onclick=e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dismiss();}};
   function lock(value){
-    busy=value;close.disabled=writing;primary.setAttribute('aria-busy',String(value));
-    for(const input of dialog.querySelectorAll('select, .axo-transit-extra button'))input.disabled=value;
+    saving=value;close.disabled=value;
+    for(const input of list.querySelectorAll('button,select'))input.disabled=value||input.dataset.blocked==='true';
   }
-  function options(){
-    const choicesByNode=ctx.rows.map(r=>[r.key,r.name]);
-    extra.replaceChildren();
-    const rows=element('div','','axo-transit-members');
-    for(const row of plan.rows){
-      const text=row.issue?'Нужна проверка':mode==='restore'?(row.change?'К возврату':'Без изменений'):(row.ip||'');
-      const p=element('p',''),name=element('span',row.name),value=element('span',text);p.append(name,value);rows.append(p);
+  dialog.oncancel=e=>{if(saving)e.preventDefault();};
+  dialog.addEventListener('close',()=>{
+    if(dirty&&workspace===project()&&url===location.pathname)location.reload();
+  },{once:true});
+  function render(ctx){
+    snapshot=ctx;list.replaceChildren();
+    for(const [index,row] of ctx.rows.entries()){
+      const item=element('div','','axo-bridge-row'),body=element('div','','axo-bridge-name');
+      const from=row.sources.map(s=>ctx.names.get(s.id)||s.id).join(', ')||'Вход';
+      const label=from+' → '+row.name;
+      body.append(element('strong',label));
+      if(row.group)body.append(element('small',row.group.name));
+      const toggle=element('button','','axo-bridge-switch axo-hit axo-focus-ring');toggle.type='button';
+      toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',[label,row.group?.name].filter(Boolean).join(' · '));
+      const configured=transitConfiguredV6(row.data);
+      toggle.setAttribute('aria-checked',String(configured));
+      toggle.disabled=!!row.problem;toggle.dataset.blocked=String(!!row.problem);
+      toggle.append(element('span',''));
+      item.append(body,toggle);
+      const note=element('div',row.problem||(!configured&&transitUsesV6(row.data)?'IPv6 настроен частично':''),'axo-bridge-note');note.setAttribute('role','status');note.id='axo-bridge-note-'+index;
+      toggle.setAttribute('aria-describedby',note.id);item.append(note);list.append(item);
+      toggle.onclick=()=>void change(row,toggle,note);
     }
-    extra.append(rows);
-    if(ctx.rows.some(r=>r.data.axottle_transit_v1)){
-      const flip=element('button',mode==='restore'?'Вернуться к IPv6':'Вернуть прежние настройки','xj-btn xj-link');flip.type='button';
-      flip.onclick=()=>{mode=mode==='restore'?'enable':'restore';details.open=false;void preview();};extra.append(flip);
-    }
-    const checks=element('details','','axo-transit-details'),label=element('summary','Проверить соединение'),host=element('div','','axo-transit-extra');
-    checks.append(label,host);extra.append(checks);
-    checks.ontoggle=()=>{
-      if(!checks.open||host.childElementCount)return;
-      const selected=picker(host,'Выход',choicesByNode);
-      const evidence=element('div','');host.append(evidence);
-      const change=()=>{
+    const bridges=ctx.rows.filter(r=>r.id&&r.sources.length&&r.b);
+    if(bridges.length){
+      const details=element('details','','axo-transit-details');
+      details.append(element('summary','Проверить соединение'));
+      const evidence=element('div','','axo-transit-extra');details.append(evidence);list.append(details);
+      details.ontoggle=()=>{
         evidence.replaceChildren();
-        const row=ctx.rows.find(r=>r.key===selected.value);
-        showIPv6Evidence(evidence,flow,row.edge,row.sources,row,ctx.names);
+        if(!details.open)return;
+        const select=picker(evidence,'Мост',bridges.map((r,i)=>[String(i),[
+          r.sources.map(s=>ctx.names.get(s.id)||s.id).join(', ')+' → '+r.name,r.group?.name
+        ].filter(Boolean).join(' · ')]));
+        const result=element('div','');evidence.append(result);
+        function check(){
+          const r=bridges[Number(select.value)];result.replaceChildren();
+          if(r)showIPv6Evidence(result,flow,r.edge,r.sources,r,ctx.names);
+        }
+        select.onchange=check;check();
       };
-      selected.onchange=change;change();
-    };
-  }
-  async function preview(){
-    const seq=++generation;button('Проверяем…',true);
-    const next=await validateTransit(ctx,mode,choices);
-    if(seq!==generation||!live())return;
-    plan=next;list.replaceChildren();details.hidden=false;options();
-    const issues=plan.rows.filter(r=>r.issue),changes=plan.rows.filter(r=>r.change);
-    for(const row of issues){
-      const item=element('div','','axo-transit-issue'),name=element('strong',row.name),reason=element('span',row.issue);
-      item.append(name,reason);
-      if(!row.group&&row.ips?.length>1&&row.issue==='Выберите один из IPv6 ноды.'){
-        const select=picker(item,'IPv6',[['','Выберите адрес'],...row.ips.map(ip=>[ip,ip])]);
-        select.onchange=()=>{choices.set(row.key,select.value);void preview();};
-      }
-      list.append(item);
     }
-    if(issues.length){message('Требуют внимания · '+issues.length,'error');button('Проверить снова');primary.onclick=load;return;}
-    if(!changes.length){
-      message(mode==='restore'?'Возвращать нечего.':'IPv6 уже настроен · '+plan.rows.length+' из '+plan.rows.length,'ok');
-      button('Готово');primary.onclick=dismiss;return;
-    }
-    message('Переходов в черновике · '+plan.rows.length);
-    button((mode==='restore'?'Вернуть настройки':'Включить IPv6')+' · '+changes.length);
-    primary.onclick=save;
+    message(ctx.rows.length?'':'В этом маршруте нет мостов.');
   }
   async function load(){
-    if(busy)return;lock(true);
-    list.replaceChildren();details.hidden=true;details.open=false;
-    message('Проверяем ноды…','busy');button('Проверяем…',true);
-    try{ctx=await inspectTransit(flow,edge,read);if(live())await preview();}
-    catch(e){if(live()){message(e.message,'error');button('Проверить снова');primary.onclick=load;}}
-    finally{lock(false);}
+    message('Загружаем мосты…','busy');list.replaceChildren();
+    try{if(!workspace)throw Error('Выберите проект в панели.');
+      const ctx=await transitTopology(flow,edge,read);if(live())render(ctx);}
+    catch(e){if(live()){
+      message(e.message,'error');const retry=flowButton('Повторить');retry.onclick=load;list.append(retry);
+    }}
   }
-  async function save(){
-    if(busy||saved)return;writing=true;lock(true);confirmed=0;details.open=false;
-    message('Сохраняем черновик…','busy');button('Сохраняем…',true);
+  async function change(row,toggle,note,choice){
+    if(saving||!live())return;
+    const wasOn=toggle.getAttribute('aria-checked')==='true';
+    const mode=wasOn?'restore':'enable';
+    lock(true);toggle.setAttribute('aria-busy','true');note.dataset.state='';note.textContent='Проверяем мост…';
     try{
-      const latest=await inspectTransit(flow,edge,read);
-      if(transitStamp(ctx)!==transitStamp(latest))throw Error('Настройки изменились. Обновите проверку.');
-      const current=await validateTransit(latest,mode,choices);
-      if(current.rows.some(r=>r.issue)||current.rows.length!==plan.rows.length||current.rows.some((r,i)=>{
-        const was=plan.rows[i];return r.key!==was.key||r.change!==was.change||r.change&&!transitEqual(r.wanted,was.wanted);
-      }))throw Error('Адреса или настройки изменились. Обновите проверку.');
-      await saveTransit(latest,current,read,write,(done,total)=>{
-        confirmed=done;dirty=true;message('Сохраняем · '+done+' из '+total,'busy');
-      });
+      const latest=await inspectTransit(flow,row.edge,read,row.key,mode);
       if(!live())return;
-      saved=true;details.hidden=true;
-      const msg='Сохранено в черновике · '+confirmed+' из '+confirmed;
-      message(msg,'ok');button('Сохранено',true);
+      const fresh=latest.rows[0];
+      if(transitStamp(snapshot)!==transitStamp(latest)||!transitEqual(row.data,fresh.data))
+        throw Error('Черновик изменился. Обновите список мостов.');
+      const plan=await validateTransit(latest,mode,new Map([[row.key,choice]]));
+      const checked=plan.rows[0];
+      if(checked.issue){
+        if(!wasOn&&!fresh.group&&fresh.ips?.length>1&&checked.issue==='Выберите один из IPv6 ноды.'){
+          note.textContent='';
+          const select=picker(note,'IPv6',[['','Выберите адрес'],...fresh.ips.map(ip=>[ip,ip])]);
+          select.onchange=()=>{if(select.value)void change(row,toggle,note,select.value);};
+          return;
+        }
+        throw Error(checked.issue);
+      }
+      note.textContent='Сохраняем…';
+      let receipt;
+      await saveTransit(latest,plan,read,write,(_done,_total,saved)=>{dirty=true;receipt=saved;});
+      if(!live())return;
+      // The write already read the complete saved object back from the Engine.
+      const after=await transitTopology(flow,edge,path=>path===row.path&&receipt?Promise.resolve(receipt):latest.get(path));
+      if(!live())return;
+      const actual=after.rows.find(r=>r.edge===row.edge&&r.key===row.key);
+      if(!actual||!transitEqual(actual.data,checked.wanted||checked.data))
+        throw Error('Не удалось подтвердить настройки моста. Обновите список.');
+      render(after);
+      const msg='Сохранено в черновике · '+actual.name;
+      message(msg,'ok');
+      const next=[...list.querySelectorAll('[role=switch]')].find(b=>b.getAttribute('aria-label')===toggle.getAttribute('aria-label'));
+      queueMicrotask(()=>next?.focus());
       try{sessionStorage.setItem('axo.transit.notice',JSON.stringify({flow,workspace,message:msg,time:Date.now()}));}catch{}
-      setTimeout(()=>{if(live())dismiss();},1100);
     }catch(e){if(live()){
-      message((confirmed?'Подтверждено · '+confirmed+'. ':'')+e.message,'error');
-      button('Проверить снова');primary.onclick=load;
-    }}finally{writing=false;lock(false);}
+      note.dataset.state='error';note.textContent=e.message;
+      const retry=flowButton('Обновить список','ghost');retry.onclick=load;note.append(retry);
+    }}finally{toggle.removeAttribute('aria-busy');lock(false);}
   }
   void load();
 }
 function transitControls(anchor,flow){
   let b=anchor.parentElement.querySelector('[data-transit-bulk]');
   if(!b){
-    b=element('button','IPv6 каскадов','xj-btn');b.type='button';b.dataset.transitBulk='';anchor.before(b);
+    b=flowButton('IPv6 каскадов');b.setAttribute('aria-haspopup','dialog');b.dataset.transitBulk='';anchor.before(b);
   }
   b.onclick=()=>openTransitEditor(b,flow);
   const raw=sessionStorage.getItem('axo.transit.notice');
