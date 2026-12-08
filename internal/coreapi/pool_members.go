@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/looksmm/axottle/internal/auth"
@@ -212,6 +213,39 @@ func (s *Server) poolStageSummaries(ctx context.Context, flow, origin, host, ent
 		summary.State = state
 		summary.Placement = placement
 		stages[id] = &summary
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(stages) > 0 && s.restoredInventory && auth.AdminFromContext(ctx).Can(auth.PermNodesView) {
+		// A drained member drops out of the eligible exit list. Keep the existing
+		// placement accessible from its original block for reconciliation and undo.
+		extras, err := s.db.QueryContext(ctx, `SELECT p.node_id,COALESCE(p.receipt->>'Block',''),n.name,COALESCE(n.domain,'') FROM fork_transit_placements p
+ JOIN fork_flow_archives a ON a.id=p.flow_id JOIN nodes n ON n.id=p.node_id AND n.project_id=a.project_id
+ WHERE p.flow_id=$1 AND p.origin=$2 AND p.state IN ('installing','ready','restoring')`, flow, origin)
+		if err != nil {
+			return err
+		}
+		defer extras.Close()
+		for extras.Next() {
+			var id, block, name, domain string
+			if err := extras.Scan(&id, &block, &name, &domain); err != nil {
+				return err
+			}
+			stage := stages[id]
+			if stage == nil {
+				continue
+			}
+			for i := range branches {
+				b := &branches[i]
+				if b.BlockID == block && !slices.ContainsFunc(b.Unprepared, func(n catalogNode) bool { return n.ID == id }) {
+					b.Unprepared = append(b.Unprepared, catalogNode{ID: id, Name: name, Domain: domain, IPv6: []string{stage.IPv6}, Stage: stage})
+				}
+			}
+		}
+		if err = extras.Err(); err != nil {
+			return err
+		}
 	}
 	attachPlacements(branches, stages)
 	return rows.Err()

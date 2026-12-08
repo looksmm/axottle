@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/looksmm/axottle/internal/auth"
 	"github.com/looksmm/axottle/internal/pointjson"
@@ -23,6 +24,7 @@ const placementSchema = `
  CREATE UNIQUE INDEX IF NOT EXISTS fork_one_active_placement ON fork_transit_placements(origin,target) WHERE state <> 'restored';`
 
 type placementReceipt struct {
+	Block                                                   string
 	Target, Squad, Service, OldName, OldDigest, StageDigest string
 	Before, After                                           pointjson.NodeBinding
 	Added                                                   []string
@@ -151,11 +153,12 @@ func (s *Server) placementSnapshot(ctx context.Context, c bridgeConnection, d st
 	if err != nil {
 		return snap, err
 	}
+	previousIDs := map[string]bool{}
+	for _, in := range previous.Inbounds {
+		previousIDs[in.ID] = true
+	}
 	for _, id := range before.Inbounds {
-		if !slices.ContainsFunc(previous.Inbounds, func(in struct {
-			ID  string `json:"uuid"`
-			Tag string `json:"tag"`
-		}) bool { return in.ID == id }) {
+		if !previousIDs[id] {
 			return snap, errors.New("исходный вход ноды удалён из Remnawave")
 		}
 	}
@@ -315,7 +318,7 @@ func (s *Server) placeNode(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, err.Error())
 		return
 	}
-	if input.Action != "restore" && !(input.Action == "resume" && state == "restoring") {
+	if (rec == nil || input.Action == "install") && input.Action != "restore" {
 		report, err := s.flowCompiler(ctx, flow).InspectPools(graph, entry.Config)
 		if err != nil || report.EntryTag != tag {
 			failure(w, 409, "не удалось сверить вход Flow")
@@ -337,6 +340,9 @@ func (s *Server) placeNode(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		failure(w, 409, err.Error())
 		return
+	}
+	if rec == nil {
+		snap.Receipt.Block = input.Block
 	}
 	view := placementView{State: state, Previous: snap.Receipt.OldName, Destination: d.Material.Summary.Name, OldCount: len(snap.Receipt.Before.Inbounds), Added: len(snap.Receipt.Added), Token: placementToken(snap.Receipt, rev, digest)}
 	if rec == nil {
@@ -387,20 +393,19 @@ func (s *Server) placeNode(w http.ResponseWriter, r *http.Request) {
 		pending, done = "restoring", "restored"
 	}
 	payload, _ := json.Marshal(snap.Receipt)
-	_, err = s.db.ExecContext(ctx, `INSERT INTO fork_transit_placements(flow_id,node_id,origin,target,state,receipt) SELECT a.id,$2,$3,$4,$5,$6 FROM fork_flow_archives a
+	journalWrite, err := s.db.ExecContext(ctx, `INSERT INTO fork_transit_placements(flow_id,node_id,origin,target,state,receipt) SELECT a.id,$2,$3,$4,$5,$6 FROM fork_flow_archives a
  WHERE a.id=$1 AND a.revision=$7 AND a.bridge_host=$8 AND a.bridge_origin=$3
  ON CONFLICT(flow_id,node_id) DO UPDATE SET state=EXCLUDED.state,receipt=EXCLUDED.receipt`, flow, d.Local, origin, snap.Node.ID, pending, payload, rev, host)
 	if err != nil {
 		failure(w, 409, "привязку уже использует другой Flow или журнал недоступен")
 		return
 	}
-	recorded, st, err := s.receipt(ctx, flow, d.Local)
-	if err != nil || recorded == nil || st != pending || placementToken(*recorded, rev, digest) != view.Token {
+	if rows, err := journalWrite.RowsAffected(); err != nil || rows != 1 {
 		failure(w, 409, "версия плана изменилась")
 		return
 	}
 	view.State = pending
-	err = s.moveTransit(ctx, c, d, snap.Receipt, undo)
+	err = s.moveTransit(ctx, c, d, snap, undo)
 	if err != nil {
 		view.Blocked = err.Error()
 		respond(w, 200, view)
@@ -416,11 +421,37 @@ func (s *Server) placeNode(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, view)
 }
 
-func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRecord, rec placementReceipt, undo bool) error {
-	// First grant the service account, then assign the node. Reverse that order
-	// during recovery. Re-read each resource after every ambiguous HTTP response.
+func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRecord, p placementSnapshot, undo bool) error {
+	rec := p.Receipt
+	identity, _, err := d.Material.Draft.TransitIdentity()
+	if err != nil {
+		return err
+	}
+	nodeState := func() (pointjson.TransitNode, error) {
+		n, err := pointjson.TransitNodeByID(ctx, c.Origin, c.Token, rec.Target)
+		if err != nil {
+			return n, err
+		}
+		if n.Disabled || (n.Address != d.IP && !strings.EqualFold(strings.TrimSuffix(n.Address, "."), d.Domain)) || (!n.Binding().Equal(rec.Before) && !n.Binding().Equal(rec.After)) {
+			return n, errors.New("привязка ноды изменилась во время переключения")
+		}
+		return n, nil
+	}
+	readSquad := func() (pointjson.ServiceSquad, error) {
+		squad, err := pointjson.ServiceAccess(ctx, c.Origin, c.Token, rec.Service, identity)
+		if err == nil && squad.ID != rec.Squad {
+			err = errors.New("служебный сквад заменён во время переключения")
+		}
+		return squad, err
+	}
+	// Grant before assigning; restore the node before revoking. Read the
+	// resource being changed immediately before and after each PATCH.
 	for _, setNode := range []bool{undo, !undo} {
-		p, err := s.placementSnapshot(ctx, c, d, &rec)
+		p.Node, err = nodeState()
+		if err != nil {
+			return err
+		}
+		p.Squad, err = readSquad()
 		if err != nil {
 			return err
 		}
@@ -431,6 +462,12 @@ func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRec
 			}
 			if p.Node.Binding().Equal(want) {
 				continue
+			}
+			if !undo {
+				p.Hosts, err = pointjson.BridgeHosts(ctx, c.Origin, c.Token)
+				if err != nil {
+					return err
+				}
 			}
 			if !undo && p.initialBlock() != "" {
 				return errors.New(p.initialBlock())
@@ -443,11 +480,11 @@ func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRec
 				}
 			}
 			err = pointjson.ChangeNodeBinding(ctx, c.Origin, c.Token, rec.Target, want)
-			fresh, readErr := s.placementSnapshot(ctx, c, d, &rec)
+			fresh, readErr := nodeState()
 			if readErr != nil {
 				return readErr
 			}
-			if !fresh.Node.Binding().Equal(want) {
+			if !fresh.Binding().Equal(want) {
 				if err != nil {
 					return err
 				}
@@ -473,11 +510,11 @@ func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRec
 			}
 			slices.Sort(want)
 			err = pointjson.ChangeSquadInbounds(ctx, c.Origin, c.Token, rec.Squad, want)
-			fresh, readErr := s.placementSnapshot(ctx, c, d, &rec)
+			fresh, readErr := readSquad()
 			if readErr != nil {
 				return readErr
 			}
-			if !slices.Equal(fresh.Squad.IDs(), want) {
+			if !slices.Equal(fresh.IDs(), want) {
 				if err != nil {
 					return err
 				}
@@ -485,7 +522,7 @@ func (s *Server) moveTransit(ctx context.Context, c bridgeConnection, d stageRec
 			}
 		}
 	}
-	p, err := s.placementSnapshot(ctx, c, d, &rec)
+	p, err = s.placementSnapshot(ctx, c, d, &rec)
 	if err != nil {
 		return err
 	}

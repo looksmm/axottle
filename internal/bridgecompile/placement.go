@@ -87,7 +87,7 @@ func ExtendTransit(rawGraph, entry json.RawMessage, d TransitDraft, groups []str
 				continue
 			}
 			if !slices.Contains(groups, b.Data.Group) {
-				if selected {
+				if selected && !inspect {
 					return nil, false, errors.New("нода больше не входит в выбранную группу")
 				}
 				continue
@@ -125,4 +125,47 @@ func ExtendTransit(rawGraph, entry json.RawMessage, d TransitDraft, groups []str
 		}
 	}
 	return entry, used, nil
+}
+
+// A rollback can also add a previously removed relay. Check the actual target
+// configuration independently of the current draft's selection.
+func (d TransitDraft) GainsRoute(before, after json.RawMessage) (bool, error) {
+	a, err := parse(before)
+	if err != nil {
+		return false, err
+	}
+	b, err := parse(after)
+	if err != nil {
+		return false, err
+	}
+	routed := func(cfg object, tag string) bool {
+		routing := obj(cfg, "routing")
+		for _, v := range array(routing, "balancers") {
+			bal, _ := v.(object)
+			for _, v := range array(bal, "selector") {
+				if prefix, ok := v.(string); ok && strings.HasPrefix(tag, prefix) {
+					return true
+				}
+			}
+		}
+		for _, v := range array(routing, "rules") {
+			rule, _ := v.(object)
+			if str(rule, "outboundTag") == tag {
+				return true
+			}
+		}
+		outs := array(cfg, "outbounds")
+		if len(outs) > 0 {
+			first, _ := outs[0].(object)
+			return str(first, "tag") == tag
+		}
+		return false
+	}
+	for _, member := range d.Outbounds {
+		tag := str(member, "tag")
+		if routed(b, tag) && !routed(a, tag) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

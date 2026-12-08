@@ -456,7 +456,7 @@ function TransitRow({
               </span>
               {placement.state !== "ready" && (
                 <span>
-                  {t("Текущих входов", "Current inbounds")}{" "}
+                  {t("Исходных входов", "Original inbounds")}{" "}
                   {placement.previous_listeners} ·{" "}
                   {t(
                     "Новых входов в служебном скваде",

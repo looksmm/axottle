@@ -98,3 +98,49 @@ func attachPlacements(branches []poolDisplay, stages map[string]*transitSummary)
 		}
 	}
 }
+
+func (s *Server) checkRollbackDestinations(ctx context.Context, c bridgeConnection, project, flow string, p profilePlan) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id FROM fork_transit_drafts WHERE flow_id=$1 AND origin=$2 AND host=$3 AND entry=$4 AND state='saved'`, flow, c.Origin, p.Host, p.Profile)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		d, err := s.stageRecord(ctx, project, flow, id, c.Origin, p.Host, p.Profile)
+		if err != nil {
+			return err
+		}
+		gained, err := d.Material.Draft.GainsRoute(p.Data.After, p.Data.Before)
+		if err != nil {
+			return err
+		}
+		if !gained {
+			continue
+		}
+		rec, state, err := s.receipt(ctx, flow, id)
+		if err != nil || rec == nil || state != "ready" {
+			return errors.New(d.Name + " — перед откатом нужно подключить ноду")
+		}
+		snap, err := s.placementSnapshot(ctx, c, d, rec)
+		if err != nil {
+			return err
+		}
+		if !snap.ready() {
+			return errors.New(d.Name + " — привязка для отката не готова")
+		}
+	}
+	return nil
+}

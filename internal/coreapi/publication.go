@@ -251,6 +251,12 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if input.Action == "rollback" && plan.State == "applied" {
+		if err := s.checkRollbackDestinations(ctx, c, project, flow, plan); err != nil {
+			failure(w, 409, err.Error())
+			return
+		}
+	}
 	s.runPublication(w, r, c, plan, input.Action, prof.Config)
 }
 

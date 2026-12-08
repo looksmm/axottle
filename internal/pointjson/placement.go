@@ -62,6 +62,11 @@ func ServiceAccess(ctx context.Context, origin, token, name, identity string) (S
 	if !uuid.MatchString(id) {
 		return squad, errors.New("служебная учётная запись не привязана к скваду моста")
 	}
+	return readServiceSquad(ctx, api, name, id)
+}
+
+func readServiceSquad(ctx context.Context, api upstream, name, id string) (ServiceSquad, error) {
+	var squad ServiceSquad
 	if err := api.call(ctx, "GET", "/internal-squads/"+id, nil, &squad); err != nil {
 		return squad, err
 	}
@@ -113,4 +118,16 @@ func ChangeSquadInbounds(ctx context.Context, origin, token, id string, ids []st
 		}
 	}
 	return (upstream{origin, token}).call(ctx, "PATCH", "/internal-squads", map[string]any{"uuid": id, "inbounds": ids}, nil)
+}
+
+func TransitNodeByID(ctx context.Context, origin, token, id string) (TransitNode, error) {
+	var n TransitNode
+	if !uuid.MatchString(id) {
+		return n, errors.New("неверный UUID ноды")
+	}
+	err := (upstream{origin, token}).call(ctx, "GET", "/nodes/"+id, nil, &n)
+	if err == nil && n.ID != id {
+		err = errors.New("Remnawave вернул другую ноду")
+	}
+	return n, err
 }
