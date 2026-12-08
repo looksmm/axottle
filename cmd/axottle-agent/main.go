@@ -165,6 +165,9 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(version.Current())
 		return nil
 	}
+	if len(args) == 1 && args[0] == "collect-network" {
+		return writeNetworkReport(ctx)
+	}
 	if len(args) == 1 && args[0] == "collect-services" {
 		return writeServiceReport(ctx, serviceFile)
 	}
@@ -246,7 +249,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		checkBinary = filepath.Join(filepath.Dir(exe), "xray")
 	}
-	var lastServices time.Time
+	var lastServices, lastNetwork time.Time
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -258,6 +261,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		if err == nil {
 			lastServices = sendServiceReport(ctx, s, lastServices)
+			lastNetwork = sendNetworkReport(ctx, s, lastNetwork)
 		}
 		if err != nil && ctx.Err() == nil {
 			if code == 401 {

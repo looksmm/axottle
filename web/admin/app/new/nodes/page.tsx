@@ -7,6 +7,7 @@ import { FormField, Input } from "@/components/new/input";
 import { request } from "@/lib/api";
 import { useSession, useText } from "@/lib/state";
 
+import { NodeNetwork } from "./network";
 import { NodeServices } from "./services";
 
 type XrayCheck = { state: "queued" | "running" | "done"; result?: string; sha256?: string; finished_at?: string };
@@ -104,11 +105,12 @@ function ProjectNodes({ project }: { project: string }) {
     <Card className="space-y-3 p-4">
       {nodes === null ? t("Загрузка…", "Loading…") : nodes.length === 0 ? t("В проекте пока нет нод", "No nodes in this project yet") :
         nodes.map(n => <div key={n.id} className="flex flex-wrap items-center justify-between gap-3">
-          <div><strong>{n.name}</strong><div className="text-sm text-[var(--axo-text-muted)]">
+          <div className="min-w-0 max-w-full"><strong>{n.name}</strong><div className="text-sm text-[var(--axo-text-muted)]">
             {status[n.status] || n.status}{n.agent_version && " · " + n.agent_version}
             {n.last_seen_at && " · " + t("Последняя связь", "Last seen") + " " + new Date(n.last_seen_at).toLocaleString()}
           </div>
             {n.agent_version && <NodeServices project={project} path={path + "/" + encodeURIComponent(n.id)} />}
+            {n.agent_version && session.can("security.view") && <NodeNetwork project={project} path={path + "/" + encodeURIComponent(n.id)} />}
             {n.xray_check && <div role="status" className="text-sm" title={n.xray_check.sha256}>
               Xray · {checkLabels[n.xray_check.result || n.xray_check.state]}
               {n.xray_check.finished_at && " · " + new Date(n.xray_check.finished_at).toLocaleString()}

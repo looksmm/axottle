@@ -43,7 +43,7 @@ type Server struct {
 	credentialBoundary *auth.CredentialBoundaryFile
 }
 
-const sourceSchema = agentSchema + serviceStatusSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
+const sourceSchema = agentSchema + serviceStatusSchema + networkSchema + referenceSchema + checkSchema + archiveSchema + bridgeSchema + publicationSchema + `
  ALTER TABLE fork_flow_archives ADD COLUMN IF NOT EXISTS restored_active integer NOT NULL DEFAULT 0;`
 
 func Open(ctx context.Context, cfg Config) (*Server, error) {
@@ -55,8 +55,8 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var legacy bool
 	if cfg.SourceEngine {
-		var legacy bool
 		if err := database.QueryRowContext(ctx, "SELECT to_regclass('schema_migrations') IS NOT NULL").Scan(&legacy); err != nil {
 			database.Close()
 			return nil, err
@@ -82,6 +82,12 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		if _, err := database.ExecContext(ctx, sourceSchema); err != nil {
 			database.Close()
 			return nil, err
+		}
+		if legacy {
+			if err := importGuardReference(ctx, database.DB); err != nil {
+				database.Close()
+				return nil, err
+			}
 		}
 	}
 	s := &Server{secrets: secrets, sourceEngine: cfg.SourceEngine, db: database, auth: auth.NewService(database, logger), setup: setup.NewService(database, logger),
@@ -175,6 +181,8 @@ func (s *Server) routes() {
 		private.HandleFunc("POST /api/v1/projects/{id}/nodes/{node}/xray-check", s.guard(auth.PermNodesOperate, s.projectNodes(s.requestXrayCheck)))
 		s.mux.HandleFunc("POST /agent/v1/xray-check/result", s.finishXrayCheck)
 		private.HandleFunc("GET /api/v1/projects/{id}/nodes/{node}/services", s.guard(auth.PermNodesView, s.projectNodes(s.nodeServices)))
+		private.HandleFunc("GET /api/v1/projects/{id}/nodes/{node}/network-status", s.guard(auth.PermSecurityView, s.guard(auth.PermNodesView, s.projectNodes(s.nodeNetwork))))
+		s.mux.HandleFunc("POST /agent/v1/network-status", s.receiveNetwork)
 		s.mux.HandleFunc("POST /agent/v1/service-status", s.receiveServices)
 		s.mux.HandleFunc("POST /agent/v1/enroll", s.enrollAgent)
 		s.mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)
@@ -193,7 +201,10 @@ func (s *Server) guard(permission auth.Permission, next http.HandlerFunc) http.H
 }
 
 func decode(w http.ResponseWriter, r *http.Request, value any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	return decodeBounded(w, r, value, 16*1024)
+}
+func decodeBounded(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
 		failure(w, 400, "invalid request body")

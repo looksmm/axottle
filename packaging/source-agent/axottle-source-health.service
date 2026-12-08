@@ -1,6 +1,7 @@
 [Unit]
 Description=Read local service and container states for Axottle Agent
 After=local-fs.target
+Wants=axottle-source-network.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/axottle-source/current/axottle-agent collect-services

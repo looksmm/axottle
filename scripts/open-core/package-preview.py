@@ -72,7 +72,7 @@ def main():
                     if file.is_file():
                         add(archive, file, str(file.relative_to(args.build)))
                 add(archive, root / "packaging/source-agent/install.sh", "install-agent.sh")
-                for unit in ("axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service"):
+                for unit in ("axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service", "axottle-source-network.service"):
                     add(archive, root / "packaging/source-agent" / unit, "systemd/" + unit)
                 add(archive, args.build / "build.json", "build.json")
                 add(archive, root / "LICENSE", "LICENSE")

@@ -11,7 +11,7 @@ bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 base=/usr/local/lib/axottle-source
 state=/var/lib/axottle-source-agent
 user=axottle-source-agent
-units=(axottle-source-agent.service axottle-source-health.service axottle-source-health.timer)
+units=(axottle-source-agent.service axottle-source-health.service axottle-source-health.timer axottle-source-network.service)
 exec 9>/run/lock/axottle-source-install.lock
 flock -n 9 || { echo 'Another source-agent installation is in progress' >&2; exit 1; }
 version=$(python3 - "$bundle" "$panel" <<'PY'
@@ -77,8 +77,14 @@ restore() {
     set +e
     if [[ -n $previous ]]; then
         ln -s "$previous" "$tmp/rollback"; mv -Tf "$tmp/rollback" "$base/current"
+        for unit in "${units[@]}"; do
+            if [[ ! -e $base/current/systemd/$unit && -L /etc/systemd/system/$unit ]]; then
+                systemctl stop "$unit"
+                rm -f "/etc/systemd/system/$unit"
+            fi
+        done
     else
-        systemctl stop axottle-source-agent.service axottle-source-health.timer axottle-source-health.service
+        systemctl stop axottle-source-agent.service axottle-source-health.timer axottle-source-health.service axottle-source-network.service
     fi
     ((enabled)) || systemctl disable axottle-source-agent.service
     ((timer_enabled)) || systemctl disable axottle-source-health.timer
@@ -102,6 +108,6 @@ done
 systemctl daemon-reload
 systemctl enable axottle-source-agent.service axottle-source-health.timer
 systemctl restart axottle-source-agent.service
-systemctl start axottle-source-health.timer axottle-source-health.service
+systemctl start axottle-source-health.timer axottle-source-health.service axottle-source-network.service
 systemctl is-active --quiet axottle-source-agent.service
 echo "Source Agent $version is active"

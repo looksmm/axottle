@@ -1,0 +1,23 @@
+[Unit]
+Description=Read local sockets and firewall rules for Axottle Agent
+After=local-fs.target
+[Service]
+Type=oneshot
+Group=axottle-source-agent
+ExecStart=/usr/local/lib/axottle-source/current/axottle-agent collect-network
+RuntimeDirectory=axottle-source-network
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=15
+UMask=0027
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev bpf
