@@ -235,9 +235,10 @@ function opsAgentPanel(box,node) {
       const actions=opsActions(body);
       opsButton(actions,'Проверить обновления',show);
       opsLink(actions,'Релиз на GitHub','https://github.com/looksmm/axottle/releases/tag/'+pkg.tag);
-      if(installed&&fresh&&newer){
-        if(p.manager_target===pkg.version)opsText(body,'Обновление заказано для этой ноды. Ожидаем подтверждения версии.');
-        else opsButton(actions,'Установить '+pkg.version,async()=>{
+      const decision=fleetDecision(p),pending=decision.pending;
+      if(pending)opsText(body,decision.label);
+      else if(installed&&fresh&&newer){
+        opsButton(actions,'Установить '+pkg.version,async()=>{
           await opsWrite(path,'PUT',{agent:p.agent,manager_target:pkg.version,installed_manager:p.installed_manager});
           if(live())await show();
         });
@@ -278,7 +279,7 @@ function opsAgentPanel(box,node) {
       }
       for(const d of body.querySelectorAll('details'))d.open=openSections.includes(d.firstElementChild?.textContent);
       box.dataset.packageReady='true';
-      timer=setTimeout(()=>{if(live())void show();},60000);
+      timer=setTimeout(()=>{if(live())void show();},pending?20000:60000);
     }catch(e){if(live()&&seq===generation){body.replaceChildren();opsText(body,e.message);opsButton(body,'Повторить проверку',show);}}
   }
   opsText(body,'Получаем версии…');void show();
@@ -287,12 +288,27 @@ function fleetDecision(p,now=Date.now()){
   const target=opsVersion(p.package?.version),installed=opsVersion(p.installed_manager);
   if(!target)throw Error('Не удалось определить версию релиза looksmm.');
   if(!installed)return {label:'Требуется установка пакета',install:false};
-  const seen=Date.parse(p.last_poll);
-  if(!Number.isFinite(seen)||seen>now||now-seen>35*60000)return {label:'Ожидаем связь с пакетом',install:false};
+  const seen=Date.parse(p.last_poll),fresh=Number.isFinite(seen)&&seen<=now+60000&&now-seen<=35*60000;
   const part=target.findIndex((v,i)=>v!==installed[i]);
+  const ordered=opsVersion(p.manager_target),difference=ordered?ordered.findIndex((v,i)=>v!==installed[i]):-1;
+  if(difference>=0&&ordered[difference]>installed[difference]){
+    const requested=Date.parse(p.requested_at||p.changed_at);
+    const report=p.update_state||(Number.isFinite(requested)&&seen>=requested?p.helper_state:'');
+    const problems={failed:'Нода сообщила об ошибке установки',network_error:'Нода не смогла связаться с источником обновления',integrity:'Ошибка проверки подлинности пакета',disk_space:'На ноде недостаточно места',busy:'Нода занята',previous_failure:'Предыдущая установка завершилась ошибкой',unverified_local:'Нода не подтвердила локальный файл',restored:'Нода восстановила предыдущую версию'};
+    let label;
+    if(problems[report])label=problems[report];
+    else if(!fresh)label='Нет свежего отчёта от ноды';
+    else if(Number.isFinite(requested)&&now-requested>35*60000)label='Подтверждение версии задерживается';
+    else if(report==='manager_staged')label='Пакет записан · ждём запуска версии '+p.manager_target;
+    else if(report==='checking')label='Нода проверяет обновление';
+    else label='В очереди до следующего опроса ноды (обычно до 16 мин)';
+    const at=Date.parse(p.update_reported_at);
+    if(Number.isFinite(at)&&report)label+=' · отчёт '+new Date(at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+    return {label,install:false,pending:true};
+  }
+  if(!fresh)return {label:'Ожидаем связь с пакетом',install:false};
   if(part<0)return {label:'Версия подтверждена нодой',install:false};
   if(target[part]<installed[part])return {label:'Установлена более новая версия',install:false};
-  if(p.manager_target===p.package.version)return {label:'Заказано · ожидаем ноду',install:false};
   return {label:'Доступно обновление',install:true};
 }
 function fleetSelection(){
@@ -321,57 +337,88 @@ function openFleetPackages(trigger,openNative){
   const footer=opsActions(content);
   opsButton(footer,'Базовый Axottle Agent…',()=>{box.close();openNative();});
   const update=flowButton('Обновить выбранные'),refresh=flowButton('Проверить версии','ghost');bar.append(update,refresh);
-  const scope=fleetSelection(),selected=new Set(scope.map(n=>n.id));
-  update.onclick=()=>load(true);refresh.onclick=()=>load(false);
-  let running=false;
-  async function load(install){
+  const scope=fleetSelection(),selected=new Set(scope.map(n=>n.id)),rows=new Map();
+  const status=element('p','Получаем версии нод…',diagText);status.setAttribute('role','status');list.append(status);
+  let running=false,timer;
+  update.onclick=()=>load('install');refresh.onclick=()=>load('refresh');
+  box.addEventListener('close',()=>clearTimeout(timer),{once:true});
+  function schedule(){
+    clearTimeout(timer);
+    if(live()&&[...rows.values()].some(r=>r.pending)){
+      timer=setTimeout(()=>{if(!live())return;if(document.hidden)schedule();else void load('watch');},20000);
+    }
+  }
+  function draw(row,p,n){
+    const decision=fleetDecision(p);
+    row.pending=!!decision.pending;row.available=decision.install;
+    row.state.textContent='Axottle '+(p.runtime_version||'—')+' · looksmm '+(p.installed_manager||'—')+' · '+decision.label;
+    row.choice.hidden=!decision.install;
+    row.check.checked=decision.install&&selected.has(n.id);
+    return decision;
+  }
+  function rowFor(n){
+    if(rows.has(n.id))return rows.get(n.id);
+    const box=element('div','','grid gap-1');list.append(box);
+    opsLink(box,n.name,'/new/nodes/'+encodeURIComponent(n.id));
+    const state=element('span','Проверяем…',diagText),choice=element('label','',diagStyle),check=element('input');
+    choice.hidden=true;check.type='checkbox';choice.append(check,document.createTextNode(' Выбрать '+n.name));box.append(state,choice);
+    const row={state,choice,check,available:false,pending:false};rows.set(n.id,row);
+    check.onchange=()=>{if(check.checked)selected.add(n.id);else selected.delete(n.id);buttons();};
+    return row;
+  }
+  function buttons(){
+    update.disabled=running||![...rows].some(([id,row])=>row.available&&selected.has(id));refresh.disabled=running;
+  }
+  async function load(mode){
     if(running||!live())return;
-    const requested=new Set(selected);selected.clear();
-    running=true;flowBusy(install?update:refresh,true);update.disabled=true;refresh.disabled=true;list.replaceChildren();
-    const status=element('p',install?'Сверяем версии перед обновлением…':'Получаем версии нод…',diagText);status.setAttribute('role','status');list.append(status);
-    let available=0;
+    clearTimeout(timer);running=true;buttons();
+    const requested=new Set(selected),watch=mode==='watch';
+    if(!watch)flowBusy(mode==='install'?update:refresh,true);
     try{
-      let nodes=scope;
-      if(scope.length>4){
+      let nodes=watch?scope.filter(n=>rows.get(n.id)?.pending):scope;
+      if(!watch&&scope.length>4){
         const data=await opsGet('nodes');
         if(!Array.isArray(data.nodes))throw Error('Список нод недоступен.');
         const enrolled=new Set(data.nodes.filter(n=>n.agent_version).map(n=>n.id));
         nodes=scope.filter(n=>enrolled.has(n.id));
+        for(const n of scope)if(!enrolled.has(n.id)&&rows.has(n.id)){
+          const row=rows.get(n.id);row.available=row.pending=false;row.choice.hidden=true;row.state.textContent='Агент не зарегистрирован.';
+        }
       }
       if(!live())return;
-      status.textContent=nodes.length?'Проверяем пакеты…':'Выберите в списке ноды с зарегистрированным агентом.';
-      // Keep at most two policy reads or writes active against a small panel.
       let cursor=0;
       async function worker(){
         while(live()&&cursor<nodes.length){
-          const n=nodes[cursor++],path='flow-tools/agent-policy/'+encodeURIComponent(n.id);
-          const row=element('div','','grid gap-1');list.append(row);
-          opsLink(row,n.name,'/new/nodes/'+encodeURIComponent(n.id));
-          const state=element('span','Проверяем…',diagText);row.append(state);
+          const n=nodes[cursor++],path='flow-tools/agent-policy/'+encodeURIComponent(n.id),row=rowFor(n);
+          let sent=false;
           try{
             const p=await opsGet(path);if(!live())return;
-            const result=fleetDecision(p);
-            let label=result.label;
-            if(install&&requested.has(n.id)&&result.install){
-              await opsWrite(path,'PUT',{agent:p.agent,manager_target:p.package.version,installed_manager:p.installed_manager});
-              label='Заказано · ожидаем подтверждение ноды';
-            }else if(result.install){
-              available++;
-              const choice=element('label','',diagStyle),check=element('input');check.type='checkbox';
-              check.checked=requested.has(n.id);if(check.checked)selected.add(n.id);
-              check.onchange=()=>{if(check.checked)selected.add(n.id);else selected.delete(n.id);update.disabled=running||!selected.size;};
-              choice.append(check,document.createTextNode(' Выбрать '+n.name));row.append(choice);
+            const decision=draw(row,p,n);
+            if(mode==='install'&&requested.has(n.id)&&decision.install){
+              sent=true;
+              const receipt=await opsWrite(path,'PUT',{agent:p.agent,manager_target:p.package.version,installed_manager:p.installed_manager});
+              if(!live())return;
+              draw(row,receipt,n);
             }
-            state.textContent='Axottle '+(p.runtime_version||'—')+' · looksmm '+(p.installed_manager||'—')+' · '+label;
-          }catch(e){state.textContent=e.message;}
+          }catch(e){
+            if(!live())return;
+            row.state.textContent=sent?'Ответ на заказ не получен. Сверяем состояние ноды.':e.message;
+            row.pending=sent||row.pending;row.available=false;row.choice.hidden=true;
+          }
         }
       }
       await Promise.all([worker(),worker()]);
-      if(live()&&nodes.length)status.textContent=available?'Доступно обновлений: '+available:'Проверка завершена.';
+      if(live()){
+        const all=[...rows.values()],pending=all.filter(r=>r.pending).length,available=all.filter(r=>r.available).length;
+        status.textContent=pending?'В ожидании подтверждения: '+pending:available?'Доступно обновлений: '+available:nodes.length?'Проверка завершена.':'Выберите в списке ноды с зарегистрированным агентом.';
+      }
     }catch(e){if(live())status.textContent=e.message;}
-    finally{running=false;if(live()){flowBusy(install?update:refresh,false);update.disabled=!selected.size;refresh.disabled=false;}}
+    finally{
+      running=false;
+      if(live()){if(!watch)flowBusy(mode==='install'?update:refresh,false);buttons();schedule();}
+    }
   }
-  void load(false);
+  void load('refresh');
 }
 function connectFleetUpdate(){
   if(location.pathname.replace(/\/$/,'')!=='/new/nodes'||!project())return;

@@ -40,3 +40,17 @@ test('fork upgrades use the reported package, independently of the upstream runt
   }
   assert.match(sandbox.fleetDecision({...state,installed_manager:'2026.12.12'},now).label,/подтверждена нодой/);
 });
+
+test('manual package progress distinguishes pickup, staging, failure and actual activation',()=>{
+  const now=Date.now(),stamp=age=>new Date(now-age*60000).toISOString();
+  const p={package:{version:'2026.12.12'},installed_manager:'2026.12.10',manager_target:'2026.12.12',requested_at:stamp(12),last_poll:stamp(14),helper_state:'failed'};
+  const view=overrides=>sandbox.fleetDecision({...p,...overrides},now);
+  assert.match(view({}).label,/очереди/);
+  assert.match(view({last_poll:stamp(1),helper_state:'checking'}).label,/проверяет/);
+  assert.match(view({last_poll:stamp(1),update_state:'manager_staged'}).label,/Пакет записан/);
+  assert.match(view({last_poll:stamp(1),update_state:'network_error'}).label,/связаться/);
+  assert.match(view({requested_at:stamp(45),last_poll:stamp(1)}).label,/ошибке/);
+  assert.match(view({requested_at:stamp(45),last_poll:stamp(1),helper_state:'checking'}).label,/задерживается/);
+  assert.match(view({installed_manager:p.manager_target}).label,/подтверждена нодой/);
+  assert.equal(view({package:{version:'2026.12.13'}}).pending,true);
+});
