@@ -256,6 +256,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 			return
 		}
+		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-publication"); ok {
+			nodediag.PublishSite(w, request, node, s.engine.ReadJSON, s.engine.PostJSON)
+			return
+		}
 		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-check"); ok {
 			nodediag.CheckSite(w, request, node, s.engine.ReadJSON)
 			return
@@ -312,11 +316,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.engine.ProjectedProxy(siterecovery.Installer).ServeHTTP(w, request)
 		return
 	}
-	if node := nodediag.InstallNode(request); node != "" {
+	node, deployment := nodediag.InstallNode(request), nodediag.InstallDeployment(request)
+	if node != "" || deployment != "" {
 		started := time.Now()
 		s.engine.ProjectedProxy(func(resp *http.Response) error {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				nodediag.FollowInstall(request, node, started, s.engine.ReadJSON, s.engine.PostEmptyJSON)
+				if node == "" {
+					node = nodediag.DeploymentNode(request, deployment, s.engine.ReadJSON)
+				}
+				if node != "" {
+					nodediag.FollowInstall(request, node, started, s.engine.ReadJSON, s.engine.PostEmptyJSON, s.engine.PostJSON)
+				}
 			}
 			return nil
 		}).ServeHTTP(w, request)

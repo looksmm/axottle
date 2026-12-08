@@ -89,6 +89,73 @@ const siteLabels={
   connection_error:'не удалось подключиться',read_error:'соединение прервалось при чтении',
   page_too_large:'страница превышает лимит проверки'
 };
+const publicationLabels = {
+  publishing:'Проверяем адреса, порт и конфигурацию Nginx…',
+  verified:'HTTPS работает. Содержимое совпало с установленным шаблоном.',
+  busy:'Проверки заняты. Повторите позже.',
+  unavailable_target:'Проверьте привязку домена к ноде.',
+  certificate_pending:'Дождитесь выпуска действительного сертификата для этого домена.',
+  verification_pending:'Запустите штатную проверку файлов установленного шаблона.',
+  addresses_unverified:'Сверьте A и AAAA с адресами интерфейсов ноды.',
+  flow_owns_node:'Нода назначена в Flow. Проверьте публичный вход в этом Flow и его привязку к локальному сайту.',
+  flow_unknown:'Панель не смогла проверить привязку ноды к Flow.',
+  listener_unknown:'Агент не подтвердил состояние TCP 443.',
+  port_in_use:'Порт 443 занят. Откройте диагностику сайта, чтобы увидеть владельца и проверить маршрут до Nginx.',
+  config_unrecognized:'У сайта нестандартная конфигурация Nginx. Проверьте её в редакторе.',
+  config_invalid:'Nginx отклонил конфигурацию. Откройте задачу проверки в журнале агента.',
+  deployment_changed:'Пока шла проверка, установка изменилась. Проверьте текущий шаблон.',
+  apply_unconfirmed:'Агент не подтвердил применение. Проверьте журнал задачи и доступность HTTPS.',
+  external_check_failed:'Проверка HTTPS с панели не прошла. Сверьте DNS, сетевой экран и сертификат.'
+};
+function publicSiteStatus(container,node) {
+  let panel=container.querySelector(':scope > [data-axo-public-site]');
+  if(panel && panel.dataset.axoPublicSite===node)return;
+  panel?.remove();
+  panel=element('div','',diagBox);panel.dataset.axoPublicSite=node;
+  const message=element('p','Проверяем публичный HTTPS…',diagText);
+  message.setAttribute('role','status');
+  panel.append(message);container.append(panel);
+  const scope=project(), prefix='/api/v1/node-diagnostics/nodes/'+encodeURIComponent(node);
+  const headers={'X-Axottle-Check':'site'};
+  const visible=()=>panel.isConnected && project()===scope;
+  async function show(result) {
+    if(!visible())return;
+    if(result.state==='publishing'){
+      message.textContent=publicationLabels.publishing;
+      for(let i=0;i<95 && result.state==='publishing';i++){
+        await pause(2000);if(!visible())return;
+        result=await query(prefix+'/site-publication','GET',headers);
+      }
+    }
+    if(!visible())return;
+    const checks=(result.checks||[]).map(c=>c.address+' · '+(c.http_status?'HTTP '+c.http_status+' · ':'')+(siteLabels[c.state]||c.state));
+    message.textContent=[publicationLabels[result.state]||'Проверку можно повторить.',...checks].join(' · ');
+    actions(result.state);
+  }
+  function actions(state){
+    const advice=[...container.children].find(el=>el.tagName==='P' && el.textContent.startsWith('Внешний HTTPS-доступ ещё не подтверждён'));
+    if(advice)advice.hidden=state==='verified';
+    panel.querySelector(':scope > button')?.remove();
+    if(state==='verified')return;
+    const b=mountButton(panel,'publish-site','Проверить и восстановить HTTPS',async()=>{
+      b.disabled=true;
+      try{await show(await query(prefix+'/site-publication','POST',headers));}
+      catch(e){if(visible()){message.textContent=e.message;b.disabled=false;}}
+    });
+  }
+  (async()=>{
+    try{
+      const latest=await query(prefix+'/site-publication','GET',headers);
+      if(!visible())return;
+      if(latest.state==='publishing'){await show(latest);return;}
+      const r=await query(prefix+'/site-check','POST',headers);
+      if(!visible())return;
+      message.textContent='HTTPS с панели · '+[r.domain,r.http_status && ('HTTP '+r.http_status),siteLabels[r.state]||r.state].filter(Boolean).join(' · ');
+      if(latest.state!=='idle' && latest.state!=='verified' && r.state!=='verified')message.textContent+=' · '+(publicationLabels[latest.state]||'');
+      actions(r.state);
+    }catch(e){if(visible()){message.textContent=e.message;actions('error');}}
+  })();
+}
 function localSitePort(container) {
   const match=container?.textContent.match(/127\.0\.0\.1:(\d{1,5})\b/);
   const port=Number(match?.[1]);
@@ -123,7 +190,10 @@ async function checkRow(button,cell,domain) {
     const {deployments}=await api('/api/v1/decoy/deployments');
     const matches=deployments.filter(d=>d.domain===domain);
     if(matches.length!==1)throw Error('Не удалось однозначно определить установку этого домена.');
-    if(current(scope))await siteResults(scope,matches[0].node_id,true,localSitePort(cell));
+    if(current(scope)){
+      await siteResults(scope,matches[0].node_id,true,localSitePort(cell));
+      if(current(scope))publicSiteStatus(scope.box,matches[0].node_id);
+    }
   }catch(e){reportError(scope,e);}finally{done(scope);}
 }
 function rows() {
@@ -264,6 +334,11 @@ function diagnosticControls() {
   const node=location.pathname.match(/^\/new\/nodes\/([\w-]+)\/?$/)?.[1];
   if(node){
     const hint=document.querySelector('main button[title="Скрыть подсказку SelfSteal"]')?.parentElement;
+    if(hint)publicSiteStatus(hint,node);
+    if(!hint && new URLSearchParams(location.search).get('tab')==='domains'){
+      const header=document.evaluate("//main//*[text()='Существующий SelfSteal']",document,null,XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;
+      if(header?.parentElement)publicSiteStatus(header.parentElement,node);
+    }
     const actions=hint?.querySelector('a[href="/new/connection-units"]')?.parentElement;
     if(actions)mountButton(actions,'node-site','Диагностика сайта',async b=>{
       const scope=output(b,hint);

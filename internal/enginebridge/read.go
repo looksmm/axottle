@@ -1,6 +1,7 @@
 package enginebridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,6 +18,15 @@ func (c *Client) ReadJSON(r *http.Request, path string, result any) int {
 // PostEmptyJSON sends a native operation under the same operator permissions.
 func (c *Client) PostEmptyJSON(r *http.Request, path string, result any) int {
 	return c.callJSON(r, http.MethodPost, path, strings.NewReader("{}"), result)
+}
+
+// PostJSON submits a typed native task under the initiating operator's session.
+func (c *Client) PostJSON(r *http.Request, path string, body any, result any) int {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return http.StatusBadRequest
+	}
+	return c.callJSON(r, http.MethodPost, path, bytes.NewReader(raw), result)
 }
 
 func (c *Client) callJSON(r *http.Request, method, path string, bodyReader io.Reader, result any) int {
