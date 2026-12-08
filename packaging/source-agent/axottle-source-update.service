@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply a signed Axottle Agent update requested for this node
+After=network-online.target axottle-source-agent.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/axottle-source/current/update.py
+TimeoutStartSec=6min
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0022

@@ -21,13 +21,16 @@ const agentSchema = `CREATE TABLE IF NOT EXISTS fork_agent_nodes (
 CREATE INDEX IF NOT EXISTS fork_agent_nodes_project ON fork_agent_nodes(project_id,name,id);`
 
 type agentNode struct {
-	CanCheck bool       `json:"can_check_xray"`
-	Check    *nodeCheck `json:"xray_check,omitempty"`
-	ID       string     `json:"id"`
-	Name     string     `json:"name"`
-	Status   string     `json:"status"`
-	LastSeen *time.Time `json:"last_seen_at"`
-	Version  string     `json:"agent_version"`
+	Update       *updateJob `json:"update,omitempty"`
+	Available    string     `json:"available_agent,omitempty"`
+	UpdaterReady bool       `json:"updater_ready"`
+	CanCheck     bool       `json:"can_check_xray"`
+	Check        *nodeCheck `json:"xray_check,omitempty"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Status       string     `json:"status"`
+	LastSeen     *time.Time `json:"last_seen_at"`
+	Version      string     `json:"agent_version"`
 }
 
 func (s *Server) projectNodes(next http.HandlerFunc) http.HandlerFunc {
@@ -46,8 +49,8 @@ func (s *Server) listAgentNodes(w http.ResponseWriter, r *http.Request) {
       WHEN n.enrolled_at IS NULL AND n.enroll_until <= NOW() THEN 'expired'
       WHEN n.enrolled_at IS NULL THEN 'pending'
       WHEN n.last_seen_at > NOW()-interval '90 seconds' THEN 'online' ELSE 'offline' END,
- n.can_check_xray,COALESCE(c.state,''),COALESCE(c.result,''),COALESCE(c.digest,''),c.finished_at
- FROM fork_agent_nodes n LEFT JOIN fork_agent_xray_checks c ON c.node_id=n.id
+ n.can_check_xray,COALESCE(c.state,''),COALESCE(c.result,''),COALESCE(c.digest,''),c.finished_at, n.update_arch, COALESCE(n.updater_seen>now()-interval '3 minutes',false), COALESCE(u.id,''),COALESCE(u.previous,''),COALESCE(u.target,''),COALESCE(u.state,''),COALESCE(u.reason,'')
+ FROM fork_agent_nodes n LEFT JOIN fork_agent_xray_checks c ON c.node_id=n.id LEFT JOIN fork_agent_updates u ON u.node_id=n.id
  WHERE n.project_id=$1 ORDER BY n.name,n.id`, r.PathValue("id"))
 	if err != nil {
 		failure(w, 500, "nodes unavailable")
@@ -58,10 +61,16 @@ func (s *Server) listAgentNodes(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var n agentNode
 		var check nodeCheck
-		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &n.LastSeen, &n.Status, &n.CanCheck, &check.State, &check.Result, &check.Digest, &check.Finished); err != nil {
+		var arch string
+		var job updateJob
+		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &n.LastSeen, &n.Status, &n.CanCheck, &check.State, &check.Result, &check.Digest, &check.Finished, &arch, &n.UpdaterReady, &job.ID, &job.Previous, &job.Target, &job.State, &job.Reason); err != nil {
 			failure(w, 500, "nodes unavailable")
 			return
 		}
+		if job.ID != "" {
+			n.Update = &job
+		}
+		n.Available = s.availableAgent(arch)
 		if check.State != "" {
 			n.Check = &check
 		}

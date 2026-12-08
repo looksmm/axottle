@@ -11,7 +11,8 @@ import { NodeNetwork } from "./network";
 import { NodeServices } from "./services";
 
 type XrayCheck = { state: "queued" | "running" | "done"; result?: string; sha256?: string; finished_at?: string };
-type Node = { id: string; name: string; status: string; last_seen_at: string | null; agent_version: string; can_check_xray: boolean; xray_check?: XrayCheck };
+type AgentUpdate = { id: string; previous: string; target: string; state: string; reason?: string };
+type Node = { updater_ready: boolean; available_agent?: string; update?: AgentUpdate; id: string; name: string; status: string; last_seen_at: string | null; agent_version: string; can_check_xray: boolean; xray_check?: XrayCheck };
 type Invitation = { enrollment_token: string; expires_at: string };
 
 export default function Nodes() {
@@ -39,7 +40,7 @@ function ProjectNodes({ project }: { project: string }) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     }
   }, [path, project]);
-  const checking = nodes?.some(n => n.xray_check && n.xray_check.state !== "done") ?? false;
+  const checking = nodes?.some(n => (n.xray_check && n.xray_check.state !== "done") || ["queued","running"].includes(n.update?.state || "")) ?? false;
   useEffect(() => {
     void refresh();
     const id = setInterval(() => { if (!document.hidden) void refresh(); }, checking ? 3000 : 30000);
@@ -55,6 +56,30 @@ function ProjectNodes({ project }: { project: string }) {
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   }
+  async function updateAgent(n: Node) {
+    if (busy || !n.available_agent) return;
+    setBusy(true); setError("");
+    try {
+      await request(path + "/" + encodeURIComponent(n.id) + "/agent-update", {
+        method: "POST", project, body: { from: n.agent_version, target: n.available_agent }
+      });
+      await refresh();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  }
+  const updateLabels: Record<string, string> = {
+    queued: t("Ожидает агента", "Waiting for agent"), running: t("Ожидаем подтверждения версии", "Awaiting version confirmation"),
+    done: t("Обновлён", "Updated"), failed: t("Обновление остановлено", "Update stopped"),
+    rolled_back: t("Прежняя версия восстановлена", "Previous version restored"),
+    rollback_failed: t("Откат не подтверждён", "Rollback unconfirmed")
+  };
+  const reasons: Record<string, string> = {
+    integrity: t("Проверка подписи или файла не прошла", "Signature or file check failed"),
+    download: t("Не удалось получить пакет", "Package download failed"),
+    local_state: t("Состояние службы изменилось", "Service state changed"),
+    health: t("Нет подтверждения от новой службы", "New service did not confirm"),
+    release_changed: t("Доступная сборка или версия ноды изменилась", "Available build or installed version changed")
+  };
   async function check(n: Node) {
     if (busy) return;
     setBusy(true); setError("");
@@ -111,13 +136,29 @@ function ProjectNodes({ project }: { project: string }) {
           </div>
             {n.agent_version && <NodeServices project={project} path={path + "/" + encodeURIComponent(n.id)} />}
             {n.agent_version && session.can("security.view") && <NodeNetwork project={project} path={path + "/" + encodeURIComponent(n.id)} />}
+            {n.status === "online" && !n.updater_ready && <div className="text-sm text-[var(--axo-text-muted)]">
+              {t("Ожидаем связь со службой обновлений", "Waiting for the update service")}
+            </div>}
+            {n.status === "online" && n.updater_ready && !n.available_agent && <div className="text-sm text-[var(--axo-text-muted)]">
+              {t("Для этой ноды пока нет подписанной сборки", "No signed build available for this node")}
+            </div>}
+            {n.updater_ready && n.available_agent === n.agent_version && !n.update && <div className="text-sm">
+              {t("Установлена версия панели", "Matches panel version")}
+            </div>}
+            {n.update && <div role="status" className="text-sm">
+              {updateLabels[n.update.state]} · {n.update.target}
+              {n.update.reason && " · " + (reasons[n.update.reason] || n.update.reason)}
+            </div>}
             {n.xray_check && <div role="status" className="text-sm" title={n.xray_check.sha256}>
               Xray · {checkLabels[n.xray_check.result || n.xray_check.state]}
               {n.xray_check.finished_at && " · " + new Date(n.xray_check.finished_at).toLocaleString()}
             </div>}
           </div>
           <div className="flex items-center gap-2">
-          {session.can("nodes.operate") && ["imported","expired"].includes(n.status) && <Button disabled={busy} onClick={()=>void inviteNode(n)}>{t("Подключить агента","Enroll agent")}</Button>}
+          {session.can("nodes.operate") && ["imported","expired","pending"].includes(n.status) && <Button disabled={busy} onClick={()=>void inviteNode(n)}>{t("Подключить агента","Enroll agent")}</Button>}
+          {session.can("nodes.operate") && n.status === "online" && n.updater_ready && n.available_agent && n.available_agent !== n.agent_version &&
+            <Button disabled={busy || ["running", "queued"].includes(n.update?.state || "")}
+              onClick={() => void updateAgent(n)}>{t("Обновить Agent", "Update Agent")} · {n.available_agent}</Button>}
           {session.can("nodes.operate") && n.can_check_xray && <Button disabled={busy || (!!n.xray_check && n.xray_check.state !== "done")}
             onClick={() => void check(n)}>{t("Проверить Xray", "Check Xray")}</Button>}
           {session.can("nodes.delete") && <Button disabled={busy} onClick={() => void revoke(n)}>{t("Удалить", "Remove")}</Button>}

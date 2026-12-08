@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -62,6 +63,11 @@ def main():
                     raise ValueError("Unexpected file in dependency mirror: " + str(rel))
                 add(archive, file, str(Path("inputs") / rel))
         for arch in ("linux-amd64", "linux-arm64"):
+            # Per-node updates transfer only the Agent. It is covered by the same signed manifest.
+            standalone = stage / (label + "-agent-" + arch)
+            shutil.copyfile(args.build / arch / "axottle-agent", standalone)
+            if digest(standalone) != meta["sha256"][arch + "/axottle-agent"]:
+                raise ValueError("Standalone Agent does not match the build manifest")
             with tarfile.open(stage / (label + "-" + arch + ".tar.gz"), "w:gz", compresslevel=5) as archive:
                 for binary in ("axottle-core", "axottle-engine", "axottle-agent", "xray"):
                     file = args.build / arch / binary
@@ -72,7 +78,9 @@ def main():
                     if file.is_file():
                         add(archive, file, str(file.relative_to(args.build)))
                 add(archive, root / "packaging/source-agent/install.sh", "install-agent.sh")
-                for unit in ("axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service", "axottle-source-network.service"):
+                add(archive, root / "packaging/source-agent/update.py", "update.py")
+                add(archive, root / "packaging/fork/release.pub", "release.pub")
+                for unit in ("axottle-source-update.service", "axottle-source-update.timer", "axottle-source-agent.service", "axottle-source-health.timer", "axottle-source-health.service", "axottle-source-network.service"):
                     add(archive, root / "packaging/source-agent" / unit, "systemd/" + unit)
                 add(archive, args.build / "build.json", "build.json")
                 add(archive, root / "LICENSE", "LICENSE")

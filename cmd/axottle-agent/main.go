@@ -160,6 +160,15 @@ func heartbeat(ctx context.Context, s state) (int, error) {
 	return post(ctx, s.Panel, "/agent/v1/heartbeat", s.Key, versionBody(), http.StatusNoContent)
 }
 
+func verifyIdentity(ctx context.Context, s state) error {
+	status, err := post(ctx, s.Panel, "/agent/v1/identity", s.Key, struct{}{}, http.StatusNoContent)
+	// Older independent Engines only implement authenticated heartbeats.
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		_, err = heartbeat(ctx, s)
+	}
+	return err
+}
+
 func run(ctx context.Context, args []string) error {
 	if len(args) == 1 && args[0] == "version" {
 		fmt.Println(version.Current())
@@ -210,7 +219,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil && status != http.StatusUnauthorized {
 			return err
 		}
-		_, err = heartbeat(ctx, s)
+		err = verifyIdentity(ctx, s)
 		if err == nil {
 			fmt.Println("Agent registered")
 		}
@@ -228,7 +237,7 @@ func run(ctx context.Context, args []string) error {
 		if s.Panel != origin {
 			return errors.New("agent state belongs to another panel")
 		}
-		_, err = heartbeat(ctx, s)
+		err = verifyIdentity(ctx, s)
 		return err
 	}
 	if *panel != "" {
@@ -260,6 +269,13 @@ func run(ctx context.Context, args []string) error {
 			code, err = heartbeat(ctx, s)
 		}
 		if err == nil {
+			if os.Getenv("RUNTIME_DIRECTORY") == "/run/axottle-source-agent" {
+				// The systemd installer verifies the heartbeat of this exact MainPID.
+				stamp := fmt.Sprintf("%d %s\n", os.Getpid(), version.Current())
+				if e := os.WriteFile("/run/axottle-source-agent/heartbeat", []byte(stamp), 0600); e != nil {
+					log.Printf("heartbeat receipt: %v", e)
+				}
+			}
 			lastServices = sendServiceReport(ctx, s, lastServices)
 			lastNetwork = sendNetworkReport(ctx, s, lastNetwork)
 		}

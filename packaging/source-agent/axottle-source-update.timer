@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the Axottle Agent update request for this node
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
