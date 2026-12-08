@@ -63,12 +63,13 @@ func command(ctx context.Context, program string, args ...string) ([]byte, Statu
 
 var ownerPattern = regexp.MustCompile(`\("([^"\\]+)",pid=([0-9]+),`)
 
-func sockets(ctx context.Context, run runner, ipv6 bool) Family {
+func sockets(ctx context.Context, run runner, ipv6 bool, filter ...string) Family {
 	family, wild := "-4", "0.0.0.0"
 	if ipv6 {
 		family, wild = "-6", "::"
 	}
-	data, st := run(ctx, "ss", "-H", "-n", "-l", "-t", "-u", "-p", family)
+	args := append([]string{"-H", "-n", "-l", "-t", "-u", "-p", family}, filter...)
+	data, st := run(ctx, "ss", args...)
 	f := Family{Status: st, Sockets: []Socket{}}
 	if st != OK {
 		return f
@@ -180,11 +181,15 @@ func parseFirewall(raw []byte, st Status) UFW {
 }
 
 type nftItem struct {
-	Table *struct{ Family, Name string }                            `json:"table"`
-	Chain *struct{ Family, Table, Name, Type, Hook, Policy string } `json:"chain"`
-	Rule  *struct {
-		Family, Table, Chain string
-		Expr                 []map[string]json.RawMessage
+	Table *struct{ Family, Name string } `json:"table"`
+	Chain *struct {
+		Family, Table, Name, Type, Hook, Policy string
+		Priority                                *int `json:"prio"`
+	} `json:"chain"`
+	Rule *struct {
+		Family, Table, Chain, Comment string
+		Handle                        uint64
+		Expr                          []map[string]json.RawMessage
 	} `json:"rule"`
 }
 

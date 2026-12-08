@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/looksmm/axottle/internal/networkstatus"
 )
 
 func TestNativeQueueReportsFailuresToTheSameTask(t *testing.T) {
@@ -39,7 +37,7 @@ func TestNativeQueueReportsFailuresToTheSameTask(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	if nativeQueueOnce(t.Context(), server.Client(), server.URL, "fixture") == nil || len(paths) != 3 || paths[1] != "GET /agent/v1/tasks/poll?wait=25" {
+	if nativeQueueOnce(t.Context(), server.Client(), server.URL, "fixture", nativePolicy{}) == nil || len(paths) != 3 || paths[1] != "GET /agent/v1/tasks/poll?wait=25" {
 		t.Fatal(paths)
 	}
 }
@@ -59,7 +57,7 @@ func TestNativeQueueRefusesUnsafeTaskIDsAndCredentials(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	if nativeQueueOnce(t.Context(), server.Client(), server.URL, "fixture") == nil || posts != 1 {
+	if nativeQueueOnce(t.Context(), server.Client(), server.URL, "fixture", nativePolicy{}) == nil || posts != 1 {
 		t.Error("unsafe task id accepted")
 	}
 }
@@ -72,22 +70,10 @@ func TestServiceRequestValidation(t *testing.T) {
 	}
 }
 
-func TestGuardOnlyAcknowledgesTheLivePolicy(t *testing.T) {
-	payload := []byte(`{"node_id":"id","version":1,"hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","rules":[{"id":"smtp","enabled":true,"action":"reject","protocol":"tcp","ports":[25,587]}]}`)
-	present := true
-	observation := networkstatus.Egress{Status: networkstatus.OK, Present: &present, OutputHook: true, Policy: "accept", Rules: []networkstatus.PortRule{{Action: "reject", Protocol: "tcp", Ports: []uint16{587, 25}}}}
-	inspect := func() networkstatus.Egress { return observation }
-	if r, err := inspectGuard(payload, inspect); err != nil || r.Status != "applied" || len(r.AppliedRules) != 1 {
-		t.Fatal(r, err)
-	}
-	observation.Policy = "drop"
-	if r, err := inspectGuard(payload, inspect); err == nil || r.AppliedHash != "" {
-		t.Fatal("different baseline policy acknowledged")
-	}
-	observation.Policy = "accept"
-	observation.Rules[0].Ports = []uint16{25}
-	if r, err := inspectGuard(payload, inspect); err == nil || r.AppliedHash != "" {
-		t.Fatal("partial firewall acknowledged")
+func TestReplayCannotModifyFirewall(t *testing.T) {
+	r := executeProductionTask(t.Context(), productionTask{Kind: "egress_guard.apply", Payload: json.RawMessage(`{}`)}, nativePolicy{})
+	if r.Status != "failed" || r.Result != nil || !strings.Contains(r.Error, "disabled") {
+		t.Fatal(r)
 	}
 }
 
@@ -114,7 +100,7 @@ func TestNativeServiceRetriesResultWithoutPollingAnotherTask(t *testing.T) {
 		}
 	}))
 	defer s.Close()
-	if err := serveNativeQueue(ctx, s.Client(), s.URL, "fixture"); err != nil {
+	if err := serveNativeQueue(ctx, s.Client(), s.URL, "fixture", nativePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	if polls != 1 || len(receipts) != 2 || receipts[0] != receipts[1] {
