@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/bridgecompile"
 
 	"github.com/looksmm/axottle/internal/pointjson"
 )
@@ -35,15 +36,17 @@ const lockPublicationFlow = `SELECT revision,bridge_origin,bridge_host FROM fork
 const latestPublication = `SELECT id,state FROM fork_profile_plans WHERE flow_id=$1 AND revision=$2 ORDER BY created_at DESC,id DESC LIMIT 1`
 
 type planData struct {
+	Changed       []string `json:"changed_paths,omitempty"`
 	Before, After json.RawMessage
 	Consumers     pointjson.Consumers
 	EntryTag      string
 }
 type planInfo struct {
-	ID        string `json:"id"`
-	State     string `json:"state"`
-	HostCount int    `json:"hosts"`
-	NodeCount int    `json:"nodes"`
+	Changed   []string `json:"changed_paths,omitempty"`
+	ID        string   `json:"id"`
+	State     string   `json:"state"`
+	HostCount int      `json:"hosts"`
+	NodeCount int      `json:"nodes"`
 }
 type profilePlan struct {
 	planInfo
@@ -83,6 +86,15 @@ func (s *Server) getProfilePlan(ctx context.Context, project, flow string, rev i
 	}
 	if err = json.Unmarshal(raw, &p.Data); err != nil {
 		return p, err
+	}
+	if p.State == "prepared" {
+		p.Changed = p.Data.Changed
+		if p.Changed == nil {
+			p.Changed, err = bridgecompile.ChangedPaths(p.Data.Before, p.Data.After)
+			if err != nil {
+				return p, err
+			}
+		}
 	}
 	p.HostCount = len(p.Data.Consumers.Hosts)
 	p.NodeCount = len(p.Data.Consumers.Nodes)
@@ -169,8 +181,8 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 			failure(w, 422, "Xray не подтвердил конфигурацию. Проверьте конфиг и доступность файлов геоданных")
 			return
 		}
-		next := planInfo{ID: rand.Text(), State: "prepared", HostCount: len(used.Hosts), NodeCount: len(used.Nodes)}
-		payload, _ := json.Marshal(planData{prof.Config, report.Config, used, tag})
+		next := planInfo{ID: rand.Text(), State: "prepared", Changed: report.Changed, HostCount: len(used.Hosts), NodeCount: len(used.Nodes)}
+		payload, _ := json.Marshal(planData{Before: prof.Config, After: report.Config, Consumers: used, EntryTag: tag, Changed: report.Changed})
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			failure(w, 503, "База недоступна")

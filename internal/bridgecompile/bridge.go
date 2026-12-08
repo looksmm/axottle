@@ -402,10 +402,22 @@ func (c Compiler) compile(graphJSON, profileJSON []byte, inspect bool) (Result, 
 	if err != nil {
 		return result, err
 	}
-	a, _ := parse(before)
-	b, _ := parse(result.Config)
-	diff("", a, b, &result.Changed)
-	return result, nil
+	result.Changed, err = ChangedPaths(before, result.Config)
+	return result, err
+}
+
+func ChangedPaths(before, after json.RawMessage) ([]string, error) {
+	a, err := parse(before)
+	if err != nil {
+		return nil, err
+	}
+	b, err := parse(after)
+	if err != nil {
+		return nil, err
+	}
+	changed := []string{}
+	diff("", a, b, &changed)
+	return changed, nil
 }
 
 // Only paths leave the preview endpoint. Config values may include client IDs or private keys.

@@ -261,6 +261,7 @@ export function BridgeCheck({
 }
 
 type PublicationState = {
+  changed_paths?: string[];
   id: string;
   state: string;
   hosts: number;
@@ -363,6 +364,37 @@ function Publication({ path, project }: { path: string; project: string }) {
         >
           {t("Сверить результат", "Reconcile result")}
         </Button>
+      )}
+      {state === "prepared" && !!plan?.changed_paths?.length && (
+        <details className="w-full text-sm">
+          <summary className="cursor-pointer">
+            {t("Применятся изменения", "Changes to apply")} ·{" "}
+            {Array.from(
+              new Set(
+                plan.changed_paths.map((path) => {
+                  if (path.startsWith("/routing/balancers/"))
+                    return t("Состав пулов", "Pool membership");
+                  if (path.startsWith("/routing/rules"))
+                    return t("Правила маршрутов", "Routing rules");
+                  if (/^\/(burstObservatory|observatory)\//.test(path))
+                    return t("Проверки доступности", "Health checks");
+                  if (path.startsWith("/inbounds/"))
+                    return t("Параметры входа", "Inbound settings");
+                  if (path.startsWith("/outbounds/"))
+                    return t("Параметры выхода", "Outbound settings");
+                  return t("Другие параметры", "Other settings");
+                }),
+              ),
+            ).join(" · ")}
+          </summary>
+          <ul className="pl-4">
+            {plan.changed_paths.map((path) => (
+              <li key={path}>
+                <code>{path}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {state && (
         <span role="status">
