@@ -369,7 +369,7 @@ function diagnosticControls() {
     const apply=[...document.querySelectorAll('main button')].find(b=>b.textContent.trim()==='Применить изменения');
     if(apply){
       const button=mountButton(apply.parentElement,'ports','Проверить порты',b=>showPorts(b,flow),apply);
-      transitNotice(button,flow);
+      if(flowLinksEnabled)transitControls(button,flow);
     }
   }
 }
