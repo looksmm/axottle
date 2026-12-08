@@ -91,3 +91,16 @@ test('restoring wildcard bindings checks both address families',()=>{
   assert.equal(lib.transitOverlap('192.0.2.1',false,'0.0.0.0',false),true);
   assert.equal(lib.transitOverlap(ip(1),true,ip(2),true),false);
 });
+test('transient reads retry once and persistent failures explain the affected resource in Russian',async()=>{
+  lib.AbortSignal=AbortSignal;
+  let calls=0;
+  const read=async()=>++calls===1?{status:503}:{ok:true,json:async()=>({ok:true})};
+  const result=await lib.readTransit('/api/v1/nodes','test',()=>true,read,async()=>{});
+  assert.equal(result.ok,true);assert.equal(calls,2);
+  calls=0;
+  await assert.rejects(lib.readTransit('/api/v1/nodes','test',()=>true,async()=>{calls++;throw Error('signal timed out');},async()=>{}),/список нод. Панель временно не отвечает/);
+  assert.equal(calls,2);
+  calls=0;
+  await assert.rejects(lib.readTransit('/api/v1/nodes','test',()=>true,async()=>{calls++;return {status:403};},async()=>{}),/Недостаточно прав/);
+  assert.equal(calls,1);
+});
