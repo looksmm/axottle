@@ -42,10 +42,10 @@ func replayProductionTask(ctx context.Context, input io.Reader, out io.Writer) e
 	if json.Unmarshal(raw, &t) != nil || t.ID == "" || len(t.ID) > 128 || len(t.Payload) == 0 {
 		return errors.New("invalid production task envelope")
 	}
-	return json.NewEncoder(out).Encode(executeProductionTask(ctx, t))
+	return json.NewEncoder(out).Encode(executeProductionTask(ctx, t, nativePolicy{}))
 }
 
-func executeProductionTask(ctx context.Context, t productionTask) productionResult {
+func executeProductionTask(ctx context.Context, t productionTask, policy nativePolicy) productionResult {
 	var err error
 	result := productionResult{StartedAt: time.Now().UTC()}
 	data := bytes.TrimSpace(t.Payload)
@@ -58,6 +58,23 @@ func executeProductionTask(ctx context.Context, t productionTask) productionResu
 	switch t.Kind {
 	case "service.status":
 		result.Result, err = productionServices(ctx, t.Payload)
+	case "metrics.collect_now":
+		var args struct{ Reason string }
+		d := json.NewDecoder(bytes.NewReader(t.Payload))
+		d.DisallowUnknownFields()
+		if d.Decode(&args) != nil || len(args.Reason) > 256 {
+			err = errors.New("invalid metrics collection request")
+		} else if policy.publishMetrics == nil {
+			err = errors.New("metrics reporting is disabled for this registration")
+		} else if err = policy.publishMetrics(ctx); err == nil {
+			result.Result = map[string]string{"hint": "metrics sent"}
+		}
+	case "service.restart":
+		result.Result, err = restartNativeService(ctx, policy, t, serviceInstance, issueRestart)
+	case "listener.inspect":
+		result.Result, err = networkstatus.InspectNativeListeners(ctx, t.Payload)
+	case "warp.status":
+		result.Result, err = productionWarp(ctx, t.Payload)
 	case "ufw.status":
 		var p struct{ Reason string }
 		dec := json.NewDecoder(bytes.NewReader(t.Payload))
@@ -68,7 +85,13 @@ func executeProductionTask(ctx context.Context, t productionTask) productionResu
 			result.Result, err = networkstatus.InspectNativeUFW(ctx)
 		}
 	case "egress_guard.status":
-		result.Result, err = productionGuardStatus(ctx, t.Payload)
+		result.Result, err = networkstatus.NativeGuardStatus(ctx, t.Payload)
+	case "egress_guard.apply":
+		if policy.ManagedEgressNode == "" {
+			err = errors.New("egress changes are disabled for this registration")
+		} else {
+			result.Result, err = networkstatus.ApplyNativeGuard(ctx, policy.ManagedEgressNode, t.Payload)
+		}
 	default:
 		err = errors.New("unsupported production task")
 	}
@@ -90,7 +113,11 @@ type productionService struct {
 
 var defaultProductionServices = []string{"axottle-agent.service", "docker.service", "docker:remnanode", "remnanode.service", "caddy.service", "nginx.service", "axottle-haproxy.service", "docker:caddy", "docker:nginx", "warp-svc.service", "wg-quick@warp.service", "axottle-psiphon.service", "docker:warp", "fail2ban.service", "crowdsec.service", "ufw.service", "firewalld.service"}
 
-func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
+type productionServiceList struct {
+	Services []productionService `json:"services"`
+}
+
+func productionServices(ctx context.Context, raw json.RawMessage) (productionServiceList, error) {
 	var p struct {
 		Services []string
 		Reason   string
@@ -98,7 +125,7 @@ func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if d.Decode(&p) != nil || len(p.Services) > 64 {
-		return nil, errors.New("invalid service.status payload")
+		return productionServiceList{}, errors.New("invalid service.status payload")
 	}
 	if len(p.Services) == 0 {
 		p.Services = defaultProductionServices
@@ -107,7 +134,7 @@ func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
 	for _, name := range p.Services {
 		if container, ok := strings.CutPrefix(name, "docker:"); ok {
 			if !slices.Contains(servicestatus.Containers, container) {
-				return nil, errors.New("unsupported container name")
+				return productionServiceList{}, errors.New("unsupported container name")
 			}
 			continue
 		}
@@ -116,7 +143,7 @@ func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
 			unit += ".service"
 		}
 		if !slices.Contains(servicestatus.Units, unit) && unit != "axottle-psiphon.service" {
-			return nil, errors.New("unsupported service name")
+			return productionServiceList{}, errors.New("unsupported service name")
 		}
 		if !slices.Contains(units, unit) {
 			units = append(units, unit)
@@ -140,7 +167,7 @@ func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
 	r := make([]productionService, 0, len(p.Services))
 	for _, name := range p.Services {
 		if ctx.Err() != nil {
-			return nil, errors.New("service inspection timed out")
+			return productionServiceList{}, errors.New("service inspection timed out")
 		}
 		if strings.HasPrefix(name, "docker:") {
 			r = append(r, productionContainer(ctx, client, name))
@@ -148,9 +175,7 @@ func productionServices(ctx context.Context, raw json.RawMessage) (any, error) {
 		}
 		r = append(r, productionUnit(ctx, name, states))
 	}
-	return struct {
-		Services []productionService `json:"services"`
-	}{r}, nil
+	return productionServiceList{r}, nil
 }
 
 func productionUnit(ctx context.Context, name string, states map[string]productionService) productionService {

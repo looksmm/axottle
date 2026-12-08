@@ -20,29 +20,56 @@ import (
 
 var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
+// Only capabilities explicitly assigned at registration can change local state.
+type nativePolicy struct {
+	publishMetrics    func(context.Context) error
+	ManagedEgressNode string   `json:"managed_egress_node"`
+	RestartServices   []string `json:"restart_services"`
+	ReceiptDir        string   `json:"receipt_directory"`
+}
+
 // A dedicated canary identity exercises the stable Engine's native queue.
 // The production agent state cannot be supplied here: it has no canary marker.
 func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) error {
 	var reg struct {
-		Purpose string `json:"purpose"`
-		Panel   string `json:"panel"`
-		Token   string `json:"token"`
+		Purpose          string `json:"purpose"`
+		ReportNodeHealth bool   `json:"report_node_health"`
+		nativePolicy
+		Panel string `json:"panel"`
+		Token string `json:"token"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(input, 4097))
 	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &reg) != nil || reg.Purpose != "isolated-queue-check" ||
 		!strings.HasPrefix(reg.Token, "axa_") || len(reg.Token) < 32 || len(reg.Token) > 256 || strings.ContainsAny(reg.Token, "\r\n\t ") {
 		return errors.New("expected a dedicated native queue check registration on stdin")
 	}
+	if reg.ManagedEgressNode != "" && !nativeTaskID.MatchString(reg.ManagedEgressNode) {
+		return errors.New("invalid egress node identity")
+	}
+	if err := reg.validateRestarts(); err != nil {
+		return err
+	}
 	origin, err := panelOrigin(reg.Panel)
 	if err != nil {
 		return err
 	}
 	httpClient := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if !continuous {
-		return nativeQueueOnce(ctx, httpClient, origin, reg.Token)
+	if reg.ReportNodeHealth {
+		reg.publishMetrics = func(ctx context.Context) error {
+			return sampleNativeMetrics(ctx, httpClient, origin, reg.Token)
+		}
 	}
-	return serveNativeQueue(ctx, httpClient, origin, reg.Token)
-
+	if !continuous {
+		return nativeQueueOnce(ctx, httpClient, origin, reg.Token, reg.nativePolicy)
+	}
+	if reg.ReportNodeHealth {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); streamNativeHealth(ctx, httpClient, origin, reg.Token) }()
+		defer func() { cancel(); <-done }()
+	}
+	return serveNativeQueue(ctx, httpClient, origin, reg.Token, reg.nativePolicy)
 }
 
 func nativeRequest(ctx context.Context, c *http.Client, origin, key, method, path string, body any) (*http.Response, error) {
@@ -117,7 +144,7 @@ func submitNativeResult(ctx context.Context, c *http.Client, origin, key, id str
 	return nil
 }
 
-func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string) error {
+func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy) error {
 	if err := nativeHeartbeat(ctx, c, origin, key); err != nil {
 		return err
 	}
@@ -128,7 +155,7 @@ func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string) er
 	if task == nil {
 		return errors.New("no native task was available for verification")
 	}
-	result := executeProductionTask(ctx, *task)
+	result := executeProductionTask(ctx, *task, policy)
 	if err := submitNativeResult(ctx, c, origin, key, task.ID, result); err != nil {
 		return err
 	}
@@ -138,10 +165,9 @@ func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string) er
 	return nil
 }
 
-// The native canary only handles read-only operations. A process restart can
-// replay a read after its lease expires. During a network outage retain the
-// observed result and send it before acquiring another lease.
-func serveNativeQueue(ctx context.Context, c *http.Client, origin, key string) error {
+// During a network outage retain the result until the Engine acknowledges it.
+// A lease redelivered after a restart reconciles the desired firewall policy.
+func serveNativeQueue(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy) error {
 	lastHeartbeat := time.Time{}
 	var task *productionTask
 	var result productionResult
@@ -157,7 +183,7 @@ func serveNativeQueue(ctx context.Context, c *http.Client, origin, key string) e
 		if err == nil && task == nil {
 			task, err = pollNativeTask(ctx, c, origin, key)
 			if err == nil && task != nil {
-				result = executeProductionTask(ctx, *task)
+				result = executeProductionTask(ctx, *task, policy)
 			}
 		}
 		if err == nil && task != nil {

@@ -1,0 +1,38 @@
+package networkstatus
+
+import (
+	"context"
+	"slices"
+	"testing"
+)
+
+func TestNativeListenerFamilyAndProtocol(t *testing.T) {
+	raw := []byte(`{"targets":[{"port":2053,"protocol":"tcp"},{"port":2053,"protocol":"udp"},{"port":443,"protocol":"tcp"}]}`)
+	v6 := OK
+	calls := 0
+	run := func(_ context.Context, bin string, args ...string) ([]byte, Status) {
+		calls++
+		if bin != "ss" || !slices.Equal(args[7:], []string{"sport", "=", ":2053", "or", "sport", "=", ":443"}) {
+			t.Fatal(bin, args)
+		}
+		if args[6] == "-6" {
+			return []byte("tcp LISTEN 0 128 [::1]:2053 [::]:* users:((\"rw-core\",pid=41,fd=5))\n"), v6
+		}
+		return []byte("udp UNCONN 0 0 127.0.0.1:2053 0.0.0.0:* users:((\"dns\",pid=30,fd=3))\n"), OK
+	}
+	r, e := inspectNativeListeners(t.Context(), raw, run)
+	if e != nil || calls != 2 || *r.Targets[0].Free || *r.Targets[1].Free || !*r.Targets[2].Free || r.Targets[0].Owners[0].PID != 41 || r.Targets[0].Sockets[0].Local != "[::1]:2053" {
+		t.Fatal(r, e)
+	}
+	v6 = Denied
+	if _, e = inspectNativeListeners(t.Context(), raw, run); e == nil {
+		t.Fatal("hidden IPv6 sockets reported as free")
+	}
+}
+func TestNativeListenerRejectsUnsupportedSelectors(t *testing.T) {
+	for _, s := range []string{`{"targets":[{"port":0,"protocol":"tcp"}]}`, `{"targets":[{"port":80,"protocol":"tcp","command":"x"}]}`, `{"targets":[{"port":443,"protocol":"http"}]}`} {
+		if _, e := inspectNativeListeners(t.Context(), []byte(s), nil); e == nil {
+			t.Fatal(s)
+		}
+	}
+}
