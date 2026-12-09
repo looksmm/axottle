@@ -35,3 +35,40 @@ test('native inputs carry defaults into the draft, keep manual values and preser
   assert.deepEqual([dest.value,sni.value],['[::1]:2053','custom.example']);
   assert.deepEqual(dest.events,['input','input']);
 });
+
+test('the initial Done button commits the selected deployment from the Servers tab',async()=>{
+  let resolveSites,section='servers',cancelled=0,snapshot,commits=0;
+  const names=['NE-1'];
+  class Input{
+    constructor(value){this.current=value;this.dataset={};}
+    get value(){return this.current;}
+    set value(v){this.current=v;}
+    dispatchEvent(){}
+  }
+  const dest=new Input('www.microsoft.com:443'),sni=new Input('www.microsoft.com');
+  const handlers={};
+  const action=(text,cb,label)=>({textContent:text,isConnected:true,
+    querySelector:()=>label?{textContent:label}:null,closest(){return this;},click:cb});
+  const security=action('Защита2',()=>{section='security';},'Защита');
+  const done=action('Готово',()=>{commits++;snapshot=[dest.value,sni.value];});
+  const dialog={isConnected:true,addEventListener:(type,fn)=>{handlers[type]=fn;},
+    querySelector:q=>section==='security'?(q.includes('field=dest')?dest:sni):null,
+    querySelectorAll:q=>q==='button'?[security,done]:section!=='servers'?[]:names.map(name=>({
+      querySelector:()=>({textContent:name}),classList:{contains:()=>true}
+    }))};
+  const sandbox=vm.createContext({HTMLInputElement:Input,Event,project:()=>'workspace',opsSchedule(){},
+    requestAnimationFrame:cb=>queueMicrotask(cb),
+    opsGet:key=>key==='nodes'?Promise.resolve({nodes:[{id:'one',name:'NE-1',domain:'node.example'}]}):
+      new Promise(resolve=>{resolveSites=resolve;})});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'reality_defaults.js'),'utf8'),sandbox);
+  sandbox.observeRealityEditor(dialog);
+  const event={target:done,preventDefault(){},stopImmediatePropagation(){cancelled++;}};
+  const pending=handlers.click(event);
+  await handlers.click(event); // A second click while discovery is pending must not save twice.
+  assert.equal(cancelled,2);
+  assert.equal(section,'servers');
+  resolveSites({deployments:[{node_id:'one',domain:'video.example',enabled:true}]});
+  await pending;
+  assert.equal(commits,1);
+  assert.deepEqual(snapshot,['video.example:443','video.example']);
+});

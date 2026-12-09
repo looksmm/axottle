@@ -42,7 +42,10 @@ function updateSiteHelp(input,host){
 function setSiteFields(dialog,state){
   const fields=siteFields(dialog);
   if(!fields.dest||!fields.sni)return;
+  // Keep the draft intact while the selected node is being resolved.
+  if(!state.inventory&&!state.loadFailed)return;
   const host=state.inventory&&state.names?assignedSite(state.names,state.inventory.nodes,state.inventory.sites):'';
+  const previousHost=state.inventory&&state.initialNames?.length?assignedSite(state.initialNames,state.inventory.nodes,state.inventory.sites):'';
   for(const [kind,input] of Object.entries(fields)){
     input.dataset.axoSiteField=kind;
     const dest=kind==='dest',suffix=dest?':443':'';
@@ -50,7 +53,8 @@ function setSiteFields(dialog,state){
     updateSiteHelp(input,host);
     if(input.readOnly||input.disabled||state.edited.has(kind))continue;
     const value=input.value.trim();
-    if(value&&value!==factorySite+suffix&&value!==state.auto[kind]&&value!==host+suffix)continue;
+    const priorDefault=previousHost&&value===previousHost+suffix;
+    if(value&&value!==factorySite+suffix&&value!==state.auto[kind]&&!priorDefault&&value!==host+suffix)continue;
     const next=host?host+suffix:'';
     state.auto[kind]=next;
     if(input.value===next)continue;
@@ -62,48 +66,72 @@ function rememberSiteSelection(dialog,state){
   const cards=[...dialog.querySelectorAll('button.text-left')].filter(b=>b.querySelector('div.truncate')&&b.classList.contains('border'));
   if(cards.length){
     const names=cards.filter(b=>b.classList.contains('border-accent/40')).map(b=>b.querySelector('div.truncate').textContent.trim());
+    state.initialNames??=names;
     state.names=names;
   }
 }
+// The native tab label has its own span. Validation counters are separate
+// children and must not become part of the name of the tab.
+function siteActionName(button){
+  return (button?.querySelector(':scope > span:first-child')?.textContent||button?.textContent||'').trim();
+}
+function siteSecurityTab(dialog){
+  return [...dialog.querySelectorAll('button')].find(b=>['Защита','Security','Protection'].includes(siteActionName(b)));
+}
+function siteDraftAction(button){
+  return ['Готово','Done','Finish','Сохранить','Save','Что будет применено','Preview',
+    'Проверка конфигурации','Validation'].includes(siteActionName(button));
+}
 function observeRealityEditor(dialog){
-  const protect=[...dialog.querySelectorAll('button')].find(b=>['Защита','Security','Protection'].includes(b.textContent.trim()));
-  if(!protect)return;
+  if(!siteSecurityTab(dialog))return;
   const workspace=project();
   if(!workspace)return;
   let state=realityEditors.get(dialog);
   if(!state||state.workspace!==workspace){
     state={workspace,names:null,auto:{},edited:new Set()};
     realityEditors.set(dialog,state);
-    state.load=Promise.all([opsGet('nodes'),opsGet('decoy/deployments')]).then(([n,d])=>{
-      if(!Array.isArray(n.nodes)||!Array.isArray(d.deployments))return;
-      state.inventory={nodes:n.nodes.map(({id,name,domain})=>({id,name,domain})),
-        sites:d.deployments.map(({node_id,domain,enabled})=>({node_id,domain,enabled}))};
+    state.load=Promise.all([opsGet('nodes'),opsGet('decoy/deployments').catch(()=>({deployments:[]}))]).then(([n,d])=>{
+      if(!Array.isArray(n.nodes))throw Error('Missing node inventory');
+      state.inventory={nodes:n.nodes,sites:Array.isArray(d.deployments)?d.deployments:[]};
     }).catch(()=>{state.loadFailed=true;}).finally(()=>{if(dialog.isConnected&&state.workspace===project())opsSchedule();});
     dialog.addEventListener('input',event=>{
       if(realityEditors.get(dialog)!==state)return;
       const field=event.target.dataset.axoSiteField;
       if(event.isTrusted&&field)state.edited.add(field);
     });
-    // The operator may save directly from the server or transport tab. Give
-    // the same native form a chance to initialize its defaults before saving.
+    // Both Finish (new block) and Save (existing block) snapshot the React
+    // draft immediately. The preview and validation tabs use the same draft.
     dialog.addEventListener('click',async event=>{
       if(realityEditors.get(dialog)!==state||state.forwarding)return;
       rememberSiteSelection(dialog,state);
-      const save=event.target.closest('button');
-      if(!save||!['Сохранить','Save'].includes(save.textContent.trim())||!state.names||save.disabled)return;
-      if(!state.saving&&siteFields(dialog).dest&&state.inventory){setSiteFields(dialog,state);return;}
+      const action=event.target.closest('button');
+      if(!action||!siteDraftAction(action)||action.disabled||!state.names?.length)return;
+      const security=siteSecurityTab(dialog);
+      if(!security)return; // A pool reference has no per-server security tab.
       event.stopImmediatePropagation();event.preventDefault();
       if(state.saving)return;
       state.saving=true;
+      const selected=JSON.stringify(state.names);
+      const live=()=>dialog.isConnected&&realityEditors.get(dialog)===state&&project()===workspace;
       try{
         await state.load;
-        if(!dialog.isConnected||project()!==workspace)return;
-        if(!siteFields(dialog).dest){protect.click();await new Promise(requestAnimationFrame);}
-        setSiteFields(dialog,state);
-        await new Promise(requestAnimationFrame);
-        if(dialog.isConnected&&project()===workspace&&save.isConnected&&!save.disabled){
-          state.forwarding=true;save.click();
+        if(!live()||!action.isConnected)return;
+        rememberSiteSelection(dialog,state);
+        if(JSON.stringify(state.names)!==selected)return;
+        if(!siteFields(dialog).dest){
+          security.click();
+          await new Promise(requestAnimationFrame);
         }
+        if(!live())return;
+        setSiteFields(dialog,state);
+        // Let React commit both inputs before invoking the native action.
+        await new Promise(requestAnimationFrame);
+        if(!live()||!action.isConnected||action.disabled)return;
+        if(['Готово','Done','Finish','Сохранить','Save'].includes(siteActionName(action))){
+          const missing=Object.values(siteFields(dialog)).find(input=>input&&!input.readOnly&&!input.disabled&&!input.value.trim());
+          if(missing){missing.focus();return;}
+        }
+        state.forwarding=true;action.click();
       }finally{state.forwarding=false;state.saving=false;}
     },true);
   }
