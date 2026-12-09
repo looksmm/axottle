@@ -3,6 +3,7 @@ package flowtools
 import (
 	"context"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -123,6 +124,7 @@ func (p realityPlan) readinessError(code int) string {
 // ensure nothing changed since review, and Engine still validates
 // expected_compile_plan_id and expected_compile_revision atomically on apply.
 func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler, input localApplyInput, key planKey, run *preflightRun) {
+	started := time.Now()
 	fail := func(code int, msg string) { response(w, code, map[string]string{"message": msg}) }
 	p := run.plan
 	if p.key() != key || len(run.targets) == 0 {
@@ -289,5 +291,6 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 			}
 		}
 	}
+	log.Printf("flow apply pre-dispatch ready: flow=%s grants=%d elapsed=%s", key.flow, len(grants), time.Since(started).Round(time.Millisecond))
 	s.dispatchChecked(w, next, apply, input, p, targets)
 }

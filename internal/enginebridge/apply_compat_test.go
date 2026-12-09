@@ -235,3 +235,79 @@ func TestRecoverApplyWaitsWhileEngineIsStillApplyingAndSupportsVerifiedForce(t *
 		t.Fatal("missing verified receipt header")
 	}
 }
+
+func TestFastCommitReturnsEarlyWhenEngineStallsInPostChecks(t *testing.T) {
+	oldInit, oldPoll, oldGrace := fastCommitInitialDelay, fastCommitPollInterval, fastCommitGracePeriod
+	fastCommitInitialDelay = 30 * time.Millisecond
+	fastCommitPollInterval = 20 * time.Millisecond
+	fastCommitGracePeriod = 30 * time.Millisecond
+	t.Cleanup(func() {
+		fastCommitInitialDelay, fastCommitPollInterval, fastCommitGracePeriod = oldInit, oldPoll, oldGrace
+	})
+
+	socket := shortSocket(t)
+	l, err := ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseEngine := make(chan struct{})
+	t.Cleanup(func() { close(releaseEngine) })
+	var committedAt atomic.Value
+	const body = `{"expected_compile_plan_id":"preview","expected_compile_revision":"revision","force_apply":true}`
+	engine := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/connection-units/f/apply":
+			// Commit version quickly, then stall in slow post-checks.
+			time.Sleep(15 * time.Millisecond)
+			committedAt.Store(time.Now().UTC())
+			<-releaseEngine
+			w.WriteHeader(200)
+			fmt.Fprint(w, `{"status":"applied"}`)
+		case "/api/v1/connection-units/f":
+			if committedAt.Load() == nil {
+				fmt.Fprint(w, `{"id":"f","project_id":"p","draft_version_id":"draft","active_version_id":"v37","state":{"applied":{"transition":"idle"}}}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"f","project_id":"p","draft_version_id":"draft","active_version_id":"v38","state":{"applied":{"transition":"applying"}}}`)
+		case "/api/v1/connection-units/f/versions/v38":
+			ts := committedAt.Load().(time.Time)
+			fmt.Fprintf(w, `{"id":"v38","version_number":38,"status":"applied","bundle_id":"f","compile_plan_id":"preview","created_by":"admin","applied_at":"%s","normalized_model":{"source_draft_version_id":"draft","compile_revision":"revision"}}`, ts.Format(time.RFC3339Nano))
+		case "/api/v1/auth/me":
+			fmt.Fprint(w, `{"username":"admin"}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	})}
+	go engine.Serve(l)
+	defer engine.Close()
+
+	c, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ApplyReceipt = func(_ context.Context, _, _, _, _ string) (*applyreceipt.Result, error) {
+		// Post-checks audit row not written yet.
+		return nil, nil
+	}
+
+	in := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/f/apply", strings.NewReader(body))
+	in = in.WithContext(WithVerifiedLocalApply(in.Context()))
+	in.Header.Set("Origin", "https://panel.test")
+	in.Header.Set("Sec-Fetch-Site", "same-origin")
+	in.Header.Set("Cookie", "session=local")
+	in.Header.Set(receiptHeader, "2")
+	w := httptest.NewRecorder()
+	started := time.Now()
+	c.Proxy().ServeHTTP(w, in)
+	if w.Code != 200 || w.Header().Get(receiptHeader) != "verified" {
+		t.Fatalf("expected fast-commit 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("fast-commit took too long: %s", time.Since(started))
+	}
+	var res applyreceipt.Result
+	if json.Unmarshal(w.Body.Bytes(), &res) != nil || res.Version != "v38" || res.Number != 38 || res.Status != "applied" {
+		t.Fatalf("unexpected body: %s", w.Body.String())
+	}
+}

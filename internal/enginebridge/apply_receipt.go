@@ -198,13 +198,14 @@ func (a *applyAttempt) reply(out *applyreceipt.Result) (int, []byte) {
 	return http.StatusOK, body
 }
 
-func (a *applyAttempt) matchedVersion(c *Client, r *http.Request, u flowState) *applyreceipt.Result {
+func (a *applyAttempt) lookupCommittedVersion(c *Client, r *http.Request, u flowState) (id string, number int, plan string, ok bool) {
 	if c.overlapped(a) || a.revision == "" || a.before.ID != u.ID || a.before.Project != u.Project || a.before.Draft == "" ||
 		u.Active == "" || a.before.Active == u.Active {
-		return nil
+		return "", 0, "", false
 	}
 	var version struct {
 		ID      string
+		Number  int    `json:"version_number"`
 		Bundle  string `json:"bundle_id"`
 		Plan    string `json:"compile_plan_id"`
 		Status  string
@@ -218,17 +219,48 @@ func (a *applyAttempt) matchedVersion(c *Client, r *http.Request, u flowState) *
 	if c.ReadJSON(r, "/api/v1/connection-units/"+a.flow+"/versions/"+u.Active, &version) != 200 ||
 		version.ID != u.Active || version.Bundle != a.flow || version.Status != "applied" || version.Actor == "" ||
 		version.Plan == "" || version.Applied.Before(a.start) || version.Model.Source != a.before.Draft || version.Model.Revision != a.revision {
-		return nil
+		return "", 0, "", false
 	}
 	var user struct{ Username string }
 	if c.ReadJSON(r, "/api/v1/auth/me", &user) != 200 || user.Username != version.Actor {
+		return "", 0, "", false
+	}
+	if c.overlapped(a) {
+		return "", 0, "", false
+	}
+	return u.Active, version.Number, version.Plan, true
+}
+
+func (a *applyAttempt) matchedVersion(c *Client, r *http.Request, u flowState) *applyreceipt.Result {
+	versionID, _, planID, ok := a.lookupCommittedVersion(c, r, u)
+	if !ok {
 		return nil
 	}
-	out, err := c.ApplyReceipt(r.Context(), u.Project, a.flow, "", u.Active)
-	if err != nil || out == nil || out.Version != u.Active || out.Plan != version.Plan || c.overlapped(a) {
+	out, err := c.ApplyReceipt(r.Context(), u.Project, a.flow, "", versionID)
+	if err != nil || out == nil || out.Version != versionID || out.Plan != planID || c.overlapped(a) {
 		return nil
 	}
 	return out
+}
+
+// committedResult returns the audit receipt if already recorded, or a verified
+// applied summary once Engine has committed the new active version and is only
+// spending extra time in background post-apply checks.
+func (a *applyAttempt) committedResult(c *Client, r *http.Request, u flowState) *applyreceipt.Result {
+	versionID, number, planID, ok := a.lookupCommittedVersion(c, r, u)
+	if !ok {
+		return nil
+	}
+	if out, err := c.ApplyReceipt(r.Context(), u.Project, a.flow, "", versionID); err == nil && out != nil && out.Version == versionID && out.Plan == planID {
+		return out
+	}
+	return &applyreceipt.Result{
+		Status:  "applied",
+		Version: versionID,
+		Number:  number,
+		Plan:    planID,
+		Health:  "checking",
+	}
 }
 
 func (a *applyAttempt) readFlow(c *Client, r *http.Request) (flowState, bool) {
@@ -303,25 +335,30 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	// If Engine closed the Unix socket at its internal WriteTimeout (~120s)
-	// while still finishing the apply in the background, keep waiting while
-	// state.applied.transition reports "applying".
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	// while still finishing the apply in the background, wait up to 45s while
+	// state.applied.transition reports "applying" (or return immediately once
+	// the new active version is committed).
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	r = readerRequest(r, ctx)
 	u, ok := a.readFlow(c, r)
 	if !ok {
-		log.Printf("flow apply receipt unavailable: editor=%s stage=flow-access", a.mode)
+		log.Printf("flow apply receipt unavailable: flow=%s editor=%s stage=flow-access elapsed=%s", a.flow, a.mode, time.Since(a.start).Round(time.Millisecond))
 		return false
 	}
 	idleChecks := 0
 	for {
 		out, err := c.ApplyReceipt(ctx, u.Project, a.flow, a.id, "")
 		if err != nil {
-			log.Printf("flow apply receipt unavailable: editor=%s stage=audit-read", a.mode)
+			log.Printf("flow apply receipt unavailable: flow=%s editor=%s stage=audit-read elapsed=%s", a.flow, a.mode, time.Since(a.start).Round(time.Millisecond))
 			return false
 		}
 		match := "request"
 		stillApplying := u.State.Applied.Transition == "applying"
+		if out == nil && stillApplying && u.Active != "" && u.Active != a.before.Active {
+			out = a.committedResult(c, r, u)
+			match = "committed"
+		}
 		if out == nil && !stillApplying && idleChecks == 2 {
 			out = a.matchedVersion(c, r, u)
 			match = "version"
@@ -333,7 +370,7 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
 			_, _ = w.Write(body)
-			log.Printf("flow apply receipt: editor=%s match=%s version=%d outcome=%s", a.mode, match, out.Number, out.Status)
+			log.Printf("flow apply receipt: flow=%s editor=%s match=%s version=%d outcome=%s elapsed=%s", a.flow, a.mode, match, out.Number, out.Status, time.Since(a.start).Round(time.Millisecond))
 			return true
 		}
 		if !stillApplying {
@@ -349,7 +386,7 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
-			log.Printf("flow apply receipt unavailable: editor=%s stage=timeout", a.mode)
+			log.Printf("flow apply receipt unavailable: flow=%s editor=%s stage=timeout transition=%q active=%q elapsed=%s", a.flow, a.mode, u.State.Applied.Transition, u.Active, time.Since(a.start).Round(time.Millisecond))
 			return false
 		}
 		if stillApplying {
@@ -358,6 +395,6 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 			}
 		}
 	}
-	log.Printf("flow apply receipt unavailable: editor=%s stage=no-final-match", a.mode)
+	log.Printf("flow apply receipt unavailable: flow=%s editor=%s stage=no-final-match transition=%q active=%q elapsed=%s", a.flow, a.mode, u.State.Applied.Transition, u.Active, time.Since(a.start).Round(time.Millisecond))
 	return false
 }
