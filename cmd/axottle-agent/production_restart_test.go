@@ -29,7 +29,7 @@ func TestNativeRestartSurvivesRedeliveryAndLostAck(t *testing.T) {
 		t.Fatal("duplicate restart", called)
 	}
 	// A crash between supervisor acknowledgement and the receipt write.
-	if e := persistRestart(dir, filepath.Join(dir, "task-tk_test.json"), restartRecord{Service: "warp-svc.service", Before: "before"}); e != nil {
+	if e := persistServiceReceipt(dir, filepath.Join(dir, "task-tk_test.json"), restartRecord{Service: "warp-svc.service", Before: "before"}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := restartNativeService(t.Context(), pol, job, read, restart); e != nil || called != 1 {
