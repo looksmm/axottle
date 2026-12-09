@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/looksmm/axottle/internal/networkstatus"
@@ -223,6 +224,7 @@ func (s *LocalReality) ufwTask(r *http.Request, read Reader, g cascadeGrant, kin
 		return fmt.Errorf("%s: не удалось подтвердить создание задачи %s (HTTP %d)", g.Name, kind, code)
 	}
 	id := t.ID
+	pollDelay := 250 * time.Millisecond
 	for {
 		if t.ID != id || t.Node != g.Node || t.Kind != kind {
 			return fmt.Errorf("%s: ответ агента не соответствует задаче %s", g.Name, id)
@@ -249,7 +251,10 @@ func (s *LocalReality) ufwTask(r *http.Request, read Reader, g cascadeGrant, kin
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("%s: агент не подтвердил %s за отведённое время (%s)", g.Name, kind, id)
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(pollDelay):
+		}
+		if pollDelay < 1500*time.Millisecond {
+			pollDelay = min(pollDelay*2, 1500*time.Millisecond)
 		}
 		var latest firewallTask
 		code = read(req, path+"/"+id, &latest)
@@ -362,22 +367,56 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 			return err
 		}
 	}
-	var confirmed []string
+	var missingNodes []string
+	missingByNode := map[string][]int{}
 	for i, g := range grants {
 		if !missing[i] {
 			continue
 		}
-		var err error
-		if err = current(); err == nil {
-			err = s.installGrant(r, read, g)
+		if len(missingByNode[g.Node]) == 0 {
+			missingNodes = append(missingNodes, g.Node)
 		}
-		if err != nil {
-			if len(confirmed) > 0 {
-				return fmt.Errorf("%w. Уже подтверждены правила на нодах: %s", err, strings.Join(confirmed, ", "))
+		missingByNode[g.Node] = append(missingByNode[g.Node], i)
+	}
+	if len(missingNodes) == 0 {
+		return nil
+	}
+	if err := current(); err != nil {
+		return err
+	}
+	var (
+		mu        sync.Mutex
+		confirmed []string
+		firstErr  error
+	)
+	parallelNodeReads(len(missingNodes), func(n int) {
+		nodeID := missingNodes[n]
+		for _, i := range missingByNode[nodeID] {
+			mu.Lock()
+			failed := firstErr != nil
+			mu.Unlock()
+			if failed {
+				return
 			}
-			return err
+			g := grants[i]
+			if err := s.installGrant(r, read, g); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			confirmed = append(confirmed, g.Name)
+			mu.Unlock()
 		}
-		confirmed = append(confirmed, g.Name)
+	})
+	if firstErr != nil {
+		if len(confirmed) > 0 {
+			return fmt.Errorf("%w. Уже подтверждены правила на нодах: %s", firstErr, strings.Join(confirmed, ", "))
+		}
+		return firstErr
 	}
 	return nil
 }

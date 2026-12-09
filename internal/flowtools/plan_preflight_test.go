@@ -371,3 +371,78 @@ func TestNodeCanFinishProbeWhileAnotherBindingIsSlow(t *testing.T) {
 		t.Fatal(results)
 	}
 }
+
+func TestBindRealityVersionToleratesNonActiveTransitionsAndRetriesTransient(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		transition string
+		failFirst  bool
+		wantCode   int
+		wantReason string
+	}{
+		{"empty transition", "", false, 200, ""},
+		{"failed transition", "failed", false, 200, ""},
+		{"partial transition", "partial", false, 200, ""},
+		{"transient 503 recovers", "idle", true, 200, ""},
+		{"active applying blocks with distinct reason", "applying", false, 409, "apply_in_progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			read := func(_ *http.Request, path string, out any) int {
+				if path == "/api/v1/connection-units/flow" {
+					attempts++
+					if tc.failFirst && attempts == 1 {
+						return 503
+					}
+					raw := fmt.Sprintf(`{"draft_version_id":"draft","state":{"applied":{"transition":%q},"desired":{"has_unapplied_changes":true}}}`, tc.transition)
+					if json.Unmarshal([]byte(raw), out) != nil {
+						return 502
+					}
+					return 200
+				}
+				return 404
+			}
+			p := realityPlan{Flow: "flow", Draft: "draft", Revision: "rev"}
+			selected := []localSelection{{Node: "node"}}
+			code, reason := bindRealityVersionDetail(httptest.NewRequest("POST", "/", nil), read, &p, selected)
+			if code != tc.wantCode || reason != tc.wantReason {
+				t.Fatalf("got (%d, %q), want (%d, %q)", code, reason, tc.wantCode, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestRejectedApplyReleasesSubmittedLock(t *testing.T) {
+	db := testPreflight{raw: realityFixture}
+	var s LocalReality
+	done := make(chan realityPlan, 1)
+	go func() { done <- db.compile(t, &s, "POST") }()
+	answerNode(t, &s, "node", "ready")
+	<-done
+
+	const body = `{"expected_compile_plan_id":"plan","expected_compile_revision":"rev","force_apply":false}`
+	attempt := 0
+	send := func(status int) int {
+		attempt++
+		r := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/flow/apply", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Axottle-Project", "project")
+		w := httptest.NewRecorder()
+		if !s.ApplyPreview(w, r, db.read, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+		})) {
+			t.Fatal("apply was not intercepted")
+		}
+		return w.Code
+	}
+	if code := send(422); code != 422 {
+		t.Fatalf("first apply=%d, want 422", code)
+	}
+	// After a 422 rejection, the submitted lock must be cleared so a fresh probe + retry works immediately.
+	s.mu.Lock()
+	remaining := len(s.jobs)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("submitted lock leaked after 422 rejection: %d jobs left", remaining)
+	}
+}

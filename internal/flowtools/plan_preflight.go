@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -146,21 +147,25 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 		go func(run *preflightRun) {
 			defer cancel()
 			var scope graphScope
-			var err error
+			var scopeErr error
+			var scopeWG sync.WaitGroup
 			if len(grants) > 0 {
-				scope, err = readGraphScope(r.Clone(ctx), read, p.Flow, p.Draft)
+				scopeWG.Add(1)
+				go func() {
+					defer scopeWG.Done()
+					scope, scopeErr = readGraphScope(r.Clone(ctx), read, p.Flow, p.Draft)
+				}()
 			}
-			var results []nodeResult
-			if err == nil {
-				results = s.probePlan(r.Clone(ctx), read, p, owned)
-			} else {
+			results := s.probePlan(r.Clone(ctx), read, p, owned)
+			scopeWG.Wait()
+			if scopeErr != nil {
 				results = resultStates(owned, "graph_unavailable")
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			run.scope = scope
 			run.results = results
-			run.refresh = time.Now().Add(45 * time.Second)
+			run.refresh = time.Now().Add(3 * time.Minute)
 			for _, v := range results {
 				if !v.passed() {
 					run.refresh = time.Now().Add(5 * time.Second)
@@ -191,8 +196,11 @@ func (v nodeResult) passed() bool { return v.state == "ready" || v.state == "pla
 // All assignments are resolved under the operator's project. Queue each
 // available agent before waiting, so one offline node cannot serialize the others.
 func (s *LocalReality) probePlan(r *http.Request, read Reader, p realityPlan, targets []localSelection) []nodeResult {
-	if c := bindRealityVersion(r, read, &p, targets); c != 200 {
-		return resultStates(targets, "plan_unavailable")
+	if c, reason := bindRealityVersionDetail(r, read, &p, targets); c != 200 {
+		if reason == "" {
+			reason = "plan_unavailable"
+		}
+		return resultStates(targets, reason)
 	}
 	results := resultStates(targets, "agent_unavailable")
 	type pending struct {
@@ -249,6 +257,8 @@ var nodeReasons = map[string]string{
 	"queue_busy":          "Агент занят проверкой другого плана. Повторите компиляцию.",
 	"graph_unavailable":   "Не удалось прочитать версию холста или пула.",
 	"plan_unavailable":    "Не удалось подтвердить текущую версию черновика.",
+	"apply_in_progress":   "Сейчас выполняется применение или откат Flow. Дождитесь завершения во вкладке «Версии».",
+	"draft_changed":       "Черновик изменился во время проверки. Пересоберите план.",
 	"worker_missing":      "На ноде отсутствует компонент проверки REALITY.",
 	"listener_missing":    "Локальный вход отсутствует.",
 	"port_occupied":       "Порт на ноде занят другим процессом.",

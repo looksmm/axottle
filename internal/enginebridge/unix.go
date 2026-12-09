@@ -100,7 +100,7 @@ func NewClient(socket string) (*Client, error) {
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: 90 * time.Second,
+		ResponseHeaderTimeout: 180 * time.Second,
 	}
 	applyTransport := transport.Clone()
 	applyTransport.ResponseHeaderTimeout = 8 * time.Minute

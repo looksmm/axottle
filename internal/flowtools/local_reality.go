@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -276,13 +277,31 @@ func (s *LocalReality) localPlan(r *http.Request, read Reader, flow string, diag
 	if len(selected) == 0 {
 		return p, nil, 422
 	}
-	for _, code := range s.bindRealityAgents(r, read, selected, nil) {
+	var (
+		agentCodes  []int
+		versionCode int
+		versionSlot = make([]localSelection, 1)
+		wg          sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		versionCode = bindRealityVersion(r, read, &p, versionSlot)
+	}()
+	agentCodes = s.bindRealityAgents(r, read, selected, nil)
+	wg.Wait()
+	for _, code := range agentCodes {
 		if code != 200 {
 			return p, nil, code
 		}
 	}
-	code := bindRealityVersion(r, read, &p, selected)
-	return p, selected, code
+	if versionCode == 200 {
+		for i := range selected {
+			selected[i].Version = versionSlot[0].Version
+			selected[i].Changed = versionSlot[0].Changed
+		}
+	}
+	return p, selected, versionCode
 }
 
 // Limit concurrent reads against the same Engine. Results remain indexed in
@@ -296,7 +315,7 @@ func parallelNodeReads(count int, work func(int)) {
 	}
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range min(3, count) {
+	for range min(8, count) {
 		workers.Go(func() {
 			for i := range jobs {
 				work(i)
@@ -395,7 +414,25 @@ func bindRealityAgent(r *http.Request, read Reader, s *localSelection, names map
 	return 200
 }
 
-func bindRealityVersion(r *http.Request, read Reader, p *realityPlan, selected []localSelection) int {
+func readWithRetry(r *http.Request, read Reader, path string, out any) int {
+	var code int
+	for attempt := 0; attempt < 3; attempt++ {
+		code = read(r, path, out)
+		if code != 502 && code != 503 && code != 504 {
+			return code
+		}
+		if attempt < 2 {
+			select {
+			case <-r.Context().Done():
+				return code
+			case <-time.After(time.Duration(attempt+1) * 250 * time.Millisecond):
+			}
+		}
+	}
+	return code
+}
+
+func bindRealityVersionDetail(r *http.Request, read Reader, p *realityPlan, selected []localSelection) (int, string) {
 	root := "/api/v1/connection-units/" + p.Flow
 	var u struct {
 		Active string `json:"active_version_id"`
@@ -407,24 +444,33 @@ func bindRealityVersion(r *http.Request, read Reader, p *realityPlan, selected [
 			Applied struct{ Transition string }
 		}
 	}
-	if c := read(r, root, &u); c != 200 {
-		return c
+	if c := readWithRetry(r, read, root, &u); c != 200 {
+		log.Printf("local-reality bind version failed: flow=%s stage=unit code=%d", p.Flow, c)
+		return c, "plan_unavailable"
 	}
-	if u.State.Applied.Transition != "idle" || !identifier.MatchString(p.Draft) || p.Draft != u.Draft {
-		return 409
+	switch u.State.Applied.Transition {
+	case "", "idle", "failed", "partial", "degraded", "rolled_back":
+	default:
+		log.Printf("local-reality bind version blocked: flow=%s transition=%q", p.Flow, u.State.Applied.Transition)
+		return 409, "apply_in_progress"
+	}
+	if !identifier.MatchString(p.Draft) || p.Draft != u.Draft {
+		log.Printf("local-reality bind version mismatch: flow=%s plan_draft=%q unit_draft=%q", p.Flow, p.Draft, u.Draft)
+		return 409, "draft_changed"
 	}
 	changed := u.State.Desired.Changes
 	if changed && u.Active != "" {
 		if !identifier.MatchString(u.Active) {
-			return 409
+			return 409, "plan_unavailable"
 		}
 		var v struct {
 			Model struct {
 				Revision string `json:"compile_revision"`
 			} `json:"normalized_model"`
 		}
-		if code := read(r, root+"/versions/"+u.Active, &v); code != 200 {
-			return code
+		if code := readWithRetry(r, read, root+"/versions/"+u.Active, &v); code != 200 {
+			log.Printf("local-reality bind version failed: flow=%s stage=active_version version=%s code=%d", p.Flow, u.Active, code)
+			return code, "plan_unavailable"
 		}
 		if v.Model.Revision == p.Revision {
 			changed = false
@@ -434,7 +480,12 @@ func bindRealityVersion(r *http.Request, read Reader, p *realityPlan, selected [
 		selected[i].Version = u.Active
 		selected[i].Changed = changed
 	}
-	return 200
+	return 200, ""
+}
+
+func bindRealityVersion(r *http.Request, read Reader, p *realityPlan, selected []localSelection) int {
+	code, _ := bindRealityVersionDetail(r, read, p, selected)
+	return code
 }
 func (s *LocalReality) expire(now time.Time) {
 	for key, j := range s.jobs {
@@ -702,6 +753,20 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 	}
 	s.dispatchChecked(w, r, apply, input, p, targets)
 }
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (s *LocalReality) dispatchChecked(w http.ResponseWriter, r *http.Request, apply http.Handler, input localApplyInput, p realityPlan, targets []localSelection) {
 	if !targets[0].Changed {
 		response(w, 409, map[string]string{"message": "Эта конфигурация уже активна."})
@@ -717,10 +782,12 @@ func (s *LocalReality) dispatchChecked(w http.ResponseWriter, r *http.Request, a
 	}
 	// One dispatch per plan, including concurrent tabs. A lost response must
 	// be reconciled with the active version before another action.
-	for _, other := range s.jobs {
+	var submittedIDs []string
+	for id, other := range s.jobs {
 		if other.flow == p.Flow && other.project == p.Project && other.plan == p.ID {
 			other.State = "submitted"
 			other.expires = now.Add(8 * time.Minute)
+			submittedIDs = append(submittedIDs, id)
 		}
 	}
 	s.mu.Unlock()
@@ -733,7 +800,19 @@ func (s *LocalReality) dispatchChecked(w http.ResponseWriter, r *http.Request, a
 	next.ContentLength = int64(len(payload))
 	next.Header.Set("Content-Type", "application/json")
 	next.Header.Set("X-Axottle-Apply-Receipt", "2")
-	apply.ServeHTTP(w, next)
+	rec := &statusRecorder{ResponseWriter: w}
+	apply.ServeHTTP(rec, next)
+	// If Engine definitively rejected the apply (4xx without a verified partial
+	// receipt), release the 8-minute submitted lock so the user can retry.
+	if rec.status >= 400 && rec.status < 500 && w.Header().Get("X-Axottle-Apply-Receipt") != "verified" {
+		s.mu.Lock()
+		for _, id := range submittedIDs {
+			if j := s.jobs[id]; j != nil && j.State == "submitted" {
+				delete(s.jobs, id)
+			}
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify verifyRegionAgent) {
@@ -816,6 +895,6 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		close(j.done)
 	}
 	j.Largest = in.Largest
-	j.expires = time.Now().Add(90 * time.Second)
+	j.expires = time.Now().Add(5 * time.Minute)
 	w.WriteHeader(204)
 }

@@ -448,6 +448,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.engine.ProjectedProxy(nodediag.TaskHistory).ServeHTTP(w, request)
 		return
 	}
+	if apply {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(9 * time.Minute))
+	}
 	if apply && request.Header.Get(flowtools.LocalProofHeader) != "" {
 		s.localReality.Apply(w, request, s.engine.ReadJSON, s.proxy)
 		return
@@ -456,6 +459,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if flowtools.CompileResource(request) != "" {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(4 * time.Minute))
 		request.Header.Set("Accept-Encoding", "identity")
 		for _, k := range []string{"If-None-Match", "If-Modified-Since", "Range"} {
 			request.Header.Del(k)
