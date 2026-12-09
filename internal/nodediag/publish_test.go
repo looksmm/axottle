@@ -151,7 +151,7 @@ func TestWatcherPublishesVerifiedTaskOnly(t *testing.T) {
 	m.Scheduled = now.Format(time.RFC3339Nano)
 	m.Status = "succeeded"
 	writes, ticks := 0, 0
-	got := monitorInstall(httptest.NewRequest("POST", "/", nil), d.Node, now, func(r *http.Request, path string, out any) int {
+	got := monitorInstall(httptest.NewRequest("POST", "/", nil), d.Node, "", now, func(r *http.Request, path string, out any) int {
 		switch v := out.(type) {
 		case *watchState:
 			*v = state
