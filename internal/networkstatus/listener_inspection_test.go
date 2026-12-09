@@ -36,3 +36,26 @@ func TestNativeListenerRejectsUnsupportedSelectors(t *testing.T) {
 		}
 	}
 }
+
+func TestOneProcessOwnsTwoDifferentIPv6Sockets(t *testing.T) {
+	run := func(_ context.Context, _ string, args ...string) ([]byte, Status) {
+		if args[6] != "-6" {
+			return nil, OK
+		}
+		return []byte("tcp LISTEN 0 128 [::1]:2053 [::]:* users:((\"rw-core\",pid=41,fd=5)) ino:302 sk:1\n" +
+			"tcp LISTEN 0 128 [2001:db8::1]:2053 [::]:* users:((\"rw-core\",pid=41,fd=7)) ino:708 sk:2\n"), OK
+	}
+	report, err := inspectNativeListeners(t.Context(), []byte(`{"targets":[{"port":2053,"protocol":"tcp"}]}`), run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := report.Targets[0]
+	if len(target.Owners) != 2 || len(target.Sockets) != 2 || *target.Free {
+		t.Fatal(target)
+	}
+	for _, s := range target.Sockets {
+		if s.Inode == "" || len(s.Owners) != 1 || s.Owners[0].SocketInode != s.Inode || s.Owners[0].PID != 41 {
+			t.Fatal(s)
+		}
+	}
+}

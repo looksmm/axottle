@@ -187,6 +187,13 @@ function handleSiteInstall(action,input,init,send){
 
 function siteMessage(result){
   if(result.state==='idle')return '';
+  if(result.state==='verification_limited'){
+    const checks=result.checks||[];
+    const families=state=>[...new Set(checks.filter(c=>c.state===state&&c.address)
+      .map(c=>c.address.includes(':')?'IPv6':'IPv4'))];
+    const verified=families('verified'),unreachable=families('panel_no_route');
+    if(verified.length && unreachable.length)return 'Сайт установлен. HTTPS по '+verified.join(' и ')+' проверен. У панели нет маршрута для проверки '+unreachable.join(' и ')+'.';
+  }
   if(result.state==='verified_origin')return 'HTTPS работает · '+result.checks[0].address+' · HTTP 200.';
   const label=publicationLabels[result.state]||'Панель не подтвердила состояние сайта.';
   const dns=result.addresses?.state!=='matched'?siteDNSDetails(result.addresses):'';
@@ -211,6 +218,7 @@ function showSite(view,result){
   if(view.install)view.install.inert=pending;
   // The upstream library describes the local stage even after HTTPS is verified.
   if(view.install){
+    view.box.toggleAttribute('data-axo-site-published',['verified','verified_origin','verification_limited'].includes(result.state));
     for(const element of view.box.children){
       if(element===view.line)continue;
       if(text&&!element.hidden){element.hidden=true;element.dataset.axoLocalStage='';}
@@ -256,6 +264,7 @@ function siteStatus(box,node,install){
   let view=siteViews.get(box);
   if(view?.node===node&&view.workspace===workspace&&view.install===install&&view.line.parentElement===box)return;
   if(view){view.seq++;view.line.remove();if(view.install)view.install.inert=false;}
+  box.removeAttribute('data-axo-site-published');
   const line=element('p','',diagText);line.hidden=true;line.dataset.axoSiteStatus='';
   line.setAttribute('role','status');box.append(line);
   view={box,node,workspace,install,line,seq:0};siteViews.set(box,view);

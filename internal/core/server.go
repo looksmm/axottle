@@ -41,21 +41,22 @@ type Config struct {
 }
 
 type Server struct {
-	config         Config
-	engine         *enginebridge.Client
-	proxy          http.Handler
-	trustedProxies []netip.Prefix
-	statusMu       sync.Mutex
-	statusUntil    time.Time
-	statusErr      error
-	statusDatabase bool
-	verifiedSocket os.FileInfo
-	verifiedUntil  time.Time
-	regionChecks   flowtools.RegionChecks
-	localReality   flowtools.LocalReality
-	agentPolicies  flowtools.AgentPolicies
-	pointJSON      *pointjson.Service
-	database       *sql.DB
+	config          Config
+	engine          *enginebridge.Client
+	proxy           http.Handler
+	trustedProxies  []netip.Prefix
+	statusMu        sync.Mutex
+	statusUntil     time.Time
+	statusErr       error
+	statusDatabase  bool
+	verifiedSocket  os.FileInfo
+	verifiedUntil   time.Time
+	regionChecks    flowtools.RegionChecks
+	localReality    flowtools.LocalReality
+	listenerWorkers nodediag.ListenerWorkers
+	agentPolicies   flowtools.AgentPolicies
+	pointJSON       *pointjson.Service
+	database        *sql.DB
 }
 
 func New(cfg Config) (*Server, error) {
@@ -250,6 +251,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		flowtools.Script(w, r)
 		return
 	}
+	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/listener-worker/") {
+		s.listenerWorkers.Serve(w, request, s.listenerWorkerIdentity)
+		return
+	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/local-reality/") {
 		s.localReality.Agent(w, request, flowtools.RegionVerifier(s.database))
 		return
@@ -356,6 +361,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("flow apply not forwarded: Engine readiness: %v", err)
 		}
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
+		return
+	}
+	if s.listenerWorkers.Poll(request) {
+		request.Header.Set("Accept-Encoding", "identity")
+		s.engine.ProjectedProxy(func(resp *http.Response) error { return s.listenerWorkers.Forward(request, resp) }).ServeHTTP(w, request)
+		return
+	}
+	if nodediag.TaskView(request) {
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Del("If-None-Match")
+		request.Header.Del("If-Modified-Since")
+		request.Header.Del("Range")
+		s.engine.ProjectedProxy(nodediag.TaskHistory).ServeHTTP(w, request)
 		return
 	}
 	if apply && request.Header.Get(flowtools.LocalProofHeader) != "" {

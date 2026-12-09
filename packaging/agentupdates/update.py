@@ -21,7 +21,7 @@ STATE = Path('/var/lib/axottle-agent')
 LOCAL = Path('/var/lib/axottle-agent-schedule')
 BINARY = Path('/opt/axottle-agent/bin/axottle-agent')
 SERVICE = 'axottle-agent.service'
-MANAGER_VERSION = '2026.12.12'
+MANAGER_VERSION = '2026.12.13'
 RUNTIME = 'v1.3.23'
 RUNTIME_SHA256 = {
     'amd64':'c73b2e64113e5d5b755dded567aeb508f60775497c32629e1f9dd8f46e8afdb2',
@@ -282,6 +282,75 @@ def setup_reality():
             os.replace(stage, local)
 
 
+LISTENER_TAG = 'flow-42'
+LISTENER_SERVICE = 'axottle-listener-worker.service'
+
+
+def start_listener(worker, replace=False):
+    load = system('show', LISTENER_SERVICE, '-p', 'LoadState', '--value').stdout.strip()
+    if load != 'not-found':
+        transient = system('show', LISTENER_SERVICE, '-p', 'Transient', '--value').stdout.strip()
+        command = system('show', LISTENER_SERVICE, '-p', 'ExecStart', '--value').stdout
+        if transient != 'yes' or 'path='+str(worker)+' ;' not in command:
+            raise ValueError('socket inventory unit has a different owner')
+        if replace or system('is-active', '--quiet', LISTENER_SERVICE, check=False).returncode:
+            system('restart', LISTENER_SERVICE)
+        return
+    endpoint, _, _ = identity()
+    origin = endpoint.split('/agent-policy/v1/')[0]
+    # The existing scheduler is enabled at boot and recreates the transient
+    # read-only service. Nothing writes to the host's /etc from this scheduler.
+    subprocess.run(['/usr/bin/systemd-run','--quiet','--collect','--unit='+LISTENER_SERVICE,
+                    '--property=Restart=always','--property=RestartSec=5s','--property=UMask=0077',
+                    '--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes',
+                    '--property=NoNewPrivileges=yes','--property=ProtectKernelTunables=yes',
+                    '--property=ProtectKernelModules=yes','--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6',
+                    '--property=CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE',
+                    '--setenv=AXE_URL='+origin,str(worker),'serve-listener-inspection'],
+                   check=True,capture_output=True,timeout=15)
+
+
+def setup_listener():
+    directory = Path(__file__).resolve().parent
+    if directory != Path('/usr/local/lib/axottle-agent-schedule') or ARCH not in RUNTIME_SHA256:
+        return
+    worker = directory/'listener-worker'
+    receipt = directory/'listener-release'
+    # Only the legacy scheduler calls this function. The source Agent already
+    # collects the same per-socket evidence inside its normal task handler.
+    if not running_binary():
+        return
+    if receipt.is_file() and receipt.read_text().strip() == LISTENER_TAG and worker.is_file():
+        start_listener(worker)
+        return
+    base = FORK_RELEASES + LISTENER_TAG + '/'
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        tmp = Path(tmp)
+        for name, limit in [('fork-manifest.json', 8192), ('fork-manifest.sig', 2048)]:
+            with download(base+name, GITHUB) as res:
+                raw = res.read(limit+1)
+            if not raw or len(raw)>limit: raise ValueError('invalid signed manifest')
+            (tmp/name).write_bytes(raw)
+        subprocess.run(['/usr/bin/openssl','dgst','-sha256','-verify',PUBLIC_KEY,'-signature',str(tmp/'fork-manifest.sig'),str(tmp/'fork-manifest.json')],check=True,capture_output=True,timeout=10)
+        m = json.loads((tmp/'fork-manifest.json').read_bytes())
+        if m.get('repository')!='looksmm/axottle' or 'flow-'+str(m.get('sequence'))!=LISTENER_TAG:
+            raise ValueError('wrong signed release')
+        expected = m['native_agent'][ARCH]
+        if not re.fullmatch('[a-f0-9]{64}',expected): raise ValueError('invalid worker digest')
+        stage=tmp/'worker'
+        with download(base+'looksmm-agent-linux-'+ARCH,GITHUB) as res,stage.open('wb') as out:
+            size=0
+            while chunk:=res.read(256 << 10):
+                size+=len(chunk)
+                if size>64 << 20: raise ValueError('oversized worker')
+                out.write(chunk)
+        if digest(stage)!=expected: raise ValueError('worker digest mismatch')
+        stage.chmod(0o755)
+        os.replace(stage,worker)
+        start_listener(worker, replace=True)
+        (tmp/'release').write_text(LISTENER_TAG+'\n');os.replace(tmp/'release',receipt)
+
+
 def run():
     journal, backup = LOCAL / 'pending.json', BINARY.with_name('.axottle-scheduled-previous')
     if journal.exists():
@@ -295,6 +364,7 @@ def run():
         setup_reality()
     except (OSError, ValueError):
         print('Local TLS diagnostic package unavailable; will retry next check.', flush=True)
+    setup_listener()
     if policy.get('enabled') is not True:
         return 'disabled'
     if not ARCH or native_busy() or not running_binary():

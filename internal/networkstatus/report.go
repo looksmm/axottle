@@ -37,12 +37,14 @@ type Owner struct {
 	PID  int    `json:"pid"`
 }
 type Socket struct {
-	Protocol   string  `json:"protocol"`
-	Address    string  `json:"address"`
-	Interface  string  `json:"interface,omitempty"`
-	Port       uint16  `json:"port"`
-	Owners     []Owner `json:"owners,omitempty"`
-	MoreOwners bool    `json:"more_owners,omitempty"`
+	descriptors map[int]string
+	inode       string  // Local kernel identity, omitted from periodic inventory reports.
+	Protocol    string  `json:"protocol"`
+	Address     string  `json:"address"`
+	Interface   string  `json:"interface,omitempty"`
+	Port        uint16  `json:"port"`
+	Owners      []Owner `json:"owners,omitempty"`
+	MoreOwners  bool    `json:"more_owners,omitempty"`
 }
 type Family struct {
 	Status  Status   `json:"status"`
