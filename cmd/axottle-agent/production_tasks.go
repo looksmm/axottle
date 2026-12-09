@@ -75,11 +75,15 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.FinishedAt = time.Now().UTC()
 		return result
 	}
+	var releaseDetail any
 	switch t.Kind {
 	case "service.status":
 		result.Result, err = productionServices(ctx, t.Payload)
 	case "logs.tail":
 		result.Result, err = productionLogs(ctx, t.Payload)
+	case "remnawave.update", "remnawave.revert":
+		result.Result, err = policy.Remnawave.Release(ctx, t.ID, t.Kind, t.Payload)
+		releaseDetail = result.Result
 	case "remnawave.discover", "remnawave.backup", "remnawave.verify", "remnawave.restore":
 		result.Result, err = policy.Remnawave.Run(ctx, t.ID, t.Kind, t.Payload)
 	case "metrics.collect_now":
@@ -123,7 +127,7 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	result.FinishedAt = time.Now().UTC()
 	if err != nil {
-		result.Result = nil
+		result.Result = releaseDetail
 		result.Status = "failed"
 		result.Error = err.Error()
 	} else {

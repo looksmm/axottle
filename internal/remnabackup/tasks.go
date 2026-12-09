@@ -139,7 +139,7 @@ func (p *Policy) Run(ctx context.Context, id, kind string, raw []byte) (any, err
 	if e = waitForLock(ctx, lock); e != nil {
 		return nil, e
 	}
-	r, e := p.inspect(ctx)
+	r, e := p.inspectForRestore(ctx, kind == "remnawave.restore")
 	if e != nil {
 		return nil, e
 	}
@@ -206,16 +206,20 @@ func writeRecord(dir, path string, v any) error {
 	return syncDir(dir)
 }
 func readRecord(path string, v any) error {
+	return readSizedRecord(path, v, 4096)
+}
+
+func readSizedRecord(path string, v any, limit int64) error {
 	f, e := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
 	s, e := f.Stat()
-	if e != nil || !s.Mode().IsRegular() || !owned(s) || s.Mode().Perm()&0077 != 0 || s.Size() > 4096 {
-		return errors.New("invalid local backup receipt")
+	if e != nil || !s.Mode().IsRegular() || !owned(s) || s.Mode().Perm()&0077 != 0 || s.Size() > limit {
+		return errors.New("invalid local operation record")
 	}
-	b, e := io.ReadAll(io.LimitReader(f, 4097))
+	b, e := io.ReadAll(io.LimitReader(f, limit+1))
 	if e != nil {
 		return e
 	}
