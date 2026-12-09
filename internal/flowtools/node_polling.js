@@ -68,6 +68,14 @@ function panelReads(fetcher, page = document, now = Date.now) {
           if (visited.size >= 32) visited.clear();
           visited.add(key);
         }
+        const badge=(url.pathname==='/api/v1/health/summary'&&!url.search) ||
+          (url.pathname==='/api/v1/health/incidents'&&['?since=24h&limit=100','?limit=100&since=24h'].includes(url.search));
+        if(badge && headers.has('x-axottle-project') && !/^\/new\/health(?:\/|$)/.test(location.pathname) &&
+           !page.querySelector('[role=dialog],dialog[open],[role=menu]') && !init.referrer && !init.referrerPolicy && init.cache!=='reload'){
+          const pollingHeaders=new Headers(headers);
+          pollingHeaders.set('X-Axottle-Health-Poll','1');
+          return fetcher(input,{...init,headers:pollingHeaders,referrerPolicy:'origin',signal:ctl.signal});
+        }
         return fetcher(input, {...init, signal:ctl.signal});
       }).then(async response => {
         if (enrollment && !url.search && generation === current) {

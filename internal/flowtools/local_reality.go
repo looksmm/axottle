@@ -262,7 +262,7 @@ func (s *LocalReality) localPlan(r *http.Request, read Reader, flow string, diag
 	if len(selected) == 0 {
 		return p, nil, 422
 	}
-	for _, code := range s.bindRealityAgents(r, read, selected) {
+	for _, code := range s.bindRealityAgents(r, read, selected, nil) {
 		if code != 200 {
 			return p, nil, code
 		}
@@ -296,7 +296,9 @@ func parallelNodeReads(count int, work func(int)) {
 	workers.Wait()
 }
 
-func (s *LocalReality) bindRealityAgents(r *http.Request, read Reader, selected []localSelection) []int {
+// An optional callback can enqueue a read-only probe as soon as its own
+// binding is known. Each index is owned by a single worker.
+func (s *LocalReality) bindRealityAgents(r *http.Request, read Reader, selected []localSelection, onBound func(int)) []int {
 	groups := make(map[string][]int)
 	var nodes []string
 	for i, t := range selected {
@@ -318,6 +320,9 @@ func (s *LocalReality) bindRealityAgents(r *http.Request, read Reader, selected 
 			codes[i] = code
 			if code == 200 {
 				selected[i].Agent, selected[i].Name = binding.Agent, binding.Name
+				if onBound != nil {
+					onBound(i)
+				}
 			}
 		}
 	})
