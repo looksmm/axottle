@@ -22,12 +22,13 @@ import (
 )
 
 type Policy struct {
-	App       string `json:"app_container"`
-	Postgres  string `json:"postgres_container"`
-	Database  string `json:"database"`
-	User      string `json:"username"`
-	Directory string `json:"archive_directory"`
-	MaxBytes  int64  `json:"max_archive_bytes,omitempty"`
+	App            string `json:"app_container"`
+	Postgres       string `json:"postgres_container"`
+	Database       string `json:"database"`
+	User           string `json:"username"`
+	Directory      string `json:"archive_directory"`
+	ReleaseCompose string `json:"release_compose,omitempty"`
+	MaxBytes       int64  `json:"max_archive_bytes,omitempty"`
 }
 
 var containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -37,6 +38,9 @@ var ident = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$-]{0,62}$`)
 func (p *Policy) Validate() error {
 	if p == nil {
 		return nil
+	}
+	if p.ReleaseCompose != "" && (!filepath.IsAbs(p.ReleaseCompose) || filepath.Clean(p.ReleaseCompose) != p.ReleaseCompose) {
+		return errors.New("release_compose must be an absolute path to the enrolled Compose file")
 	}
 	if !containerName.MatchString(p.App) || !containerName.MatchString(p.Postgres) || p.App == p.Postgres ||
 		!ident.MatchString(p.Database) || !ident.MatchString(p.User) ||
@@ -94,8 +98,31 @@ func (p *prefixBuffer) Write(b []byte) (int, error) {
 }
 func (p *prefixBuffer) String() string { return p.data.String() }
 
+// Docker writes progress before the final failure. Keep the end of stderr
+// bounded and translate only known messages into operator-facing diagnostics.
+type dockerStderr struct{ data []byte }
+
+func (t *dockerStderr) Write(b []byte) (int, error) {
+	const size = 4096
+	n := len(b)
+	if n >= size {
+		t.data = append(t.data[:0], b[n-size:]...)
+	} else {
+		drop := max(0, len(t.data)+n-size)
+		t.data = t.data[:copy(t.data, t.data[drop:])]
+		t.data = append(t.data, b...)
+	}
+	return n, nil
+}
+
 func clientError(raw string) string {
 	switch {
+	case strings.Contains(raw, "manifest unknown") || strings.Contains(raw, "manifest for") && strings.Contains(raw, "not found") || strings.Contains(raw, "failed to resolve reference") && strings.Contains(raw, "not found"):
+		return "requested image tag is unavailable in the registry"
+	case strings.Contains(raw, "toomanyrequests") || strings.Contains(raw, "pull rate limit"):
+		return "registry pull rate limit reached"
+	case strings.Contains(raw, "unhealthy"):
+		return "backend failed its container health check"
 	case strings.Contains(raw, "other objects depend on it"):
 		return "dependent database objects prevent replacement"
 	case strings.Contains(raw, "password authentication failed"):
@@ -120,7 +147,7 @@ func docker(ctx context.Context, in io.Reader, out io.Writer, args ...string) er
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C", "DOCKER_HOST=unix:///var/run/docker.sock"}
 	cmd.Stdin = in
 	cmd.Stdout = out
-	diagnostic := &prefixBuffer{max: 4096}
+	diagnostic := &dockerStderr{}
 	cmd.Stderr = diagnostic
 	cmd.WaitDelay = 2 * time.Second
 	// inspect and client errors can contain DATABASE_URL or dump contents.
@@ -131,7 +158,7 @@ func docker(ctx context.Context, in io.Reader, out io.Writer, args ...string) er
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if detail := clientError(diagnostic.String()); detail != "" {
+		if detail := clientError(string(diagnostic.data)); detail != "" {
 			return fmt.Errorf("docker %s: %s", args[0], detail)
 		}
 		var exit *exec.ExitError
@@ -144,6 +171,7 @@ func docker(ctx context.Context, in io.Reader, out io.Writer, args ...string) er
 }
 
 type inspection struct {
+	Image  string
 	ID     string `json:"Id"`
 	Name   string
 	Config struct {
@@ -151,7 +179,10 @@ type inspection struct {
 		Env    []string
 		Labels map[string]string
 	}
-	State           struct{ Running bool }
+	State struct {
+		Running bool
+		Health  *struct{ Status string }
+	}
 	NetworkSettings struct {
 		Networks map[string]struct {
 			NetworkID, IPAddress, GlobalIPv6Address string
@@ -180,7 +211,9 @@ func imageName(ref string) string {
 	}
 	return strings.TrimPrefix(name, "docker.io/")
 }
-func (p Policy) inspect(ctx context.Context) (Runtime, error) {
+func (p Policy) inspect(ctx context.Context) (Runtime, error) { return p.inspectForRestore(ctx, false) }
+
+func (p Policy) inspectForRestore(ctx context.Context, allowStoppedApp bool) (Runtime, error) {
 	var out bytes.Buffer
 	var stack []inspection
 	if err := docker(ctx, nil, &limitedWriter{&out, 2 << 20}, "inspect", "--type", "container", p.App, p.Postgres); err != nil {
@@ -189,13 +222,21 @@ func (p Policy) inspect(ctx context.Context) (Runtime, error) {
 	if json.Unmarshal(out.Bytes(), &stack) != nil || len(stack) != 2 {
 		return Runtime{}, errors.New("invalid Docker runtime response")
 	}
+	if allowStoppedApp {
+		// The previous image may require its original schema before the app can start.
+		// Docker retains the enrolled container's labels, image and DATABASE_URL.
+		return p.resolveStack(stack[0], stack[1], true)
+	}
 	return p.resolve(stack[0], stack[1])
 }
 
 func (p Policy) resolve(app, db inspection) (Runtime, error) {
+	return p.resolveStack(app, db, false)
+}
+func (p Policy) resolveStack(app, db inspection, allowStoppedApp bool) (Runtime, error) {
 	const project = "com.docker.compose.project"
 	if app.Name != "/"+p.App || db.Name != "/"+p.Postgres ||
-		!app.State.Running || !db.State.Running || !containerID.MatchString(db.ID) ||
+		(!app.State.Running && !allowStoppedApp) || !db.State.Running || !containerID.MatchString(db.ID) ||
 		app.Config.Labels[project] == "" || db.Config.Labels[project] != app.Config.Labels[project] ||
 		imageName(app.Config.Image) != "remnawave/backend" {
 		return Runtime{}, errors.New("enrolled containers are not a running Remnawave Compose stack")
