@@ -8,6 +8,11 @@ export class APIError extends Error {
   }
 }
 export const WORKSPACE_KEY = "axo.workspace";
+const mutationListeners = new Set<() => void>();
+export function onAPIMutation(listener: () => void): () => void {
+  mutationListeners.add(listener);
+  return () => mutationListeners.delete(listener);
+}
 export async function request<T>(
   path: string,
   options: {
@@ -18,6 +23,10 @@ export async function request<T>(
     setupToken?: string;
   } = {},
 ): Promise<T> {
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    for (const listener of mutationListeners) listener();
+  }
   let project = options.project;
   if (project === undefined && typeof window !== "undefined") {
     try {
@@ -25,7 +34,7 @@ export async function request<T>(
     } catch {}
   }
   const res = await fetch(`/api/v1/${path.replace(/^\//, "")}`, {
-    method: options.method || "GET",
+    method,
     credentials: "include",
     signal: options.signal,
     headers: {

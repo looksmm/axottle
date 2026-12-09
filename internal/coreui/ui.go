@@ -13,5 +13,5 @@ var files embed.FS
 
 func Handler() http.Handler {
 	sub, _ := fs.Sub(files, "static")
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { staticui.Serve(w, r, sub) })
+	return staticui.NewHandler(sub)
 }

@@ -4,16 +4,50 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
+  useRef,
   useState,
 } from "react";
 import { useI18n } from "@/lib/i18n";
 import {
   APIError,
+  onAPIMutation,
   request,
   WORKSPACE_KEY,
   type Account,
   type Project,
 } from "./api";
+
+const RESOURCE_CACHE_MAX = 32;
+const RESOURCE_CACHE_TTL_MS = 60_000;
+const resourceCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+export function clearResourceCache() {
+  resourceCache.clear();
+}
+
+onAPIMutation(clearResourceCache);
+
+function readCachedResource<T>(key: string): T | null {
+  const hit = resourceCache.get(key);
+  if (!hit) return null;
+  if (Date.now() >= hit.expiresAt) {
+    resourceCache.delete(key);
+    return null;
+  }
+  return hit.value as T;
+}
+
+function writeCachedResource(key: string, value: unknown) {
+  if (resourceCache.size >= RESOURCE_CACHE_MAX && !resourceCache.has(key)) {
+    const oldest = resourceCache.keys().next().value;
+    if (oldest !== undefined) resourceCache.delete(oldest);
+  }
+  resourceCache.set(key, {
+    value,
+    expiresAt: Date.now() + RESOURCE_CACHE_TTL_MS,
+  });
+}
 export function useText() {
   const { lang } = useI18n();
   return useCallback(
@@ -86,22 +120,40 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       abort.abort();
     };
   }, [refresh]);
-  return (
-    <Context.Provider
-      value={{
-        me,
-        projects,
-        project: projects.find((p) => p.id === id) || null,
-        ready,
-        error,
-        can: (p) => Boolean(me?.permissions.some((v) => v === "global.admin" || v === p || (v === "*" && (me?.is_bootstrap_superuser || p === "accounts.manage" || /^(nodes|connection_units|remnawave)\./.test(p) || p === "support.access")))),
-        choose,
-        refresh,
-      }}
-    >
-      {children}
-    </Context.Provider>
+  const can = useCallback(
+    (p: string) =>
+      Boolean(
+        me?.permissions.some(
+          (v) =>
+            v === "global.admin" ||
+            v === p ||
+            (v === "*" &&
+              (me?.is_bootstrap_superuser ||
+                p === "accounts.manage" ||
+                /^(nodes|connection_units|remnawave)\./.test(p) ||
+                p === "support.access")),
+        ),
+      ),
+    [me],
   );
+  const project = useMemo(
+    () => projects.find((p) => p.id === id) || null,
+    [projects, id],
+  );
+  const value = useMemo<Session>(
+    () => ({
+      me,
+      projects,
+      project,
+      ready,
+      error,
+      can,
+      choose,
+      refresh,
+    }),
+    [me, projects, project, ready, error, can, choose, refresh],
+  );
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useSession() {
   const v = useContext(Context);
@@ -110,10 +162,17 @@ export function useSession() {
 }
 export function useResource<T>(path: string | null) {
   const { project } = useSession();
-  const [data, setData] = useState<T | null>(null),
+  const projectID = project?.id || "";
+  const cacheKey = path ? `${projectID}\0${path}` : "";
+  const [data, setData] = useState<T | null>(() =>
+    cacheKey ? readCachedResource<T>(cacheKey) : null,
+  ),
     [error, setError] = useState(""),
-    [loading, setLoading] = useState(Boolean(path)),
+    [loading, setLoading] = useState(() =>
+      Boolean(path) && !(cacheKey && readCachedResource<T>(cacheKey) !== null),
+    ),
     [revision, setRevision] = useState(0);
+  const manualRefresh = useRef(false);
   useEffect(() => {
     if (!path) {
       setData(null);
@@ -121,12 +180,23 @@ export function useResource<T>(path: string | null) {
       return;
     }
     const abort = new AbortController();
-    setLoading(true);
+    const forced = manualRefresh.current;
+    manualRefresh.current = false;
+    const cached = forced ? null : readCachedResource<T>(cacheKey);
     setError("");
-    setData(null);
-    request<T>(path, { signal: abort.signal, project: project?.id || "" })
+    if (cached !== null) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+      if (!forced) setData(null);
+    }
+    request<T>(path, { signal: abort.signal, project: projectID })
       .then((value) => {
-        if (!abort.signal.aborted) setData(value);
+        if (!abort.signal.aborted) {
+          writeCachedResource(cacheKey, value);
+          setData(value);
+        }
       })
       .catch((err) => {
         if (!abort.signal.aborted)
@@ -136,6 +206,11 @@ export function useResource<T>(path: string | null) {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [path, project?.id, revision]);
-  return { data, error, loading, refresh: () => setRevision((v) => v + 1) };
+  }, [path, projectID, cacheKey, revision]);
+  const refresh = useCallback(() => {
+    if (cacheKey) resourceCache.delete(cacheKey);
+    manualRefresh.current = true;
+    setRevision((v) => v + 1);
+  }, [cacheKey]);
+  return { data, error, loading, refresh };
 }

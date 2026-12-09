@@ -501,10 +501,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if flowtools.Document(request) {
+		wantGzip := flowtools.AcceptsGzip(request)
 		request.Header.Set("Accept-Encoding", "identity")
 		request.Header.Del("If-None-Match")
 		request.Header.Del("If-Modified-Since")
-		s.engine.ProjectedProxy(flowtools.Inject).ServeHTTP(w, request)
+		s.engine.ProjectedProxy(flowtools.InjectEncoded(wantGzip)).ServeHTTP(w, request)
 		return
 	}
 	if request.Method == "DELETE" {

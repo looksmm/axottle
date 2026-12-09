@@ -262,7 +262,7 @@ function rememberApply(input,init) {
   const url=new URL(request?.url||input,location.href);
   const flow=url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/apply$/)?.[1];
   if(!flow||url.origin!==location.origin||location.pathname.match(flowPath)?.[1]!==flow)return;
-  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
+  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>(d.textContent||'').includes('План изменений'));
   if(!dialog)return;
   const workspace=project(),attempt={workspace,flow,dialog,sequence:++applySequence};
   submittedApply=attempt;
@@ -578,8 +578,10 @@ function showApplyReceipt(dialog,flow) {
     void check();
   },true);
 }
+const listenerGuards=new WeakMap();
 function mountTransitListeners(flow) {
-  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
+  if(!document.querySelector('[role=dialog]'))return;
+  const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>(d.textContent||'').includes('План изменений'));
   const root=dialog?.querySelector('[class*="overflow-y-auto"]');
   if(!root||!project())return;
   showApplyReceipt(dialog,flow);
@@ -598,7 +600,10 @@ function mountTransitListeners(flow) {
         e.preventDefault();e.stopImmediatePropagation();
       }
     }
-    dialog.addEventListener('click',guard,true);
+    listenerGuards.get(dialog)?.abort();
+    const guardCtl=new AbortController();
+    listenerGuards.set(dialog,guardCtl);
+    dialog.addEventListener('click',guard,{capture:true,signal:guardCtl.signal});
     const controls=opsActions(box),out=element('div','','grid gap-2');out.setAttribute('role','status');box.append(out);
     function reopen(){
       location.reload();
@@ -622,7 +627,7 @@ function mountTransitListeners(flow) {
       const detail=[...dialog.querySelectorAll('details')].find(d=>d.textContent.includes('flow.listener_port_conflict'))?.textContent||'';
       let implicated=recent?rows.find(r=>r.node===recent.node&&r.port===recent.port&&portIP(r.listen)===portIP(recent.listen)&&(!recent.id||recent.id===r.id)):
         rows.find(r=>detail.includes(r.id)&&detail.includes(r.node));
-      if(!implicated && (dialog.innerText.includes('Порт уже используется')||detail)){
+      if(!implicated && ((dialog.textContent||'').includes('Порт уже используется')||detail)){
         try{
           const audit=await opsGet('audit-log?limit=80');valid();
           const events=(Array.isArray(audit)?audit:audit.events||audit.entries||audit.items||[]).filter(e=>e.resource_id===flow&&e.resource_type==='connection_unit'&&e.action==='connection_units.apply');
@@ -714,7 +719,8 @@ function mountTransitListeners(flow) {
     opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
   });
   const box=root.querySelector('[data-ops-kind=listener]');
-  const conflict=dialog.textContent.includes('flow.listener_port_conflict')||dialog.textContent.includes('NODE_LISTENER_CONFLICT')||dialog.innerText.includes('Порт уже используется');
+  const dialogText=dialog.textContent||'';
+  const conflict=dialogText.includes('flow.listener_port_conflict')||dialogText.includes('NODE_LISTENER_CONFLICT')||dialogText.includes('Порт уже используется');
   if(box&&conflict&&!box.dataset.portConflict){
     box.dataset.portConflict='1';
     const button=[...box.querySelectorAll('button')].find(b=>b.textContent==='Проверить порты каскада');

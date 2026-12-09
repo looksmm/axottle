@@ -1,6 +1,8 @@
 package staticui
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,5 +64,53 @@ func TestAdminMissingAssetsNeverReturnHTML(t *testing.T) {
 		if w.Code != 404 || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "ROOT-REDIRECT") {
 			t.Fatalf("%s: %d %s", url, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestImmutableHandlerCachesAndCompressesAssetsAndFlight(t *testing.T) {
+	bigJS := strings.Repeat("console.log('axottle-panel');\n", 100)
+	bigFlight := strings.Repeat("0:[\"$\",\"div\",null,{\"children\":\"tab\"}]\n", 60)
+	files := fstest.MapFS{
+		"_next/static/chunks/app.js": {Data: []byte(bigJS)},
+		"new/nodes.txt":              {Data: []byte(bigFlight)},
+	}
+	h := NewHandler(files)
+
+	req := httptest.NewRequest("GET", "/_next/static/chunks/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || w.Header().Get("Content-Encoding") != "gzip" || w.Body.Len() >= len(bigJS) {
+		t.Fatalf("asset gzip failed: code=%d enc=%q len=%d", w.Code, w.Header().Get("Content-Encoding"), w.Body.Len())
+	}
+	gz, err := gzip.NewReader(w.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(gz)
+	_ = gz.Close()
+	if err != nil || string(decoded) != bigJS {
+		t.Fatal("decoded JS mismatch", err)
+	}
+	req.Header.Set("If-None-Match", w.Header().Get("ETag"))
+	cached := httptest.NewRecorder()
+	h.ServeHTTP(cached, req)
+	if cached.Code != http.StatusNotModified || cached.Body.Len() != 0 {
+		t.Fatalf("expected 304 on cached gzip asset, got %d", cached.Code)
+	}
+
+	flightReq := httptest.NewRequest("GET", "/new/nodes.txt?_rsc=abc", nil)
+	flightReq.Header.Set("RSC", "1")
+	flightReq.Header.Set("Accept-Encoding", "gzip")
+	fw := httptest.NewRecorder()
+	h.ServeHTTP(fw, flightReq)
+	if fw.Code != 200 || fw.Header().Get("Content-Encoding") != "gzip" || fw.Header().Get("ETag") == "" {
+		t.Fatalf("flight gzip/etag failed: code=%d headers=%v", fw.Code, fw.Header())
+	}
+	flightReq.Header.Set("If-None-Match", fw.Header().Get("ETag"))
+	fwCached := httptest.NewRecorder()
+	h.ServeHTTP(fwCached, flightReq)
+	if fwCached.Code != http.StatusNotModified || fwCached.Body.Len() != 0 {
+		t.Fatalf("expected 304 on cached flight payload, got %d", fwCached.Code)
 	}
 }

@@ -24,7 +24,7 @@ import { ErrorState, InlineLoader } from "@/components/new/state";
 import { useI18n } from "@/lib/i18n";
 import { useScrollLock } from "@/lib/new/use-scroll-lock";
 import { request } from "@/lib/api";
-import { useSession, useText } from "@/lib/state";
+import { clearResourceCache, useSession, useText } from "@/lib/state";
 import { clearAuthed } from "@/lib/session";
 import { usePresentation } from "@/lib/presentation";
 import { uiAsset } from "@/lib/ui-assets";
@@ -99,6 +99,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setExitError("");
     try {
       await request("auth/logout", { method: "POST" });
+      clearResourceCache();
       clearAuthed();
       window.location.replace("/login/");
     } catch (err) {
@@ -158,7 +159,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <nav className="flex flex-col gap-1">
           {nav.map((item) => (
             <Link
-              prefetch={false}
               href={item.href}
               key={item.href}
               aria-current={path === item.href ? "page" : undefined}

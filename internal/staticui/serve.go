@@ -3,6 +3,7 @@ package staticui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -12,8 +13,34 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
+
+type cachedAsset struct {
+	contentType  string
+	cacheControl string
+	body         []byte
+	etag         string
+	gzipBody     []byte
+	gzipETag     string
+}
+
+var gzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+// NewHandler serves an immutable static export (such as embed.FS) with cached
+// ETags and pre-compressed gzip variants to avoid per-request reads and hashing.
+func NewHandler(static fs.FS) http.Handler {
+	var cache sync.Map
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serve(w, r, static, &cache)
+	})
+}
 
 // Serve serves the files produced by Next.js' static export.
 //
@@ -23,6 +50,10 @@ import (
 // expose the payload as a public text page. Keep the files available to the
 // Next.js runtime while making every ordinary .txt navigation fail closed.
 func Serve(w http.ResponseWriter, r *http.Request, static fs.FS) {
+	serve(w, r, static, nil)
+}
+
+func serve(w http.ResponseWriter, r *http.Request, static fs.FS, cache *sync.Map) {
 	if strings.EqualFold(path.Ext(r.URL.Path), ".txt") {
 		w.Header().Add("Vary", "RSC")
 		if r.Header.Get("RSC") != "1" {
@@ -32,7 +63,7 @@ func Serve(w http.ResponseWriter, r *http.Request, static fs.FS) {
 			http.NotFound(w, r)
 			return
 		}
-		serveFlight(w, r, static)
+		serveFlight(w, r, static, cache)
 		return
 	}
 
@@ -70,6 +101,15 @@ func Serve(w http.ResponseWriter, r *http.Request, static fs.FS) {
 	}
 
 	for _, p := range candidates {
+		if cache != nil {
+			if cached, ok := cache.Load(p); ok {
+				if asset, ok := cached.(*cachedAsset); ok && asset != nil {
+					writeAsset(w, r, p, asset)
+					return
+				}
+				continue
+			}
+		}
 		f, err := static.Open(p)
 		if err != nil {
 			continue
@@ -79,32 +119,103 @@ func Serve(w http.ResponseWriter, r *http.Request, static fs.FS) {
 			f.Close()
 			continue
 		}
-		defer f.Close()
-
-		ct := mime.TypeByExtension(path.Ext(p))
-		if ct == "" {
-			ct = "application/octet-stream"
-		}
 		body, err := io.ReadAll(f)
+		f.Close()
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Type", ct)
-		// Only content-versioned URLs are immutable across releases. HTML and
-		// unversioned public files must validate before reuse.
-		cacheControl := "no-cache"
-		if strings.HasPrefix(p, "_assets/") || strings.HasPrefix(p, "_next/static/") {
-			cacheControl = "public, max-age=31536000, immutable"
+		asset := buildCachedAsset(p, body)
+		if cache != nil {
+			actual, _ := cache.LoadOrStore(p, asset)
+			asset = actual.(*cachedAsset)
 		}
-		w.Header().Set("Cache-Control", cacheControl)
-		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(body)))
-		http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(body))
+		writeAsset(w, r, p, asset)
 		return
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
 	http.Error(w, "not found", http.StatusNotFound)
+}
+
+func buildCachedAsset(p string, body []byte) *cachedAsset {
+	ct := mime.TypeByExtension(path.Ext(p))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	cacheControl := "no-cache"
+	if strings.HasPrefix(p, "_assets/") || strings.HasPrefix(p, "_next/static/") {
+		cacheControl = "public, max-age=31536000, immutable"
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256(body))
+	asset := &cachedAsset{
+		contentType:  ct,
+		cacheControl: cacheControl,
+		body:         body,
+		etag:         `"` + sum + `"`,
+	}
+	if isCompressible(p) && len(body) >= 512 {
+		if gz := compressBytes(body); len(gz) > 0 && len(gz) < len(body) {
+			asset.gzipBody = gz
+			asset.gzipETag = `"` + sum + `-gzip"`
+		}
+	}
+	return asset
+}
+
+func writeAsset(w http.ResponseWriter, r *http.Request, name string, asset *cachedAsset) {
+	w.Header().Set("Content-Type", asset.contentType)
+	w.Header().Set("Cache-Control", asset.cacheControl)
+	if len(asset.gzipBody) > 0 {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", asset.gzipETag)
+			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(asset.gzipBody))
+			return
+		}
+	}
+	w.Header().Set("ETag", asset.etag)
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(asset.body))
+}
+
+func isCompressible(p string) bool {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".html", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".xml":
+		return true
+	}
+	return false
+}
+
+func acceptsGzip(r *http.Request) bool {
+	if r == nil || r.Header.Get("Range") != "" {
+		return false
+	}
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+			continue
+		}
+		if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") &&
+			!strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0.") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func compressBytes(data []byte) []byte {
+	var buf bytes.Buffer
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(&buf)
+	_, err := gz.Write(data)
+	closeErr := gz.Close()
+	gzipPool.Put(gz)
+	if err != nil || closeErr != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 func isAssetPath(name string) bool {
@@ -123,10 +234,10 @@ func isAssetPath(name string) bool {
 // Flight requests must never use the HTML/SPA fallback: Next treats an HTML
 // response as a full-document navigation, remounting auth and workspaces.
 // Dynamic routes have the same placeholder export for both HTML and Flight.
-func serveFlight(w http.ResponseWriter, r *http.Request, static fs.FS) {
-	w.Header().Set("Cache-Control", "no-store")
+func serveFlight(w http.ResponseWriter, r *http.Request, static fs.FS, cache *sync.Map) {
 	rawPath := strings.TrimPrefix(r.URL.Path, "/")
 	if !fs.ValidPath(rawPath) {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -140,7 +251,16 @@ func serveFlight(w http.ResponseWriter, r *http.Request, static fs.FS) {
 		candidates = append(candidates, candidate{parent + "/placeholder.txt", path.Base(route)})
 	}
 	for _, candidate := range candidates {
-		body, err := fs.ReadFile(static, candidate.file)
+		var body []byte
+		if cache != nil && candidate.routeID == "" {
+			if cached, ok := cache.Load("flight:" + candidate.file); ok {
+				asset := cached.(*cachedAsset)
+				writeAsset(w, r, candidate.file, asset)
+				return
+			}
+		}
+		var err error
+		body, err = fs.ReadFile(static, candidate.file)
 		if err != nil {
 			continue
 		}
@@ -156,9 +276,24 @@ func serveFlight(w http.ResponseWriter, r *http.Request, static fs.FS) {
 			id, _ := json.Marshal(routeID)
 			body = bytes.ReplaceAll(body, []byte(`"placeholder"`), id)
 		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		sum := fmt.Sprintf("%x", sha256.Sum256(body))
+		asset := &cachedAsset{
+			contentType:  "text/plain; charset=utf-8",
+			cacheControl: "private, no-cache",
+			body:         body,
+			etag:         `"` + sum + `"`,
+		}
+		if len(body) >= 512 {
+			if gz := compressBytes(body); len(gz) > 0 && len(gz) < len(body) {
+				asset.gzipBody = gz
+				asset.gzipETag = `"` + sum + `-gzip"`
+			}
+		}
+		if cache != nil && candidate.routeID == "" {
+			actual, _ := cache.LoadOrStore("flight:"+candidate.file, asset)
+			asset = actual.(*cachedAsset)
+		}
+		writeAsset(w, r, candidate.file, asset)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

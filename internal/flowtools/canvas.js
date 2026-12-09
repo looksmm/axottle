@@ -135,16 +135,34 @@ function repositoryLink(link){
   }
 }
 function visit(root){
-  if(!(root instanceof Element))return;
-  if(root.matches('.axo-edge-menu'))addEdgeAction(root);
-  root.querySelectorAll('.axo-edge-menu').forEach(addEdgeAction);
-  if(root.matches('a[href]')) repositoryLink(root);
-  root.querySelectorAll('a[href]').forEach(repositoryLink);
+  if(!(root instanceof Element)||!root.isConnected)return;
+  const onFlow=flowPath.test(location.pathname);
+  if(onFlow){
+    if(root.matches('.axo-edge-menu'))addEdgeAction(root);
+    if(root.childElementCount)root.querySelectorAll('.axo-edge-menu').forEach(addEdgeAction);
+  }
+  if(root.tagName==='A'&&root.hasAttribute('href')) repositoryLink(root);
+  if(root.childElementCount)root.querySelectorAll('a[href]').forEach(repositoryLink);
+}
+const pendingNodes=new Set(),pendingLinks=new Set();
+let canvasFrame=0;
+function flushCanvasObserver(){
+  canvasFrame=0;
+  for(const link of pendingLinks){if(link.isConnected)repositoryLink(link);}
+  pendingLinks.clear();
+  for(const node of pendingNodes)visit(node);
+  pendingNodes.clear();
 }
 const observer=new MutationObserver(records=>{
   for(const record of records){
-    if(record.type==='attributes'&&record.target.matches('a[href]'))repositoryLink(record.target);
-    for(const node of record.addedNodes)visit(node);
+    if(record.type==='attributes'){
+      if(record.target.tagName==='A'&&record.target.hasAttribute('href'))pendingLinks.add(record.target);
+    }else{
+      for(const node of record.addedNodes)if(node instanceof Element)pendingNodes.add(node);
+    }
+  }
+  if(!canvasFrame&&(pendingNodes.size||pendingLinks.size)){
+    canvasFrame=requestAnimationFrame(flushCanvasObserver);
   }
 });
 

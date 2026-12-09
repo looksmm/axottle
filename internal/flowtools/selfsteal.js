@@ -412,8 +412,9 @@ function diagnosticControls() {
 }
 let diagFrame=0;
 function scheduleDiagnostics(){
-  if(!location.pathname.startsWith('/new/'))return;
+  const p=location.pathname;
+  if(p!=='/new/selfsteal'&&!/^\/new\/nodes\/[\w-]+\/?$/.test(p)&&!flowPath.test(p))return;
   if(!diagFrame)diagFrame=requestAnimationFrame(()=>{diagFrame=0;diagnosticControls();});
 }
-new MutationObserver(scheduleDiagnostics).observe(document.body,{childList:true,subtree:true,characterData:true});
+new MutationObserver(scheduleDiagnostics).observe(document.body,{childList:true,subtree:true});
 diagnosticControls();

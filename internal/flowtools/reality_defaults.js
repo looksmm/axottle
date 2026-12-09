@@ -139,6 +139,7 @@ function observeRealityEditor(dialog){
   if(siteFields(dialog).dest)setSiteFields(dialog,state);
 }
 function mountRealityDefaults(){
+  if(!document.querySelector('[role=dialog]'))return;
   for(const dialog of document.querySelectorAll('[role=dialog]')){
     if(dialog.querySelector('h2,h3')&&dialog.querySelector('button'))observeRealityEditor(dialog);
   }

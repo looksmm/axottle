@@ -175,16 +175,28 @@ function opsIncidentPanel(box,onlyFlow) {
       if(!items.length)opsText(list,'В журнале за сутки нет открытых событий'+(onlyFlow?' для выбранного объекта.':'.'));
       if(closed)opsText(list,'Закрыто за сутки в этой выборке: '+closed+'.');
       if(d.incidents.length>=500)opsLink(list,'Последние 500 событий · полный журнал','/new/health');
-      for(const i of items){
-        const name=i.metadata?.resource_name||i.metadata?.unit_name||i.metadata?.node_name||i.resource_id||'объект';
-        const details=element('details','',diagBox),summary=element('summary',i.message||name,diagStyle);
-        details.append(summary);list.append(details);
-        opsText(details,[name,i.issue_code,opsDate(i.time)].filter(Boolean).join(' · '));
-        details.ontoggle=()=>{
-          if(details.open&&!details.dataset.loaded){details.dataset.loaded='1';void opsIncidentDetails(details,i,name);}
-        };
-        if(onlyFlow)details.open=true;
-      }
+      const batchSize=50;
+      let rendered=0;
+      const appendBatch=()=>{
+        const frag=document.createDocumentFragment();
+        const end=Math.min(rendered+batchSize,items.length);
+        for(;rendered<end;rendered++){
+          const i=items[rendered];
+          const name=i.metadata?.resource_name||i.metadata?.unit_name||i.metadata?.node_name||i.resource_id||'объект';
+          const details=element('details','',diagBox),summary=element('summary',i.message||name,diagStyle);
+          details.append(summary);frag.append(details);
+          opsText(details,[name,i.issue_code,opsDate(i.time)].filter(Boolean).join(' · '));
+          details.ontoggle=()=>{
+            if(details.open&&!details.dataset.loaded){details.dataset.loaded='1';void opsIncidentDetails(details,i,name);}
+          };
+          if(onlyFlow)details.open=true;
+        }
+        list.append(frag);
+        if(rendered<items.length){
+          const more=opsButton(list,'Показать ещё ('+(items.length-rendered)+')',()=>{more.remove();appendBatch();});
+        }
+      };
+      appendBatch();
     }catch(e){if(live()&&seq===generation){list.replaceChildren();opsText(list,e.message);}}
   }
   opsButton(header,'Обновить',reload);
@@ -312,7 +324,17 @@ function opsAgentPanel(box,node) {
       }
       for(const d of body.querySelectorAll('details'))d.open=openSections.includes(d.firstElementChild?.textContent);
       box.dataset.packageReady='true';
-      timer=setTimeout(()=>{if(live())void show();},pending||p.source_target?20000:60000);
+      const nextDelay=pending||p.source_target?20000:60000;
+      const scheduleNext=()=>{
+        clearTimeout(timer);
+        if(!live())return;
+        timer=setTimeout(()=>{
+          if(!live())return;
+          if(document.hidden){scheduleNext();return;}
+          void show();
+        },nextDelay);
+      };
+      scheduleNext();
     }catch(e){if(live()&&seq===generation){body.replaceChildren();opsText(body,e.message);opsButton(body,'Повторить проверку',show);}}
   }
   opsText(body,'Получаем версии…');void show();
@@ -489,20 +511,23 @@ function opsControls(){
     opsMount(bell,'notifications',box=>{box.style.maxHeight='48vh';box.style.overflowY='auto';opsIncidentPanel(box);});
   }
   if(url==='/new'||url==='/new/'){
-    const headline=[...document.querySelectorAll('main div')].find(d=>!d.childElementCount&&d.textContent.trim()==='Требует внимания');
-    const card=headline?.parentElement?.parentElement?.parentElement;
-    for(const a of card?.querySelectorAll('a[href^="/new/health"]')||[]){
-      const row=a.parentElement?.closest('[class*="border-"]');
-      const id=row?.textContent.match(/(?:connection_unit|node):\s*([\w-]{4,80})/)?.[1];
-      if(!id||!row?.contains(a)||a.textContent.trim()!=='Открыть')continue;
-      const href='/new/health#resource-'+encodeURIComponent(id);
-      if(a.getAttribute('href')!==href)a.setAttribute('href',href);
-      if(a.dataset.opsResource)continue;
-      a.dataset.opsResource='1';
-      a.addEventListener('click',e=>{
-        if(e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
-        e.preventDefault();e.stopPropagation();location.assign(a.href);
-      },true);
+    const healthLinks=document.querySelectorAll('main a[href^="/new/health"]');
+    if(healthLinks.length){
+      const headline=[...document.querySelectorAll('main div')].find(d=>!d.childElementCount&&d.textContent.trim()==='Требует внимания');
+      const card=headline?.parentElement?.parentElement?.parentElement;
+      for(const a of card?.querySelectorAll('a[href^="/new/health"]')||[]){
+        const row=a.parentElement?.closest('[class*="border-"]');
+        const id=row?.textContent.match(/(?:connection_unit|node):\s*([\w-]{4,80})/)?.[1];
+        if(!id||!row?.contains(a)||a.textContent.trim()!=='Открыть')continue;
+        const href='/new/health#resource-'+encodeURIComponent(id);
+        if(a.getAttribute('href')!==href)a.setAttribute('href',href);
+        if(a.dataset.opsResource)continue;
+        a.dataset.opsResource='1';
+        a.addEventListener('click',e=>{
+          if(e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+          e.preventDefault();e.stopPropagation();location.assign(a.href);
+        },true);
+      }
     }
   }
   if(url==='/new/health'){

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/looksmm/axottle/internal/auth"
@@ -106,18 +107,37 @@ func (s *Server) publishBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	project, flow := r.PathValue("id"), r.PathValue("flow")
+	if r.Method == "GET" {
+		revision, err := strconv.Atoi(r.PathValue("revision"))
+		if err != nil || revision <= 0 {
+			failure(w, 400, "invalid flow revision")
+			return
+		}
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fork_flow_revisions r JOIN fork_flow_archives a ON a.id=r.flow_id WHERE a.project_id=$1 AND a.id=$2 AND r.revision=$3)`, project, flow, revision).Scan(&exists); err != nil {
+			failure(w, 503, "flow revision unavailable")
+			return
+		}
+		if !exists {
+			failure(w, 404, "flow revision not found")
+			return
+		}
+		plan, e := s.getProfilePlan(ctx, project, flow, revision)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			failure(w, 503, "Не удалось прочитать план")
+			return
+		}
+		respond(w, 200, plan.planInfo)
+		return
+	}
 	graph, revision, ok := s.readFlowRevision(w, r)
 	if !ok {
 		return
 	}
-	project, flow := r.PathValue("id"), r.PathValue("flow")
 	plan, e := s.getProfilePlan(ctx, project, flow, revision)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		failure(w, 503, "Не удалось прочитать план")
-		return
-	}
-	if r.Method == "GET" {
-		respond(w, 200, plan.planInfo)
 		return
 	}
 	var input struct {

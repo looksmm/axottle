@@ -110,7 +110,9 @@ function panelReads(fetcher, page = document, now = Date.now) {
       };
       signal?.addEventListener('abort', abort, {once:true});
       entry.result.then(response => {
-        if (!signal?.aborted) resolve(response.clone());
+        if (signal?.aborted) return;
+        const remaining = --entry.count;
+        resolve(remaining > 0 ? response.clone() : response);
       }, reject).finally(() => signal?.removeEventListener('abort', abort));
     });
   };

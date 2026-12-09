@@ -1,6 +1,7 @@
 package flowtools
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -125,5 +126,61 @@ func TestVersionedAssets(t *testing.T) {
 				t.Fatal(v, w.Code)
 			}
 		}
+	}
+}
+
+func TestAssetsServePrecompressedGzip(t *testing.T) {
+	for name, serve := range map[string]http.HandlerFunc{"script": Script, "styles": Styles} {
+		t.Run(name, func(t *testing.T) {
+			plain := httptest.NewRecorder()
+			serve(plain, httptest.NewRequest("GET", "/asset", nil))
+			req := httptest.NewRequest("GET", "/asset", nil)
+			req.Header.Set("Accept-Encoding", "gzip, br")
+			gzRec := httptest.NewRecorder()
+			serve(gzRec, req)
+			if gzRec.Code != 200 || gzRec.Header().Get("Content-Encoding") != "gzip" || gzRec.Body.Len() >= plain.Body.Len() {
+				t.Fatalf("gzip failed: code=%d enc=%q plain=%d gz=%d", gzRec.Code, gzRec.Header().Get("Content-Encoding"), plain.Body.Len(), gzRec.Body.Len())
+			}
+			r, err := gzip.NewReader(gzRec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := io.ReadAll(r)
+			_ = r.Close()
+			if err != nil || string(decoded) != plain.Body.String() {
+				t.Fatal("gzip payload mismatch", err)
+			}
+			req.Header.Set("If-None-Match", gzRec.Header().Get("ETag"))
+			cached := httptest.NewRecorder()
+			serve(cached, req)
+			if cached.Code != 304 || cached.Body.Len() != 0 {
+				t.Fatalf("gzip 304 failed: %d", cached.Code)
+			}
+		})
+	}
+}
+
+func TestInjectEncodedCompressesHTML(t *testing.T) {
+	page := "<html><body>" + strings.Repeat("<div>panel content</div>", 80) + "</body></html>"
+	resp := &http.Response{
+		StatusCode:    200,
+		ContentLength: int64(len(page)),
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(page)),
+	}
+	if err := InjectEncoded(true)(resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip encoding, got %v", resp.Header)
+	}
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(gz)
+	_ = gz.Close()
+	if err != nil || !strings.Contains(string(decoded), "flow-tools.js") || resp.ContentLength >= int64(len(page)) {
+		t.Fatalf("invalid compressed html: err=%v len=%d", err, resp.ContentLength)
 	}
 }

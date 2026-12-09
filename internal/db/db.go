@@ -41,6 +41,7 @@ func Open(dsn string, logger *slog.Logger) (*DB, error) {
 
 	sqlDB.SetMaxOpenConns(20)
 	sqlDB.SetMaxIdleConns(5)
+	sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

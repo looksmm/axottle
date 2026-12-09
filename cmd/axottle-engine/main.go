@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 )
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "migrate-restored" {
 		d, err := sql.Open("pgx", os.Getenv("AXOTTLE_DB_URL"))
 		if err != nil {
