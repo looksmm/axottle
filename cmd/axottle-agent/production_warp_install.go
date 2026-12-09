@@ -66,7 +66,7 @@ func decodeWarpInstall(raw []byte, c *warpControl) (warpInstallRequest, error) {
 		a.Backend = c.Backend
 	}
 	if a.Backend != c.Backend {
-		return a, errors.New("selected WARP backend differs from the node policy")
+		return a, fmt.Errorf("В карточке выбран %s, в локальной политике ноды закреплён %s. Выберите закреплённый режим или разрешите автоматический выбор в политике агента", a.Backend, c.Backend)
 	}
 	req, _ := json.Marshal(warpOptions{Backend: a.Backend, Interface: a.Interface, ProxyPort: a.Port, PsiphonHost: a.PsiphonHost, PsiphonPort: a.PsiphonPort})
 	if _, err := decodeWarpOptions(req); err != nil {

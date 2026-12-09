@@ -335,3 +335,15 @@ func TestOneClickWaitsForReloadWithoutReapplying(t *testing.T) {
 		t.Fatal(calls, result)
 	}
 }
+
+func TestHTTPSForSourceAgentSiteAlongsideCrowdSec(t *testing.T) {
+	raw := strings.NewReplacer("127.0.0.1:8080", "127.0.0.2:8080", "/index.html;", "/index.html =404;").Replace(exampleSite)
+	ips := []netip.Addr{netip.MustParseAddr("1.2.3.4")}
+	b, ok := SiteHTTPSConfig(raw, "site.example", "/var/lib/axottle/decoy-sites/test/current", ips, true, true)
+	if !ok || !strings.Contains(b, "127.0.0.2:8080") || !strings.Contains(b, "listen [::]:80;") || !strings.Contains(b, "1.2.3.4:443 ssl http2;") {
+		t.Fatal(b, ok)
+	}
+	if _, ok := SiteHTTPSConfig(strings.Replace(raw, "=404", "=404; include secret.conf", 1), "site.example", "/var/lib/axottle/decoy-sites/test/current", ips, true, true); ok {
+		t.Fatal("custom file accepted")
+	}
+}

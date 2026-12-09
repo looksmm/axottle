@@ -212,10 +212,12 @@ func snapshotSite(ctx context.Context, dir, id, slug, version string) (verifiedS
 }
 
 type siteRuntime struct {
-	base, conf    string
-	check, reload func(context.Context) error
-	probe         func(context.Context, string, string) error
-	repair        func(context.Context, string) error
+	base, conf, previousSlug string
+	chooseIP                 func() (string, error)
+	prepare                  func(context.Context) error
+	check, reload            func(context.Context) error
+	probe                    func(context.Context, string, string) error
+	repair                   func(context.Context, string) error
 }
 
 func nginxCall(ctx context.Context, cmd string, args ...string) error {
@@ -228,11 +230,15 @@ func nginxCall(ctx context.Context, cmd string, args ...string) error {
 	return nil
 }
 func siteLocalProbe(ctx context.Context, domain, hash string) error {
+	ip := existingSiteIP(domain)
+	if ip == "" {
+		return errors.New("локальный адрес сайта не найден в конфигурации Nginx")
+	}
 	transport := &http.Transport{Proxy: nil}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for i := 0; i < 12; i++ {
-		req, e := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:8080/index.html", nil)
+		req, e := http.NewRequestWithContext(ctx, "GET", "http://"+ip+":8080/index.html", nil)
 		if e != nil {
 			return e
 		}
@@ -256,8 +262,8 @@ func siteLocalProbe(ctx context.Context, domain, hash string) error {
 }
 func productionSiteRuntime() siteRuntime {
 	return siteRuntime{
-		base: nodeSiteDir, conf: nodeNginxDir, check: func(ctx context.Context) error { return nginxCall(ctx, "nginx", "-t") }, reload: func(ctx context.Context) error {
-			return nginxCall(ctx, "systemctl", "reload", "--", "nginx.service")
+		base: nodeSiteDir, conf: nodeNginxDir, chooseIP: chooseSiteIP, check: func(ctx context.Context) error { return nginxCall(ctx, "nginx", "-t") }, reload: func(ctx context.Context) error {
+			return nginxCall(ctx, "systemctl", "reload-or-restart", "--", "nginx.service")
 		}, probe: siteLocalProbe, repair: siterecovery.RepairSite,
 	}
 }
@@ -287,6 +293,11 @@ func (r siteRuntime) verify(ctx context.Context, raw json.RawMessage, bindings s
 	if args.Domain != "" || args.SHA != "" || args.Origin != nil || len(args.Endpoints) > 0 || args.Port != 0 || args.Kind != "" {
 		if !ok || binding.Domain != args.Domain {
 			return res, errors.New("public verification requires the locally registered site domain")
+		}
+		if args.Origin != nil && args.Origin.Address == primarySiteIP && r.chooseIP != nil {
+			if ip := existingSiteIP(args.Domain); ip != "" {
+				args.Origin.Address = ip
+			}
 		}
 		if e = verifySiteEndpoints(ctx, args, &res); e != nil {
 			return res, e
@@ -334,6 +345,11 @@ func (r siteRuntime) install(ctx context.Context, t productionTask, bindings sit
 		total += int64(len(a.Files[n]))
 		if total > siteContentLimit || !publicAsset(n) {
 			return res, errors.New("invalid or oversized site asset")
+		}
+	}
+	if r.prepare != nil {
+		if e := r.prepare(ctx); e != nil {
+			return res, e
 		}
 	}
 	return r.publish(ctx, t.ID, a, names, total)

@@ -72,3 +72,27 @@ func TestMissingWarpIsAnInventoryResult(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestUbuntuDockerDaemonInUsrBin(t *testing.T) {
+	r := packageRuntime{
+		status:     func(context.Context, string) (packageState, error) { return packageState{Installed: true}, nil },
+		executable: func(path string) bool { return path == "/usr/bin/dockerd" },
+		apt:        func(context.Context, ...string) error { t.Fatal("unnecessary reinstall"); return nil },
+	}
+	if _, changed, e := r.ensure(t.Context(), "docker.io"); e != nil || changed {
+		t.Fatal(changed, e)
+	}
+}
+
+func TestUFWSSHAllowance(t *testing.T) {
+	for rule, want := range map[string]bool{
+		"ufw allow from 192.0.2.1 to any port 22 proto tcp": true,
+		"ufw allow 22/tcp": true, "ufw limit OpenSSH": true,
+		"ufw allow out 22/tcp": false, "ufw allow 22/udp": false, "ufw allow from any port 22 to any port 443": false,
+		"ufw allow 443 comment 'ufw allow 22/tcp'": false,
+	} {
+		if got := allowsSSH(rule, []string{"22"}); got != want {
+			t.Fatal(rule, got)
+		}
+	}
+}

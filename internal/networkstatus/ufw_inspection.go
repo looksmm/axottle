@@ -130,7 +130,7 @@ func inspectNativeUFW(ctx context.Context, run runner) (NativeUFW, error) {
 	for _, line := range strings.Split(string(raw), "\n") {
 		if v, ok := strings.CutPrefix(line, "ActiveState="); ok && safeText(v, 32) {
 			r.Presence.State = v
-			r.Presence.Running = v == "active"
+
 		}
 		if v, ok := strings.CutPrefix(line, "UnitFileState="); ok && safeText(v, 32) {
 			r.Presence.UnitFileState = v
@@ -139,6 +139,11 @@ func inspectNativeUFW(ctx context.Context, run runner) (NativeUFW, error) {
 	}
 	if r.Presence.State == "" || r.Presence.UnitFileState == "" {
 		return r, errors.New("incomplete UFW systemd status")
+	}
+	r.Presence.Running = r.Enabled
+	r.Presence.State = "inactive"
+	if r.Enabled {
+		r.Presence.State = "active"
 	}
 	return r, nil
 }

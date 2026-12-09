@@ -12,7 +12,7 @@ func TestNativeUFWRequiresMatchingNumberedRules(t *testing.T) {
 		"status numbered": "Status: active\n[ 1] 443/tcp   ALLOW IN   Anywhere # private remark\n",
 		"--version":       "ufw 0.36.2\n",
 		"app list":        "Available applications:\n  OpenSSH\n",
-		"show --no-pager --property=ActiveState,UnitFileState -- ufw.service": "ActiveState=active\nUnitFileState=enabled\n",
+		"show --no-pager --property=ActiveState,UnitFileState -- ufw.service": "ActiveState=inactive\nUnitFileState=enabled\n",
 	}
 	read := func(_ context.Context, _ string, args ...string) ([]byte, Status) {
 		v, ok := reply[strings.Join(args, " ")]
@@ -22,7 +22,7 @@ func TestNativeUFWRequiresMatchingNumberedRules(t *testing.T) {
 		return []byte(v), OK
 	}
 	got, err := inspectNativeUFW(t.Context(), read)
-	if err != nil || len(got.Rules) != 1 || got.Rules[0].Number != "1" || strings.Contains(got.Rules[0].Raw, "private") || !got.Enabled || !got.Presence.Running || got.Presence.Managed != nil {
+	if err != nil || len(got.Rules) != 1 || got.Rules[0].Number != "1" || strings.Contains(got.Rules[0].Raw, "private") || !got.Enabled || !got.Presence.Running || got.Presence.State != "active" || !got.Presence.EnabledOnBoot || got.Presence.Managed != nil {
 		t.Fatal(got, err)
 	}
 	reply["status verbose"] += "25/tcp   DENY OUT   Anywhere\n"

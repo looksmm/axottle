@@ -132,15 +132,9 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		if err = strictTask(t.Payload, &args); err == nil {
 			result.Result, err = networkstatus.InspectFail2Ban(ctx)
 		}
-	case "decoy.remove":
-		result.Result, err = productionSiteRuntime().remove(ctx, t, policy.Sites)
-	case "decoy.install":
-		result.Result, err = productionSiteRuntime().install(ctx, t, policy.Sites)
-	case "decoy.verify":
-		var v verifiedSite
-		v, err = productionSiteRuntime().verify(ctx, t.Payload, policy.Sites)
-		if v.Version != "" {
-			result.Result = v
+	case "decoy.install", "decoy.remove", "decoy.verify":
+		result.Result, err = nodeSiteTask(ctx, policy, t)
+		if v, ok := result.Result.(verifiedSite); ok && v.Version != "" {
 			releaseDetail = v
 		}
 	case "geo.sync", "geo.verify":
@@ -183,7 +177,15 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 			result.Result = map[string]string{"hint": "metrics sent"}
 		}
 	case "service.restart":
-		result.Result, err = restartNativeService(ctx, policy, t, serviceInstance, issueRestart)
+		var request struct {
+			Service string
+			Reason  string
+		}
+		if policy.nodeServices && strictTask(t.Payload, &request) == nil && request.Service == "ufw.service" {
+			result.Result, err = reloadActiveUFW(ctx, policy, t)
+		} else {
+			result.Result, err = restartNativeService(ctx, policy, t, serviceInstance, issueRestart)
+		}
 	case "listener.inspect":
 		result.Result, err = networkstatus.InspectNativeListeners(ctx, t.Payload)
 	case "warp.install":
@@ -333,6 +335,14 @@ func productionUnit(ctx context.Context, name string, states map[string]producti
 		return productionService{Service: servicestatus.Service{Name: name, State: "unknown"}, Detail: "systemctl unavailable"}
 	}
 	s.Name = name
+	if unit == "ufw.service" && s.State != "absent" {
+		raw, ok := nodeStatusCommand(ctx, "/usr/sbin/ufw", "status")
+		line, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
+		s.State, s.SubState = "unknown", ""
+		if ok && (line == "Status: active" || line == "Status: inactive") {
+			s.State = strings.TrimPrefix(line, "Status: ")
+		}
+	}
 	if name == "warp-svc.service" && s.State == "active" {
 		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

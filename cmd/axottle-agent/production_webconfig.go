@@ -7,10 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/looksmm/axottle/internal/nodediag"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -24,6 +28,8 @@ type webConfigResult struct {
 	Files    []string `json:"files,omitempty"`
 	Valid    bool     `json:"valid"`
 	Applied  bool     `json:"applied"`
+	HTTP4    bool     `json:"nginx_http4,omitempty"`
+	HTTP6    bool     `json:"nginx_http6,omitempty"`
 	Output   string   `json:"output,omitempty"`
 }
 
@@ -52,6 +58,20 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 		return r, errors.New("unknown web service")
 	}
 	r.Service = q.Service
+	var binding *siteBinding
+	if q.Service == "nginx.service" && q.Path != "" && filepath.Dir(q.Path) == nodeNginxDir && policy.nodeServices && policy.ReceiptDir != "" {
+		sites, err := activeSiteBindings(policy)
+		if err != nil {
+			return r, err
+		}
+		for _, b := range sites {
+			if q.Path == siteConfigPath(nodeNginxDir, b.Domain) {
+				binding = &b
+				r.Path = q.Path
+				break
+			}
+		}
+	}
 	if q.Path != "" && q.Path != r.Path {
 		return r, errors.New("select the service's main configuration file")
 	}
@@ -100,6 +120,20 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 	r.Content = string(data)
 	r.Files = []string{r.Path}
 	r.Revision = fmt.Sprintf("%x", sha256.Sum256(data))
+	if binding != nil {
+		out, _ := nodeStatusCommand(ctx, "ss", "-Hltnp", "sport", "=", "80")
+		for line := range strings.SplitSeq(out, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 6 && strings.Contains(fields[5], `("nginx",pid=`) {
+				switch fields[3] {
+				case "0.0.0.0:80":
+					r.HTTP4 = true
+				case "[::]:80":
+					r.HTTP6 = true
+				}
+			}
+		}
+	}
 	if edit {
 		if q.Revision == "" {
 			return r, errors.New("перед изменением загрузите текущую версию")
@@ -108,7 +142,34 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 		if q.Revision != r.Revision && !(q.Action == "apply" && digest == r.Revision) {
 			return r, errors.New("конфигурация изменилась: обновите редактор")
 		}
-		if !bytes.Equal(webStructure(q.Service, r.Content), webStructure(q.Service, q.Content)) {
+		if binding != nil {
+			if digest == r.Revision && q.Action == "apply" && q.Revision != r.Revision {
+				if e := nginxCall(ctx, "nginx", "-t"); e != nil {
+					return r, e
+				}
+				if e := nginxCall(ctx, "systemctl", "reload", "--", "nginx.service"); e != nil {
+					return r, e
+				}
+				r.Valid, r.Applied = true, true
+				return r, nil
+			}
+			ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", binding.Domain+".")
+			if e != nil {
+				return r, errors.New("не удалось проверить DNS сайта")
+			}
+			for i, ip := range ips {
+				ips[i] = ip.Unmap()
+				if !localCascadeAddress(ips[i]) {
+					return r, errors.New("адрес сайта отсутствует на ноде")
+				}
+			}
+			slices.SortFunc(ips, netip.Addr.Compare)
+			ips = slices.Compact(ips)
+			want, ok := nodediag.SiteHTTPSConfig(r.Content, binding.Domain, filepath.Join(nodeSiteDir, binding.Slug, "current"), ips, r.HTTP4, r.HTTP6)
+			if !ok || q.Content != want {
+				return r, errors.New("конфигурация не соответствует HTTPS зарегистрированного сайта")
+			}
+		} else if !bytes.Equal(webStructure(q.Service, r.Content), webStructure(q.Service, q.Content)) {
 			return r, errors.New("этот редактор поддерживает изменение лимитов, тайм-аутов и рабочих процессов; остальные директивы требуют настройки на ноде")
 		}
 		stage, e := os.CreateTemp(filepath.Dir(r.Path), ".axottle-config-*")
@@ -116,7 +177,11 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 			return r, e
 		}
 		defer os.Remove(stage.Name())
-		_, e = stage.WriteString(q.Content)
+		candidate := q.Content
+		if binding != nil {
+			candidate = "include /etc/nginx/modules-enabled/*.conf;\nevents {}\nhttp {\n" + q.Content + "\n}\n"
+		}
+		_, e = stage.WriteString(candidate)
 		e = errors.Join(e, stage.Close())
 		if e != nil {
 			return r, e
@@ -151,7 +216,13 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 			if e = replaceNodeFile(r.Path, []byte(q.Content), info.Mode().Perm()); e != nil {
 				return r, e
 			}
-			if _, e = runSystemctl(ctx, "reload", "--", q.Service); e != nil {
+			if binding != nil {
+				e = nginxCall(ctx, "nginx", "-t")
+			}
+			if e == nil {
+				_, e = runSystemctl(ctx, "reload", "--", q.Service)
+			}
+			if e != nil {
 				restore := replaceNodeFile(r.Path, data, info.Mode().Perm())
 				if restore == nil {
 					_, restore = runSystemctl(ctx, "reload", "--", q.Service)
