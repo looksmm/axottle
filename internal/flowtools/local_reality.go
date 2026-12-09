@@ -570,9 +570,6 @@ type localApplyInput struct {
 }
 
 func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler) {
-	s.applyPrepared(w, r, read, apply, nil)
-}
-func (s *LocalReality) applyPrepared(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler, prepared []cascadeGrant) {
 	w.Header().Set("Cache-Control", "no-store")
 	flow := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")
 	if !identifier.MatchString(flow) || r.Method != "POST" || r.URL.Path != "/api/v1/connection-units/"+flow+"/apply" || !sameSite(r) {
@@ -597,10 +594,13 @@ func (s *LocalReality) applyPrepared(w http.ResponseWriter, r *http.Request, rea
 		w.WriteHeader(409)
 		return
 	}
-	if p.Firewall.Status != "ready" && !p.samePendingGrants(prepared) {
+	if p.Firewall.Status != "ready" {
 		response(w, 409, map[string]string{"message": "Для каскада требуется подтверждение правил сетевого экрана."})
 		return
 	}
+	s.dispatchChecked(w, r, apply, input, p, targets)
+}
+func (s *LocalReality) dispatchChecked(w http.ResponseWriter, r *http.Request, apply http.Handler, input localApplyInput, p realityPlan, targets []localSelection) {
 	if !targets[0].Changed {
 		response(w, 409, map[string]string{"message": "Эта конфигурация уже активна."})
 		return
@@ -616,7 +616,7 @@ func (s *LocalReality) applyPrepared(w http.ResponseWriter, r *http.Request, rea
 	// One dispatch per plan, including concurrent tabs. A lost response must
 	// be reconciled with the active version before another action.
 	for _, other := range s.jobs {
-		if other.flow == flow && other.project == p.Project && other.plan == p.ID {
+		if other.flow == p.Flow && other.project == p.Project && other.plan == p.ID {
 			other.State = "submitted"
 			other.expires = now.Add(8 * time.Minute)
 		}
