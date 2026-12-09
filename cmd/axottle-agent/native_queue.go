@@ -23,8 +23,9 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
-	Sites             sitePolicy `json:"sites,omitempty"`
-	Geo               *geoPolicy `json:"geodata,omitempty"`
+	CascadeFirewall   *cascadeFirewall `json:"ufw_cascade,omitempty"`
+	Sites             sitePolicy       `json:"sites,omitempty"`
+	Geo               *geoPolicy       `json:"geodata,omitempty"`
 	agentID           string
 	Remnawave         *remnabackup.Policy `json:"remnawave,omitempty"`
 	WarpControl       *warpControl        `json:"warp_control,omitempty"`
