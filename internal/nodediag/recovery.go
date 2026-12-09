@@ -1,7 +1,10 @@
 package nodediag
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,6 +27,34 @@ func InstallNode(r *http.Request) string {
 	return ""
 }
 
+// Preserve the complete Engine response, including older layouts which don't
+// include a task ID. Only a bounded prefix is buffered for inspection.
+func ScheduledSiteTask(response *http.Response) string {
+	if response.Body == nil || response.Header.Get("Content-Encoding") != "" && response.Header.Get("Content-Encoding") != "identity" {
+		return ""
+	}
+	const limit = 512 << 10
+	if response.ContentLength > limit {
+		return ""
+	}
+	body := response.Body
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(raw), body), body}
+	if err != nil || len(raw) > limit {
+		return ""
+	}
+	var receipt struct {
+		Task string `json:"task_id"`
+	}
+	if json.Unmarshal(raw, &receipt) != nil || !id.MatchString(receipt.Task) {
+		return ""
+	}
+	return receipt.Task
+}
+
 type watchState struct {
 	Deployment struct {
 		ID       string
@@ -41,6 +72,7 @@ type watchState struct {
 type installFailure struct {
 	ID, Kind, Status string
 	Node             string `json:"node_id"`
+	Finished         string `json:"finished_at"`
 	Error            string `json:"error"`
 	Result           struct {
 		Error   string
@@ -48,6 +80,8 @@ type installFailure struct {
 	}
 	Payload struct {
 		Deployment string `json:"deployment_id"`
+		Version    string `json:"version"`
+		Expected   string `json:"expected_version"`
 	}
 }
 
@@ -70,7 +104,7 @@ func installInProgress(project, node string) bool {
 	return watchers.nodes[project+"/"+node] != nil
 }
 
-func FollowInstall(r *http.Request, node string, started time.Time, read, post engineReader, write engineWriter) {
+func FollowInstall(r *http.Request, node, taskID string, started time.Time, read, post engineReader, write engineWriter) {
 	project := r.Header.Get("X-Axottle-Project")
 	if !id.MatchString(node) || !id.MatchString(project) {
 		return
@@ -103,7 +137,7 @@ func FollowInstall(r *http.Request, node string, started time.Time, read, post e
 			watchers.Unlock()
 			cancel()
 		}()
-		verified := monitorInstall(req, node, started, read, post, func(d time.Duration) bool {
+		verified := monitorInstall(req, node, taskID, started, read, post, func(d time.Duration) bool {
 			t := time.NewTimer(d)
 			defer t.Stop()
 			select {
@@ -132,12 +166,31 @@ func FollowInstall(r *http.Request, node string, started time.Time, read, post e
 	}()
 }
 
-func monitorInstall(r *http.Request, node string, started time.Time, read, post engineReader, sleep func(time.Duration) bool) string {
+func monitorInstall(r *http.Request, node, taskID string, started time.Time, read, post engineReader, sleep func(time.Duration) bool) string {
 	const success = "succeeded"
 	path := "/api/v1/nodes/" + node
 	var deployment, template, schedule string
 	retried, verifyScheduled := false, false
+	var issued installFailure
 	for sleep(2 * time.Second) {
+		if taskID != "" && issued.ID == "" {
+			var actual installFailure
+			code := read(r, path+"/agent/tasks/"+taskID, &actual)
+			if code == 404 || code == 502 || code == 503 || code == 504 {
+				continue
+			}
+			if code != 200 || actual.ID != taskID || actual.Node != node || actual.Kind != "decoy.install" {
+				return ""
+			}
+			switch actual.Status {
+			case "succeeded", "failed":
+				issued = actual
+			case "canceled", "cancelled", "expired":
+				return ""
+			default:
+				continue
+			}
+		}
 		var state watchState
 		code := read(r, path+"/selfsteal", &state)
 		if code == 502 || code == 503 || code == 504 {
@@ -155,6 +208,14 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 		if err != nil || ts.Before(started.Add(-time.Second)) {
 			continue
 		}
+		if taskID != "" {
+			if d.ID != issued.Payload.Deployment {
+				continue
+			}
+			if m.Kind == "decoy.install" && m.Task != taskID {
+				continue
+			}
+		}
 		if deployment == "" {
 			deployment, template = d.ID, d.Template
 		}
@@ -168,6 +229,25 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 			return ""
 		}
 		if m.Kind == "decoy.verify" {
+			if taskID != "" {
+				var verification installFailure
+				code := read(r, path+"/agent/tasks/"+m.Task, &verification)
+				if code == 404 || code == 502 || code == 503 || code == 504 {
+					continue
+				}
+				if code != 200 {
+					return ""
+				}
+				if verification.ID != m.Task || verification.Kind != "decoy.verify" || verification.Node != node ||
+					verification.Payload.Deployment != d.ID || verification.Payload.Expected != issued.Payload.Version {
+					continue
+				}
+				when, err := time.Parse(time.RFC3339Nano, verification.Finished)
+				start, e := time.Parse(time.RFC3339Nano, issued.Finished)
+				if err != nil || e != nil || when.Before(start) {
+					continue
+				}
+			}
 			if m.Status == success && id.MatchString(m.Task) {
 				return m.Task
 			}
@@ -195,7 +275,7 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 		}
 		if m.Status == success {
 			code := post(r, "/api/v1/decoy/deployments/"+d.ID+"/verify", nil)
-			if code < 200 || code >= 300 {
+			if (code < 200 || code >= 300) && code != 409 && code != 502 && code != 503 && code != 504 {
 				return ""
 			}
 			verifyScheduled = true
@@ -215,6 +295,7 @@ func monitorInstall(r *http.Request, node string, started time.Time, read, post 
 			return ""
 		}
 		retried = true
+		taskID = ""
 		started = retryAt
 		schedule = ""
 	}

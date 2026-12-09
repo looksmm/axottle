@@ -381,6 +381,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	node, deployment := nodediag.InstallNode(request), nodediag.InstallDeployment(request)
 	if node != "" || deployment != "" {
+		request.Header.Set("Accept-Encoding", "identity")
 		started := time.Now()
 		s.engine.ProjectedProxy(func(resp *http.Response) error {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -389,7 +390,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				if node != "" {
 					resp.Header.Set("X-Axottle-Site-Node", node)
-					nodediag.FollowInstall(request, node, started, s.engine.ReadJSON, s.engine.PostEmptyJSON, s.engine.PostJSON)
+					nodediag.FollowInstall(request, node, nodediag.ScheduledSiteTask(resp), started, s.engine.ReadJSON, s.engine.PostEmptyJSON, s.engine.PostJSON)
 				}
 			}
 			return nil
