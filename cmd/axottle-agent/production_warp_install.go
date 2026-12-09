@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/looksmm/axottle/internal/networkstatus"
 	"golang.org/x/sys/unix"
 )
 
@@ -155,6 +157,12 @@ func (c warpControl) registrationKey(ctx context.Context, path string, port uint
 	}
 	return fmt.Sprintf("%d:%x", port, sha256.Sum256([]byte(account.ID)))
 }
+func warpOwnsProxy(ctx context.Context, port uint16) bool {
+	raw, ok := nodeStatusCommand(ctx, "systemctl", "show", "--property=MainPID", "--value", "--", "warp-svc.service")
+	pid, err := strconv.Atoi(strings.TrimSpace(raw))
+	return ok && err == nil && pid > 0 && networkstatus.OwnsLoopbackTCP(ctx, port, pid)
+}
+
 func (a warpInstallRequest) verified(ctx context.Context, c *warpControl) bool {
 	var route []string
 	if a.Backend == "cloudflare_proxy" {
@@ -163,7 +171,13 @@ func (a warpInstallRequest) verified(ctx context.Context, c *warpControl) bool {
 			return false
 		}
 		state, err := c.proxyState(ctx, path)
-		if err != nil || state.Status != "Connected" || state.Mode != "proxy" || state.Port != a.Port {
+		if err != nil {
+			// A CLI failure is not proof of an outage. Accept a data-plane check
+			// only through the enrolled loopback port owned by warp-svc itself.
+			if state.Mode != "" && (state.Mode != "proxy" || state.Port != a.Port) || !warpOwnsProxy(ctx, a.Port) {
+				return false
+			}
+		} else if state.Status != "Connected" || state.Mode != "proxy" || state.Port != a.Port {
 			return false
 		}
 		route = localSOCKS("127.0.0.1", a.Port)
@@ -334,7 +348,11 @@ func ensureCloudflareProxy(ctx context.Context, c *warpControl, a warpInstallReq
 		// if the daemon starts. Only start a daemon without saved registrations.
 		for _, name := range []string{"reg.json", "mdm.xml"} {
 			if _, e := os.Lstat(filepath.Join("/var/lib/cloudflare-warp", name)); !errors.Is(e, os.ErrNotExist) {
-				return errors.New("WARP daemon unavailable for existing enrollment; check warp-svc before making changes")
+				active, ok := nodeStatusCommand(ctx, "systemctl", "show", "--property=ActiveState", "--value", "--", "warp-svc.service")
+				if ok && strings.TrimSpace(active) == "active" {
+					return fmt.Errorf("warp-svc работает, но локальный выход 127.0.0.1:%d не подтверждён: %w", a.Port, err)
+				}
+				return fmt.Errorf("не удалось подтвердить работу warp-svc и локального выхода 127.0.0.1:%d; перед запуском проверьте режим сохранённой регистрации: %w", a.Port, err)
 			}
 		}
 		if _, ok := nodeStatusCommand(ctx, "systemctl", "enable", "--now", "warp-svc.service"); !ok {
