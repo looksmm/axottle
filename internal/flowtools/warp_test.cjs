@@ -37,3 +37,10 @@ test('resolved verification supersedes install error only for the required servi
   assert.equal(lib.warpInstallSummary([install,{...status,node_id:'elsewhere'}],'n1').trace,true);
   assert.equal(lib.warpInstallSummary([install,{...status,payload:{inspect_only:true}}],'n1').trace,true);
 });
+test('a different proxy or backend cannot clear an installation failure',()=>{
+  const failed={node_id:'n1',kind:'warp.install',status:'failed',error_message:'local WARP proxy port 40005 is unavailable',payload:{backend:'cloudflare_proxy',port:40005},finished_at:'2026-12-07T17:10:00Z'};
+  const read={node_id:'n1',kind:'warp.status',status:'succeeded',finished_at:'2026-12-07T17:20:00Z',result:{backend:'cloudflare_proxy',status:'connected'}};
+  assert.match(lib.warpInstallSummary([failed,read],'n1').text,/40005/);
+  assert.notEqual(lib.warpInstallSummary([failed,{...read,result:{backend:'native_wireguard',status:'connected'}}],'n1'),null);
+  assert.equal(lib.warpInstallSummary([failed,{...read,payload:{proxy_port:40005}}],'n1'),null);
+});

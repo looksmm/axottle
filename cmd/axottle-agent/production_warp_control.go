@@ -15,10 +15,12 @@ import (
 // A task cannot grant consent or select a different node-local WARP runtime.
 // Only the operator's private local policy controls the CLI consent flag.
 type warpControl struct {
-	Backend     string `json:"backend"`
-	Interface   string `json:"interface,omitempty"`
-	ProxyPort   uint16 `json:"proxy_port,omitempty"`
-	AcceptTerms bool   `json:"accept_cli_terms,omitempty"`
+	Backend      string `json:"backend"`
+	Interface    string `json:"interface,omitempty"`
+	ProxyPort    uint16 `json:"proxy_port,omitempty"`
+	PsiphonPort  uint16 `json:"psiphon_port,omitempty"`
+	AllowInstall bool   `json:"allow_install,omitempty"`
+	AcceptTerms  bool   `json:"accept_cli_terms,omitempty"`
 }
 
 func (c *warpControl) validate() error {
@@ -135,15 +137,16 @@ func controlNativeWarp(ctx context.Context, c *warpControl, t productionTask) (m
 		if requested.ProxyPort != 0 && requested.ProxyPort != port {
 			return nil, errors.New("task selects a different WARP proxy")
 		}
-		cli := ""
-		for _, p := range []string{"/usr/bin/warp-cli", "/usr/local/bin/warp-cli", "/bin/warp-cli"} {
-			if i, e := os.Stat(p); e == nil && i.Mode().IsRegular() {
-				cli = p
-				break
-			}
-		}
+		cli := warpCLIPath()
 		if cli == "" {
 			return nil, errors.New("warp-cli not found")
+		}
+		state, err := c.proxyState(ctx, cli)
+		if err != nil {
+			return nil, err
+		}
+		if state.Mode != "proxy" || state.Port != port {
+			return nil, errors.New("existing WARP mode or proxy port differs from the enrolled local proxy")
 		}
 		op := "disconnect"
 		if connect {

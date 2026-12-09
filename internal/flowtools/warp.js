@@ -14,6 +14,17 @@ function warpReply(ok,result,error){
   return new Response(JSON.stringify({ok,result,error}),{status:200,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 }
 function warpCause(message){
+  const port=message.match(/local WARP proxy port (\d+) is unavailable/i);
+  if(port)return 'Локальный порт '+port[1]+' занят. Проверьте владельца порта на этой ноде.';
+  if(/existing WARP mode or proxy port differs|selected WARP interface or proxy port differs/i.test(message))
+    return 'Режим или порт WARP отличается от настроек ноды. Сверьте выбранный прокси с действующей регистрацией.';
+  if(/requested Psiphon service is not active/i.test(message))return 'Запрошен Psiphon. Запустите службу Psiphon или выберите установку только WARP.';
+  if(/requested local Psiphon proxy did not pass HTTPS/i.test(message))return 'Проверка HTTPS через локальный прокси Psiphon завершилась ошибкой.';
+  if(/initial WARP registration requires local CLI consent/i.test(message))return 'Первичная регистрация WARP требует принятия условий Cloudflare на этой ноде.';
+  if(/installation is disabled for this node registration/i.test(message))return 'В локальной политике агента отключена установка WARP.';
+  if(/could not authenticate the Cloudflare APT index|could not download the signed-index/i.test(message))
+    return 'Проверьте доступ ноды к подписанному репозиторию Cloudflare для этой версии Linux.';
+  if(/WARP (proxy )?did not pass (an )?HTTPS/i.test(message))return 'WARP не подтвердил HTTPS через выбранный выход.';
   if(/did not pass Cloudflare trace verification/i.test(message))
     return 'Не прошла HTTPS-проверка Cloudflare через интерфейс WARP.';
   if(/psiphon did not pass a live SOCKS request/i.test(message))return 'Psiphon не подтвердил HTTPS через локальный SOCKS-прокси.';
@@ -50,7 +61,17 @@ function warpInstallSummary(tasks,node){
   const done=Date.parse(install.finished_at||install.updated_at);
   const current=own.find(t=>t.kind==='warp.status'&&!t.payload?.inspect_only&&t.status==='succeeded'&&Date.parse(t.finished_at)>=done);
   const result=current?.result;
-  if(result?.status==='connected'&&(!install.payload?.with_psiphon||result.psiphon?.connected===true))return null;
+  if(result?.status==='connected'){
+    const selected=install.payload||{},checked=current.payload||{};
+    const backendMatches=!selected.backend||selected.backend==='auto'||selected.backend===result.backend;
+    const endpointMatches=result.backend==='native_wireguard'
+      ? (selected.interface||'warp')===(result.interface||checked.interface||'warp')
+      : (selected.port||40000)===(checked.proxy_port||result.port||40000);
+    const psiphonMatches=!selected.with_psiphon||(result.psiphon?.connected===true&&
+      (selected.psiphon_port||1080)===(result.psiphon.port||checked.psiphon_port||1080)&&
+      (selected.psiphon_host||'127.0.0.1')===(result.psiphon.host||checked.psiphon_host||'127.0.0.1'));
+    if(backendMatches&&endpointMatches&&psiphonMatches)return null;
+  }
   if(!['failed','timed_out','expired','cancelled','canceled'].includes(install.status))
     return {pending:true,text:'Агент выполняет установку WARP.'};
   const reason=warpCause(install.error_message||'')||'Агент сообщил об ошибке. Подробности есть в журнале задач ноды.';
