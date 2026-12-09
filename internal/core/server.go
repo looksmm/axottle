@@ -24,7 +24,9 @@ import (
 	"github.com/looksmm/axottle/internal/flowtools"
 	"github.com/looksmm/axottle/internal/nodediag"
 	"github.com/looksmm/axottle/internal/pointjson"
+	"github.com/looksmm/axottle/internal/version"
 	"github.com/looksmm/axottle/packaging/agentupdates"
+	"github.com/looksmm/axottle/packaging/nativeagent"
 	"github.com/looksmm/axottle/packaging/siterecovery"
 )
 
@@ -230,6 +232,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.config.SourceEngine {
 		s.proxy.ServeHTTP(w, request)
+		return
+	}
+	if r.URL.Path == "/install/looksmm-agent.sh" {
+		nativeagent.Serve(w, r, flowtools.Build, version.CurrentCommit())
 		return
 	}
 	if r.URL.Path == "/install/axottle-agent-schedule.sh" {

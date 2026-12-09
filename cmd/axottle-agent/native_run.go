@@ -16,12 +16,15 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/looksmm/axottle/internal/version"
 )
 
 // The installed unit invokes "axottle-agent run". The existing node credential
 // stays in its protected file. Local policy binds this binary to exactly one
 // enrollment and specifies which local services it may change.
 type nativeEnrollment struct {
+	SourcePanel      string `json:"source_panel,omitempty"`
 	Role             string `json:"role"`
 	ConnectionID     string `json:"remnawave_connection_id"`
 	AgentID          string `json:"agent_id"`
@@ -162,9 +165,25 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
+	if s.SourcePanel != "" && s.SourcePanel != origin {
+		return errors.New("service panel differs from enrolled origin")
+	}
 	c := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token, p.nativePolicy) }, time.Second); e != nil {
 		return e
+	}
+	if ready := os.Getenv("AXOTTLE_NATIVE_READY"); ready != "" {
+		if !filepath.IsAbs(ready) {
+			return errors.New("invalid agent readiness file")
+		}
+		ack := struct {
+			PID     int    `json:"pid"`
+			Version string `json:"version"`
+			Node    string `json:"node"`
+		}{os.Getpid(), version.Current(), s.NodeID}
+		if err := persistServiceReceipt(filepath.Dir(ready), ready, ack); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup

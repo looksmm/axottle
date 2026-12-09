@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/looksmm/axottle/internal/version"
 	"github.com/looksmm/axottle/packaging/agentupdates"
 )
 
@@ -135,5 +136,72 @@ func TestManagerErrorsAndRetriesAreReported(t *testing.T) {
 		if !p.recordUpdate(now, "2026.12.10", state) || p.Delivery != state || p.Requested != "2026.12.11" {
 			t.Fatalf("lost %s or retargeted requested package", state)
 		}
+	}
+}
+
+func TestSourceAgentUpdateGoesOnlyToSelectedEnrollment(t *testing.T) {
+	before, commit := Build, version.Commit
+	Build = "35"
+	version.Commit = strings.Repeat("a", 40)
+	t.Cleanup(func() { Build = before; version.Commit = commit })
+	current := "looksmm-bbbbbbbbbbbb"
+	repo := &AgentPolicies{Dir: t.TempDir()}
+	read := func(r *http.Request, path string, out any) int {
+		var item any = map[string]any{"permissions": []string{"nodes.operate"}}
+		if path != "/api/v1/auth/me" {
+			n := strings.Split(path, "/")[4]
+			item = map[string]any{"agent": map[string]string{"id": "ag_" + n, "node_id": n, "auth_token_prefix": "testprefix12", "agent_version": current}}
+		}
+		b, _ := json.Marshal(item)
+		if err := json.Unmarshal(b, out); err != nil {
+			t.Fatal(err)
+		}
+		return 200
+	}
+	req := func(method, node, body string, agent bool) (int, map[string]any) {
+		path := "/api/v1/flow-tools/agent-policy/" + node
+		if agent {
+			path = "/agent-policy/v1/" + enrollmentHandle("ag_"+node, node, "testprefix12")
+		}
+		r := httptest.NewRequest(method, "https://panel.test"+path, strings.NewReader(body))
+		r.Header.Set("X-Axottle-Project", "project")
+		r.Header.Set("X-Axottle-Action", "flow-tools")
+		r.Header.Set("X-Axottle-Update-Proof", pollProof("ag_"+node, node, "testprefix12"))
+		r.Header.Set("X-Axottle-Manager-Version", "2026.12.12")
+		w := httptest.NewRecorder()
+		repo.Serve(w, r, read)
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	target := availableSourceAgent()
+	for _, n := range []string{"one", "two"} {
+		if c, _ := req("GET", n, "", false); c != 200 {
+			t.Fatal(c)
+		}
+	}
+	order := `{"agent":"ag_one","source_target":"` + target + `"}`
+	if c, _ := req("PUT", "two", order, false); c != 409 {
+		t.Fatal("cross-node order", c)
+	}
+	if c, _ := req("PUT", "one", order, false); c != 200 {
+		t.Fatal(c)
+	}
+	if _, b := req("GET", "one", "", true); b["source_tag"] != "flow-35" || b["source_version"] != target || b["source_attempt"] == nil {
+		t.Fatal(b)
+	}
+	if _, b := req("GET", "two", "", true); b["source_tag"] != nil {
+		t.Fatal("unselected agent received order", b)
+	}
+	current = target
+	if _, b := req("GET", "one", "", false); b["source_target"] != "" {
+		t.Fatal("order not acknowledged", b)
+	}
+	if _, b := req("GET", "one", "", true); b["source_tag"] != nil {
+		t.Fatal("completed order still being delivered", b)
+	}
+	current = "v1.3.23"
+	if c, _ := req("PUT", "one", order, false); c != 409 {
+		t.Fatal("upstream agent accepted source order", c)
 	}
 }

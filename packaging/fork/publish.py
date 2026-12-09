@@ -31,6 +31,18 @@ for arch in ("amd64","arm64"):
     subprocess.run(["go","build","-mod=readonly","-trimpath","-ldflags",flags,"-o",str(binary),"./cmd/axottle-core"],
                    env={**os.environ,"CGO_ENABLED":"0","GOOS":"linux","GOARCH":arch},check=True)
     manifest["linux-"+arch]=hashlib.sha256(binary.read_bytes()).hexdigest()
+native_version='looksmm-'+rev[:12]
+native=dict(version=native_version)
+for arch in ('amd64','arm64'):
+    binary=args.output/('looksmm-agent-linux-'+arch)
+    flags=f"-s -w -X {package}version.Version={native_version} -X {package}version.Commit={rev}"
+    subprocess.run(['go','build','-mod=readonly','-trimpath','-ldflags',flags,'-o',str(binary),'./cmd/axottle-agent'],
+                   env={**os.environ,'CGO_ENABLED':'0','GOOS':'linux','GOARCH':arch},check=True)
+    native[arch]=hashlib.sha256(binary.read_bytes()).hexdigest()
+tools=subprocess.check_output(['go','run','./cmd/axottle-agent-package','node-tools'])
+(args.output/'looksmm-node-tools.sh').write_bytes(tools)
+native['tools']=hashlib.sha256(tools).hexdigest()
+manifest['native_agent']=native
 archive=args.output/"fork-bootstrap.tar.gz"
 with tarfile.open(archive, "w:gz") as target:
     for name in ("install.sh", "channel.py", "start.sh", "upgrade.sh"):

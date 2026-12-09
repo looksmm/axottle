@@ -38,9 +38,25 @@ var Release = func() Package {
 	return r
 }()
 
-func Script() string {
+//go:embed install-source.sh
+var sourceInstall string
+
+//go:embed source-schedule.py
+var sourceSchedule string
+
+type scriptFile struct{ name, content string }
+
+func Script() string { return render(install, nil) }
+
+// SourceScript installs the same diagnostic workers with a fork-only update policy.
+func SourceScript() string {
+	return render(sourceInstall, []scriptFile{{"source-schedule.py", sourceSchedule}})
+}
+
+func render(bootstrap string, extras []scriptFile) string {
 	var script = "#!/bin/sh\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n"
-	for _, f := range []struct{ name, content string }{{"release.pub", fork.PublicKey}, {"update.py", helper}, {"region.py", regionProbe}, {"install.sh", install}} {
+	files := []scriptFile{{"release.pub", fork.PublicKey}, {"update.py", helper}, {"region.py", regionProbe}, {"install.sh", bootstrap}}
+	for _, f := range append(files, extras...) {
 		script += fmt.Sprintf("cat >\"$work/%s\" <<'AXOTTLE_LOCAL_PAYLOAD'\n%s\nAXOTTLE_LOCAL_PAYLOAD\n", f.name, strings.TrimSuffix(f.content, "\n"))
 	}
 	return script + "sh \"$work/install.sh\"\n"

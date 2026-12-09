@@ -21,6 +21,17 @@ var helper string
 //go:embed renew-nginx.sh
 var renewHook string
 
+// Script renders the node-local site recovery installer.
+func Script() string {
+	var out bytes.Buffer
+	out.WriteString("set -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n")
+	for _, file := range []struct{ name, content string }{{"recover.py", helper}, {"install.sh", install}, {"renew-nginx.sh", renewHook}} {
+		fmt.Fprintf(&out, "cat >\"$work/%s\" <<'AXOTTLE_SITE_PAYLOAD'\n%s\nAXOTTLE_SITE_PAYLOAD\n", file.name, file.content)
+	}
+	out.WriteString("sh \"$work/install.sh\"\n")
+	return out.String()
+}
+
 func Installer(res *http.Response) error {
 	if res.StatusCode != 200 {
 		return nil
@@ -42,11 +53,9 @@ func Installer(res *http.Response) error {
 		at := bytes.LastIndex(raw, []byte("\nexit 0"))
 		var out bytes.Buffer
 		out.Write(raw[:at])
-		out.WriteString("\nif [ \"$AXE_ROLE\" = node ]; then\n(\nset -eu\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\n")
-		for _, file := range []struct{ name, content string }{{"recover.py", helper}, {"install.sh", install}, {"renew-nginx.sh", renewHook}} {
-			fmt.Fprintf(&out, "cat >\"$work/%s\" <<'AXOTTLE_SITE_PAYLOAD'\n%s\nAXOTTLE_SITE_PAYLOAD\n", file.name, file.content)
-		}
-		out.WriteString("sh \"$work/install.sh\"\n) || echo 'SelfSteal recovery installation failed; check the installer output.' >&2\n(\n")
+		out.WriteString("\nif [ \"$AXE_ROLE\" = node ]; then\n(\n")
+		out.WriteString(Script())
+		out.WriteString(") || echo 'SelfSteal recovery installation failed; check the installer output.' >&2\n(\n")
 		out.WriteString(agentupdates.Script())
 		out.WriteString(") || echo 'Node update scheduler installation failed.' >&2\nfi\nexit 0\n")
 		raw = out.Bytes()

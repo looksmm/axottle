@@ -208,11 +208,39 @@ function opsMayUpdate(agent,release,jobs) {
   return next[part]>current[part]?'':'На ноде установлена более новая версия.';
 }
 const opsJobLabels={pending:'в очереди',in_progress:'устанавливается',succeeded:'установка завершена',failed:'ошибка',skipped:'пропущено',rolled_back:'выполнен откат',cancelled:'отменено',canceled:'отменено'};
+function sourceInstallCommand(origin,node,reply,site) {
+  if(!/^https:\/\/[a-zA-Z0-9.-]+(:[0-9]+)?$/.test(origin)||!/^[a-zA-Z0-9_-]{1,80}$/.test(node)||
+     reply?.node_id!==node||!/^axe_[a-zA-Z0-9_-]{24,192}$/.test(reply.token||''))throw Error('Панель не подтвердила регистрацию выбранной ноды.');
+  const fields=['AXE_URL='+origin,'AXE_NODE_ID='+node,'AXE_TOKEN='+reply.token];
+  if(site){
+    if(site.node_id!==node||!/^[a-zA-Z0-9_-]{1,80}$/.test(site.id)||!/^[a-z0-9-]{1,63}$/.test(site.template?.slug||'')||!/^[a-z0-9.-]{1,253}$/.test(site.domain||''))throw Error('Проверьте привязку сайта на этой ноде.');
+    fields.push('AXE_SITES='+btoa(JSON.stringify({[site.id]:{slug:site.template.slug,domain:site.domain,allow_remove:true}})));
+  }
+  return '(set -eu; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; curl --proto =https -fsSLo "$f" '+origin+'/install/looksmm-agent.sh; '+fields.join(' ')+' bash "$f")';
+}
+function sourceInstallControl(box,node,live){
+  const row=opsActions(box);
+  opsButton(row,'Скопировать команду чистой установки',async b=>{
+    const base='nodes/'+encodeURIComponent(node);
+    const site=await opsGet(base+'/selfsteal');
+    if(!live())return;
+    const invitation=await opsWrite(base+'/agent/enrollment-token','POST',{});
+    if(!live())return;
+    const command=sourceInstallCommand(location.origin,node,invitation,site.deployment);
+    try{await navigator.clipboard.writeText(command);if(live())b.textContent='Команда скопирована';}
+    catch{
+      const input=element('textarea','','w-full');input.readOnly=true;input.value=command;input.setAttribute('aria-label','Одноразовая команда установки');
+      row.querySelector('textarea')?.remove();row.append(input);input.select();
+      input.addEventListener('copy',()=>setTimeout(()=>input.remove(),0),{once:true});
+    }
+  });
+}
 function opsAgentPanel(box,node) {
   const path='flow-tools/agent-policy/'+encodeURIComponent(node),live=opsScope(box);
   const title=element('strong','Обновление агента · looksmm/axottle');
   const body=element('div','','grid gap-2');body.setAttribute('role','status');
-  box.append(title,body);
+  box.append(title);
+  sourceInstallControl(box,node,live);box.append(body);
   let generation=0,timer;
   async function show(){
     const seq=++generation;
@@ -231,9 +259,14 @@ function opsAgentPanel(box,node) {
       opsText(body,'Пакет управления на ноде · '+(installed?p.installed_manager+last:'установка не подтверждена'));
       const date=pkg.release_date.split('-').reverse().join('.');
       opsText(body,'Релиз форка · '+pkg.version+' от '+date+(installed&&compare===-1&&fresh?' · актуален':''));
-      opsText(body,'Axottle Agent (исходный разработчик) · '+(p.runtime_version||'версия неизвестна'));
+      const own=/^looksmm-[0-9a-f]{12}$/.test(p.runtime_version||'');
+      opsText(body,(own?'Agent из исходников looksmm':'Базовый Axottle Agent')+' · '+(p.runtime_version||'версия неизвестна'));
       const actions=opsActions(body);
       opsButton(actions,'Проверить обновления',show);
+      if(own&&p.source_available&&p.source_available!==p.runtime_version){
+        if(p.source_target===p.source_available&&p.helper_state!=='restored')opsText(body,'Обновление Agent заказано. Ожидаем подтверждение версии от ноды.');
+        else opsButton(actions,p.helper_state==='restored'?'Повторить обновление после отката':'Обновить Agent looksmm',async()=>{await opsWrite(path,'PUT',{agent:p.agent,source_target:p.source_available});if(live())await show();});
+      }
       opsLink(actions,'Релиз на GitHub','https://github.com/looksmm/axottle/releases/tag/'+pkg.tag);
       const decision=fleetDecision(p),pending=decision.pending;
       if(pending)opsText(body,decision.label);
@@ -258,7 +291,7 @@ function opsAgentPanel(box,node) {
       });
       const states={busy:'агент занят',restored:'восстановлена предыдущая версия',failed:'ошибка установки',disk_space:'недостаточно места',integrity:'не совпала контрольная сумма',previous_failure:'предыдущая установка не удалась',unverified_local:'версия бинарника не подтверждена',network_error:'ошибка связи с источником обновлений',manager_staged:'обновление установлено, ждём запуска новой версии'};
       opsText(body,'Автообновления '+(p.enabled?'включены':'выключены')+' для этой ноды.'+(p.enabled&&!installed?' Для запуска нужен пакет форка.':'')+(states[p.helper_state]?' '+states[p.helper_state]+'.':''));
-      if(p.runtime_version&&p.runtime_version!==pkg.runtime){
+      if(!own&&p.runtime_version&&p.runtime_version!==pkg.runtime){
         const target=pkg.runtime,base='nodes/'+encodeURIComponent(node)+'/agent';
         const d=element('details');d.append(element('summary','Базовый агент Axottle · совместимая версия '+target,diagStyle));body.append(d);
         const runtime=async()=>{
@@ -279,7 +312,7 @@ function opsAgentPanel(box,node) {
       }
       for(const d of body.querySelectorAll('details'))d.open=openSections.includes(d.firstElementChild?.textContent);
       box.dataset.packageReady='true';
-      timer=setTimeout(()=>{if(live())void show();},pending?20000:60000);
+      timer=setTimeout(()=>{if(live())void show();},pending||p.source_target?20000:60000);
     }catch(e){if(live()&&seq===generation){body.replaceChildren();opsText(body,e.message);opsButton(body,'Повторить проверку',show);}}
   }
   opsText(body,'Получаем версии…');void show();
