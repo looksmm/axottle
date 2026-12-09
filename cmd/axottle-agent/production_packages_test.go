@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -51,7 +52,7 @@ func TestNodePackageInstallVerifiedAndIdempotent(t *testing.T) {
 func TestServiceInstallRequiresNodeRegistration(t *testing.T) {
 	for _, raw := range []string{`{"service":"ufw"}`, `{"service":"crowdsec"}`, `{"service":"fail2ban"}`, `{"service":"nftables"}`, `{"service":"ufw","args":["enable"]}`} {
 		r := executeProductionTask(t.Context(), productionTask{ID: "test", Kind: "security_services.install", Payload: []byte(raw)}, nativePolicy{})
-		if r.Status != "failed" || r.Error == "unsupported production task" {
+		if r.Status != "failed" || strings.Contains(r.Error, "не поддерживается этой версией агента") {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	}

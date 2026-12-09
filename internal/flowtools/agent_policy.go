@@ -297,12 +297,15 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			return
 		}
 		if body.SourceTarget != "" {
-			if !sourceAgentVersion.MatchString(n.Agent.Version) || body.SourceTarget != availableSourceAgent() || body.SourceTarget == n.Agent.Version {
+			if !sourceAgentVersion.MatchString(n.Agent.Version) || body.SourceTarget != availableSourceAgent() {
 				w.WriteHeader(409)
 				return
 			}
-			p.SourceTarget = body.SourceTarget
-			p.SourceAttempt = strconv.FormatInt(time.Now().UnixNano(), 16)
+			// The updater may have already switched the runtime between GET and PUT.
+			if body.SourceTarget != n.Agent.Version {
+				p.SourceTarget = body.SourceTarget
+				p.SourceAttempt = strconv.FormatInt(time.Now().UnixNano(), 16)
+			}
 		} else if body.ManagerTarget != "" {
 			poll := s.seen[key]
 			if body.ManagerTarget != agentupdates.Release.Version || !stableAgent.MatchString(body.From) || body.From != poll.Manager || time.Since(poll.At) > 35*time.Minute {

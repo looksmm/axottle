@@ -77,7 +77,7 @@ func enrollNative(ctx context.Context, args []string, invitation io.Reader) erro
 	}
 	defaults := nativeRunPolicy{NodeID: *node, ReportNodeHealth: true, nativePolicy: nativePolicy{
 		ManagedEgressNode: *node, ReceiptDir: *receipt, RestartServices: []string{"nginx.service", "docker:remnanode", "warp-svc.service", "axottle-psiphon.service"},
-		WarpControl: &warpControl{Backend: "cloudflare_proxy", ProxyPort: 40000, AllowInstall: true},
+		WarpControl: &warpControl{Backend: "auto", AllowInstall: true},
 	}}
 	if *siteFile != "" {
 		raw, e := privateNativeFile(*siteFile)

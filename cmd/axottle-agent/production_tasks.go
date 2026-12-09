@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -78,12 +79,26 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
+	case "security_services.detect", "capabilities.recheck", "netaddr.inventory":
+		var q struct{ Reason string }
+		if err = strictTask(t.Payload, &q); err == nil {
+			switch t.Kind {
+			case "security_services.detect":
+				result.Result, err = detectSecurityServices(ctx, policy)
+			case "capabilities.recheck":
+				result.Result = capabilityReport(policy)
+			case "netaddr.inventory":
+				result.Result, err = nodeIPInventory(ctx)
+			}
+		}
 	case "cert.inspect":
 		result.Result, err = inspectNodeCert(ctx, policy, t.Payload)
 	case "cert.issue":
 		result.Result, err = issueNodeCert(ctx, policy, t.Payload)
 	case "conntrack.snapshot":
 		result.Result, err = nativeConntrack(ctx, t.Payload)
+	case "remnanode.tls_mount":
+		result.Result, err = ensureRemnaTLSMount(ctx, policy, t.Payload)
 	case "remnanode.update":
 		result.Result, err = updateRemnaNode(ctx, policy, t)
 		releaseDetail = result.Result
@@ -99,6 +114,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.Result, err = nativeSecurityCheck(ctx, t.Payload)
 	case "webserver.config":
 		result.Result, err = inspectWebConfig(ctx, policy, t.Payload)
+	case "smtp_policy.apply":
+		result.Result, err = applySMTPPolicy(ctx, policy, t.Payload)
 	case "security_services.install":
 		result.Result, err = installSecurityService(ctx, policy, t.Payload)
 	case "crowdsec.status":
@@ -210,7 +227,7 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 			}
 		}
 	default:
-		err = errors.New("unsupported production task")
+		err = fmt.Errorf("задание %q не поддерживается этой версией агента", t.Kind)
 	}
 	result.FinishedAt = time.Now().UTC()
 	if err != nil {

@@ -150,7 +150,7 @@ func TestLinuxWarpInstallationQueue(t *testing.T) {
 		if warpCLIPath() != "" {
 			t.Fatal("check_only installed a package")
 		}
-		run("missing-psiphon", false, true, false)
+		run("missing-psiphon-check", true, true, false)
 		if warpCLIPath() != "" {
 			t.Fatal("combined task made partial changes")
 		}

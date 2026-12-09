@@ -26,6 +26,7 @@ type qosUser struct {
 	Rate  int    `json:"rate_kbps"`
 }
 type qosState struct {
+	Boot  string             `json:"boot_id,omitempty"`
 	WAN   string             `json:"wan"`
 	Index int                `json:"wan_ifindex"`
 	Next  uint32             `json:"next"`
@@ -275,13 +276,14 @@ func nativeQoSAction(ctx context.Context, p nativePolicy, t productionTask) (any
 		return nil, e
 	}
 	result := map[string]any{"user_uuid": q.UUID}
-	u, exists := s.Users[q.UUID]
+	var legacy []byte
 	if !owned {
-		if _, e := os.Lstat("/var/lib/axottle/qos/assignments.json"); !errors.Is(e, os.ErrNotExist) {
-			return nil, errors.New("обнаружены назначения предыдущего QoS: перенос не подтверждён")
+		legacy, e = readBoundedRegularFile(legacyQoSFile, 4<<20)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return nil, e
 		}
 	}
-	if !apply && !exists {
+	if !apply && len(legacy) == 0 && s.Users[q.UUID].Mark == 0 {
 		return result, nil
 	}
 	for _, dep := range []struct{ cmd, pkg string }{{"tc", "iproute2"}, {"nft", "nftables"}} {
@@ -301,6 +303,23 @@ func nativeQoSAction(ctx context.Context, p nativePolicy, t productionTask) (any
 	netif, e := net.InterfaceByName(info.WAN)
 	if e != nil {
 		return nil, e
+	}
+	if len(legacy) > 0 {
+		if e = trustedSiteDir(filepath.Dir(legacyQoSFile)); e != nil {
+			return nil, e
+		}
+		s, e = importQoS(ctx, netif, legacy)
+		if e != nil {
+			return nil, e
+		}
+		if e = persistServiceReceipt(p.ReceiptDir, path, s); e != nil {
+			return nil, e
+		}
+		owned = true
+	}
+	u, exists := s.Users[q.UUID]
+	if !apply && !exists {
+		return result, nil
 	}
 	if owned && (s.WAN != info.WAN || s.Index != netif.Index) {
 		return nil, errors.New("исходный сетевой интерфейс QoS изменился")
@@ -322,7 +341,7 @@ func nativeQoSAction(ctx context.Context, p nativePolicy, t productionTask) (any
 		if out, e := qosCommand(ctx, "", "nft", "list", "tables"); e != nil || strings.Contains(out, "table inet looksmm_qos") {
 			return nil, errors.New("проверить свободную таблицу nftables для QoS не удалось")
 		}
-		s = qosState{WAN: info.WAN, Index: netif.Index, Users: map[string]qosUser{}}
+		s = qosState{Boot: kernelText("/proc/sys/kernel/random/boot_id"), WAN: info.WAN, Index: netif.Index, Users: map[string]qosUser{}}
 	}
 	if apply && !exists {
 		used := map[int]bool{}
