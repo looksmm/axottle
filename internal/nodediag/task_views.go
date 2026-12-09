@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// Agent task history is also accessible outside the diagnostics tab. Suppress
-// process arguments from socket-owner records at this presentation boundary.
+// Project node task receipts and history before returning them to panel users.
+// Node leases use their own authenticated endpoint and retain the install inputs.
 func TaskView(r *http.Request) bool {
 	if !strings.HasPrefix(r.URL.Path, "/api/v1/nodes/") {
 		return false
@@ -20,11 +20,11 @@ func TaskView(r *http.Request) bool {
 	if len(p) < 3 || !id.MatchString(p[0]) || p[1] != "agent" || p[2] != "tasks" {
 		return false
 	}
-	return r.Method == "GET" && (len(p) == 3 || len(p) == 4 && id.MatchString(p[3])) || r.Method == "POST" && len(p) == 4 && p[3] == "sync"
+	return r.Method == "GET" && (len(p) == 3 || len(p) == 4 && id.MatchString(p[3])) || r.Method == "POST" && (len(p) == 3 || len(p) == 4 && p[3] == "sync")
 }
 func TaskHistory(res *http.Response) error {
 	kind, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if res.StatusCode != 200 || kind != "application/json" {
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.StatusCode == http.StatusNoContent || kind != "application/json" {
 		return nil
 	}
 	if enc := res.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
@@ -91,7 +91,7 @@ func copyTaskValue(d *json.Decoder, w *bufio.Writer, ownerList, owner bool, dept
 			if !ok {
 				return errors.New("invalid task field")
 			}
-			if owner && key == "cmdline" {
+			if key == "secret_key" || owner && key == "cmdline" {
 				var ignored json.RawMessage
 				if e = d.Decode(&ignored); e != nil {
 					return e
