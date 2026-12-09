@@ -70,3 +70,46 @@ func TestDirectoryNameStillRequiresNativeAgentBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolRevisionsAreReadOnceAndInParallel(t *testing.T) {
+	entered := make(chan string, 3)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	reader := func(_ *http.Request, path string, out any) int {
+		var raw string
+		if strings.HasSuffix(path, "/graph") {
+			raw = `{"id":"g","bundle_id":"f","version_id":"v","updated_at":"ts","blocks":[{"data":{"node_group_id":"first"}},{"data":{"node_group_id":"second"}},{"data":{"node_group_id":"first"}}]}`
+		} else {
+			id := strings.TrimPrefix(path, "/api/v1/node-groups/")
+			entered <- id
+			<-release
+			if id == "second" {
+				return 403
+			}
+			raw = fmt.Sprintf(`{"id":%q,"revision":"1"}`, id)
+		}
+		if err := json.Unmarshal([]byte(raw), out); err != nil {
+			panic(err)
+		}
+		return 200
+	}
+	go func() {
+		_, err := readGraphScope(httptest.NewRequest("GET", "/", nil), reader, "f", "v")
+		done <- err
+	}()
+	nodes := map[string]bool{}
+	for range 2 {
+		select {
+		case id := <-entered:
+			nodes[id] = true
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("independent pools were read serially")
+		}
+	}
+	close(release)
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "second") || !nodes["first"] || !nodes["second"] || len(entered) != 0 {
+		t.Fatal(err, nodes)
+	}
+}

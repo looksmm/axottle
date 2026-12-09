@@ -33,16 +33,33 @@ func readGraphScope(r *http.Request, read Reader, flow, draft string) (graphScop
 		return graphScope{}, fmt.Errorf("Не удалось подтвердить версию холста этого черновика.")
 	}
 	out := graphScope{g.ID, g.Updated, map[string]string{}}
-	for _, b := range g.Blocks {
-		id := b.Data.Group
-		if id == "" || out.pools[id] != "" {
+	var ids []string
+	for _, block := range g.Blocks {
+		id := block.Data.Group
+		if id == "" {
 			continue
 		}
-		var group struct{ ID, Revision string }
-		if !identifier.MatchString(id) || read(r, "/api/v1/node-groups/"+id, &group) != 200 || group.ID != id || group.Revision == "" {
+		if !identifier.MatchString(id) {
 			return graphScope{}, fmt.Errorf("Не удалось подтвердить версию пула %s.", id)
 		}
-		out.pools[id] = group.Revision
+		if _, seen := out.pools[id]; !seen {
+			out.pools[id] = ""
+			ids = append(ids, id)
+		}
+	}
+	revisions := make([]string, len(ids))
+	parallelNodeReads(len(ids), func(i int) {
+		id := ids[i]
+		var group struct{ ID, Revision string }
+		if read(r, "/api/v1/node-groups/"+id, &group) == 200 && group.ID == id {
+			revisions[i] = group.Revision
+		}
+	})
+	for i, id := range ids {
+		if revisions[i] == "" {
+			return graphScope{}, fmt.Errorf("Не удалось подтвердить версию пула %s.", id)
+		}
+		out.pools[id] = revisions[i]
 	}
 	return out, nil
 }
@@ -203,7 +220,9 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 		return nil
 	}
 	if len(grants) > 0 {
-		if err := guard(); err != nil {
+		// localPlan just verified the active version and agent bindings above.
+		// Keep the full guard immediately before each write and final dispatch.
+		if err := run.scope.check(next, read, key); err != nil {
 			fail(409, err.Error())
 			return
 		}
