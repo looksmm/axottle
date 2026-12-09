@@ -9,31 +9,35 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/looksmm/axottle/internal/version"
 	"github.com/looksmm/axottle/packaging/agentupdates"
 )
 
 // Each policy belongs to one enrollment. Node-side readers can obtain only the
 // opt-in flag and its stable starting version, never panel or node credentials.
 type nodePolicy struct {
-	Project      string     `json:"project"`
-	Node         string     `json:"node"`
-	Enabled      bool       `json:"enabled"`
-	RegionCheck  bool       `json:"region_check,omitempty"`
-	WarpHook     bool       `json:"warp_hook,omitempty"`
-	Installed    string     `json:"installed_manager,omitempty"`
-	Reported     *time.Time `json:"reported_at,omitempty"`
-	Requested    string     `json:"manager_target,omitempty"`
-	RequestedTag string     `json:"manager_tag,omitempty"`
-	RequestedAt  *time.Time `json:"requested_at,omitempty"`
-	Delivery     string     `json:"update_state,omitempty"`
-	DeliveryAt   *time.Time `json:"update_reported_at,omitempty"`
-	Baseline     string     `json:"baseline"`
-	Proof        string     `json:"poll_proof"`
-	Changed      time.Time  `json:"changed_at"`
+	SourceAttempt string     `json:"source_attempt,omitempty"`
+	SourceTarget  string     `json:"source_target,omitempty"`
+	Project       string     `json:"project"`
+	Node          string     `json:"node"`
+	Enabled       bool       `json:"enabled"`
+	RegionCheck   bool       `json:"region_check,omitempty"`
+	WarpHook      bool       `json:"warp_hook,omitempty"`
+	Installed     string     `json:"installed_manager,omitempty"`
+	Reported      *time.Time `json:"reported_at,omitempty"`
+	Requested     string     `json:"manager_target,omitempty"`
+	RequestedTag  string     `json:"manager_tag,omitempty"`
+	RequestedAt   *time.Time `json:"requested_at,omitempty"`
+	Delivery      string     `json:"update_state,omitempty"`
+	DeliveryAt    *time.Time `json:"update_reported_at,omitempty"`
+	Baseline      string     `json:"baseline"`
+	Proof         string     `json:"poll_proof"`
+	Changed       time.Time  `json:"changed_at"`
 }
 type AgentPolicies struct {
 	Dir  string
@@ -49,6 +53,17 @@ type nodePoll struct {
 }
 
 var stableAgent = regexp.MustCompile(`^v?(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$`)
+var sourceAgentVersion = regexp.MustCompile(`^looksmm-[0-9a-f]{12}$`)
+
+func availableSourceAgent() string {
+	rev := version.CurrentCommit()
+	if len(rev) == 40 && sourceAgentVersion.MatchString("looksmm-"+rev[:12]) && validSourceTag.MatchString("flow-"+Build) {
+		return "looksmm-" + rev[:12]
+	}
+	return ""
+}
+
+var validSourceTag = regexp.MustCompile(`^flow-[1-9][0-9]{0,5}$`)
 var policyHandle = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 func enrollmentHandle(id, node, prefix string) string {
@@ -199,6 +214,12 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 		}
 		// Legacy timers followed upstream/latest. New timers use a runtime pinned by the fork.
 		policy := map[string]any{"enabled": p.Enabled && manager != "", "baseline": p.Baseline}
+		if available := availableSourceAgent(); manager != "" && available != "" && (p.Enabled || p.SourceTarget == available) {
+			policy["source_version"], policy["source_tag"] = available, "flow-"+Build
+			if p.SourceTarget == available && p.SourceAttempt != "" {
+				policy["source_attempt"] = p.SourceAttempt
+			}
+		}
 		if manager != "" && p.Requested != "" && p.RequestedTag != "" {
 			policy["manager_target"], policy["manager_tag"] = p.Requested, p.RequestedTag
 		} else if manager != "" && p.Enabled {
@@ -260,13 +281,14 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	legacy := p.bindLegacyOrder()
 	if r.Method == "PUT" {
 		var body struct {
+			SourceTarget  string `json:"source_target"`
 			Enabled       *bool  `json:"enabled"`
 			Agent         string `json:"agent"`
 			Expected      *bool  `json:"expected"`
 			ManagerTarget string `json:"manager_target"`
 			From          string `json:"installed_manager"`
 		}
-		if !readOnlyJSON(r, w, &body) || (body.Enabled == nil && body.ManagerTarget == "") || (body.Enabled != nil && body.ManagerTarget != "") {
+		if !readOnlyJSON(r, w, &body) || (body.Enabled == nil && body.ManagerTarget == "" && body.SourceTarget == "") || (body.Enabled != nil && (body.ManagerTarget != "" || body.SourceTarget != "")) || (body.ManagerTarget != "" && body.SourceTarget != "") {
 			w.WriteHeader(400)
 			return
 		}
@@ -274,7 +296,14 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			w.WriteHeader(409)
 			return
 		}
-		if body.ManagerTarget != "" {
+		if body.SourceTarget != "" {
+			if !sourceAgentVersion.MatchString(n.Agent.Version) || body.SourceTarget != availableSourceAgent() || body.SourceTarget == n.Agent.Version {
+				w.WriteHeader(409)
+				return
+			}
+			p.SourceTarget = body.SourceTarget
+			p.SourceAttempt = strconv.FormatInt(time.Now().UnixNano(), 16)
+		} else if body.ManagerTarget != "" {
 			poll := s.seen[key]
 			if body.ManagerTarget != agentupdates.Release.Version || !stableAgent.MatchString(body.From) || body.From != poll.Manager || time.Since(poll.At) > 35*time.Minute {
 				w.WriteHeader(409)
@@ -295,7 +324,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 				w.WriteHeader(409)
 				return
 			}
-			if *body.Enabled && !stableAgent.MatchString(n.Agent.Version) {
+			if *body.Enabled && !stableAgent.MatchString(n.Agent.Version) && !sourceAgentVersion.MatchString(n.Agent.Version) {
 				w.WriteHeader(422)
 				return
 			}
@@ -309,7 +338,12 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	}
 	// Keep enrollment proof across Core restarts so already-installed nodes can report
 	// their version before anyone opens the node card again.
-	if r.Method == "PUT" || p.Node == "" || legacy {
+	completed := p.SourceTarget != "" && p.SourceTarget == n.Agent.Version
+	if completed {
+		p.SourceTarget = ""
+		p.SourceAttempt = ""
+	}
+	if r.Method == "PUT" || p.Node == "" || legacy || completed {
 		p.Node = node
 		p.Project = project
 		p.Proof = pollProof(n.Agent.ID, node, n.Agent.Prefix)
@@ -337,7 +371,7 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 	if requestedAt == nil && p.Requested != "" {
 		requestedAt = &p.Changed // Existing orders predate a dedicated timestamp.
 	}
-	response(w, 200, map[string]any{"requested_at": requestedAt, "update_state": p.Delivery, "update_reported_at": p.DeliveryAt, "enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "region_check": p.RegionCheck, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
+	response(w, 200, map[string]any{"source_available": availableSourceAgent(), "source_target": p.SourceTarget, "requested_at": requestedAt, "update_state": p.Delivery, "update_reported_at": p.DeliveryAt, "enabled": p.Enabled, "agent": n.Agent.ID, "changed_at": p.Changed, "last_poll": last, "helper_state": poll.State, "installed_manager": poll.Manager, "warp_hook": p.WarpHook, "region_check": p.RegionCheck, "manager_target": p.Requested, "package": agentupdates.Release, "installer_sha256": agentupdates.InstallerSHA, "runtime_version": n.Agent.Version})
 }
 
 // Retire consent when the native node or project is deleted.

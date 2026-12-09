@@ -54,3 +54,16 @@ test('manual package progress distinguishes pickup, staging, failure and actual 
   assert.match(view({installed_manager:p.manager_target}).label,/подтверждена нодой/);
   assert.equal(view({package:{version:'2026.12.13'}}).pending,true);
 });
+
+test('fresh install command binds the invitation and site to the selected node',()=>{
+  sandbox.btoa=btoa;
+  const r={node_id:'ge4',token:'axe_'+'x'.repeat(32)};
+  const site={node_id:'ge4',id:'testsite',template:{slug:'cinema'},domain:'test.example'};
+  const command=sandbox.sourceInstallCommand('https://panel.example','ge4',r,site);
+  assert.match(command,/\/install\/looksmm-agent\.sh/);
+  const binding=JSON.parse(atob(command.match(/AXE_SITES=(\S+)/)[1]));
+  assert.equal(binding.testsite.domain,'test.example');
+  assert.doesNotMatch(sandbox.sourceInstallCommand('https://panel.example','ge4',r,null),/AXE_SITES/);
+  for(const name of ['other','ge4;evil'])assert.throws(()=>sandbox.sourceInstallCommand('https://panel.example',name,r,site));
+  assert.throws(()=>sandbox.sourceInstallCommand('https://panel.example','ge4',r,{...site,node_id:'elsewhere'}));
+});

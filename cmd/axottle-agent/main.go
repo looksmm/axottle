@@ -170,6 +170,9 @@ func verifyIdentity(ctx context.Context, s state) error {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "enroll-native" {
+		return enrollNative(ctx, args[1:], os.Stdin)
+	}
 	if len(args) > 0 && args[0] == "run" {
 		return runEnrolledNative(ctx, args[1:])
 	}
