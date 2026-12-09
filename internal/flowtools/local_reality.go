@@ -336,8 +336,7 @@ func (s *LocalReality) operatorNodeNames(r *http.Request, read Reader) map[strin
 	if s.Database == nil || !identifier.MatchString(project) {
 		return nil
 	}
-	var account session
-	if read(r, "/api/v1/auth/me", &account) != 200 || !account.Admin {
+	if !IsBootstrap(r, read) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)

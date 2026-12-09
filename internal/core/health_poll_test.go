@@ -30,9 +30,9 @@ func TestHealthPollReusesLiveReportOnlyWithinAuthorizedScope(t *testing.T) {
 		case "/api/v1/auth/me":
 			checks.Add(1)
 			if admin.Load() {
-				io.WriteString(w, `{"is_admin":true}`)
+				io.WriteString(w, `{"is_bootstrap_superuser":true}`)
 			} else {
-				w.WriteHeader(401)
+				io.WriteString(w, `{"is_admin":true,"is_bootstrap_superuser":false,"permissions":["health.view"]}`)
 			}
 		case "/api/v1/health/summary":
 			reports.Add(1)
@@ -117,7 +117,7 @@ func TestHealthPollJoinsPendingReadAndExpires(t *testing.T) {
 	socket := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/v1/auth/me" {
-			io.WriteString(w, `{"is_admin":true}`)
+			io.WriteString(w, `{"is_bootstrap_superuser":true}`)
 			return
 		}
 		if reads.Add(1) == 1 {
