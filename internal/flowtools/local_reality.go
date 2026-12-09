@@ -26,23 +26,31 @@ type localTarget struct {
 	Fingerprint string `json:"fingerprint"`
 	Limit       int    `json:"limit"`
 }
+type compileIssue struct {
+	Code, Severity, Field string
+	Block                 string `json:"block_id"`
+	Params                struct {
+		Source         string `json:"probe_source"`
+		Status, Target string
+	}
+}
+
+// Native Engine includes this advisory in balanced plans with one entry.
+// Only this code at info severity is known to be safe on a reviewed apply.
+func (i compileIssue) singleEntryNotice() bool {
+	return i.Severity == "info" && i.Code == "balanced.single_entry"
+}
+
 type realityPlan struct {
 	document             json.RawMessage
 	ID, Revision, Status string
 	Draft                string `json:"version_id"`
 	Project              string `json:"project_id"`
 	Flow                 string `json:"bundle_id"`
-	Issues               []struct {
-		Code, Severity, Field string
-		Block                 string `json:"block_id"`
-		Params                struct {
-			Source         string `json:"probe_source"`
-			Status, Target string
-		}
-	}
-	DNS      struct{ Status string } `json:"dns_preflight"`
-	Firewall cascadeFirewallPlan     `json:"firewall_preflight"`
-	Reality  struct {
+	Issues               []compileIssue
+	DNS                  struct{ Status string } `json:"dns_preflight"`
+	Firewall             cascadeFirewallPlan     `json:"firewall_preflight"`
+	Reality              struct {
 		Status  string
 		Targets []struct {
 			Status, Target, Fingerprint string
@@ -188,11 +196,17 @@ func (p *realityPlan) selections() ([]localSelection, bool) {
 			failed++
 		}
 	}
-	if failed != len(p.Issues) {
+	blocking := 0
+	for _, issue := range p.Issues {
+		if !issue.singleEntryNotice() {
+			blocking++
+		}
+	}
+	if failed == 0 || failed != blocking {
 		return nil, false
 	}
 	targets := p.diagnosticSelections()
-	return targets, len(targets) == len(p.Issues)
+	return targets, len(targets) == blocking
 }
 
 // Unrelated blockers must not suppress a node-local diagnosis. Review and

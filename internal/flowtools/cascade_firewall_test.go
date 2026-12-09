@@ -55,9 +55,12 @@ func TestIPv6GrantScope(t *testing.T) {
 }
 
 func TestScopedFirewallNativeApply(t *testing.T) {
-	for _, scenario := range []string{"missing rule", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body", "timeout recovers", "timeout persists", "slow firewall", "edited canvas", "native ready"} {
+	for _, scenario := range []string{"missing rule", "single entry notice", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body", "timeout recovers", "timeout persists", "slow firewall", "edited canvas", "native ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			db := testPreflight{raw: grantFixture(t)}
+			if scenario == "single entry notice" {
+				db.raw = strings.Replace(db.raw, `"issues":[`, `"issues":[{"code":"balanced.single_entry","severity":"info"},`, 1)
+			}
 			var s LocalReality
 			var calls, writes, native, nativePlans int
 			var lastError string
@@ -158,6 +161,9 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 			if view.Status != "compiled" || calls != 0 {
 				t.Fatal("compile must only plan rules", view.Status, calls, view.Issues)
 			}
+			if scenario == "single entry notice" && (len(view.Issues) != 1 || !view.Issues[0].singleEntryNotice()) {
+				t.Fatal("lost the topology notice", view.Issues)
+			}
 			gs, ok := view.firewallGrants()
 			if !ok {
 				t.Fatal("preview not bound")
@@ -196,7 +202,7 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 				code = apply()
 			}
 			switch scenario {
-			case "missing rule", "existing rule", "slow firewall", "timeout recovers", "native ready":
+			case "missing rule", "single entry notice", "existing rule", "slow firewall", "timeout recovers", "native ready":
 				wantWrites := 0
 				if scenario != "existing rule" {
 					wantWrites = 1
