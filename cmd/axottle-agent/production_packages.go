@@ -15,8 +15,8 @@ import (
 
 // Package names and executables are local constants, never supplied to APT by a task.
 var nodePackages = map[string]string{
-	"ufw": "/usr/sbin/ufw", "fail2ban": "/usr/bin/fail2ban-client",
-	"crowdsec": "/usr/bin/cscli", "nftables": "/usr/sbin/nft",
+	"certbot": "/usr/bin/certbot", "ufw": "/usr/sbin/ufw", "fail2ban": "/usr/bin/fail2ban-client",
+	"crowdsec": "/usr/bin/cscli", "nftables": "/usr/sbin/nft", "iproute2": "/usr/sbin/tc", "docker.io": "/usr/sbin/dockerd", "haproxy": "/usr/sbin/haproxy",
 }
 
 type packageState struct {

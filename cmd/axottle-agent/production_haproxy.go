@@ -31,36 +31,44 @@ type haStatus struct {
 	State         string `json:"configuration_state"`
 	Error         string `json:"error,omitempty"`
 }
+type haFlow struct {
+	Hash          string           `json:"hash"`
+	Contributions []haContribution `json:"contributions"`
+}
 type haState struct {
-	Flows map[string]struct {
-		Hash          string           `json:"hash"`
-		Contributions []haContribution `json:"contributions"`
-	} `json:"flows"`
-	Drained map[string]bool `json:"drained"`
-	Pending json.RawMessage `json:"pending"`
+	Last       *haCompletion        `json:"last_completed,omitempty"`
+	Flows      map[string]haFlow    `json:"flows"`
+	Drained    map[string]bool      `json:"drained,omitempty"`
+	DrainUntil map[string]time.Time `json:"drain_until,omitempty"`
+	Pending    json.RawMessage      `json:"pending,omitempty"`
+}
+type haBackend struct {
+	Weight      int    `json:"weight,omitempty"`
+	Backup      bool   `json:"backup,omitempty"`
+	TargetBlock string `json:"target_block_id"`
+	Type        string `json:"target_type"`
+	Node        string `json:"target_node_id,omitempty"`
+	Address     string `json:"address"`
+	Port        int    `json:"port"`
 }
 type haContribution struct {
-	Block          string `json:"block_id"`
-	Bind           string `json:"bind_address"`
-	Port           int    `json:"listen_port"`
-	Additional     []int  `json:"compatibility_ports"`
-	Balance        string `json:"balance"`
-	MaxConnections int    `json:"max_connections"`
-	Upload         int64  `json:"upload_mbps"`
-	Download       int64  `json:"download_mbps"`
-	Source         string `json:"source_address"`
-	Health         struct {
+	Additional []int  `json:"compatibility_ports,omitempty"`
+	Upload     int64  `json:"upload_mbps,omitempty"`
+	Download   int64  `json:"download_mbps,omitempty"`
+	Block      string `json:"block_id"`
+	Bind       string `json:"bind_address"`
+	Advertise  string `json:"advertise_address"`
+	Port       int    `json:"listen_port"`
+	Source     string `json:"source_address,omitempty"`
+	Balance    string `json:"balance"`
+	Health     struct {
 		Enabled  bool `json:"enabled"`
 		Interval int  `json:"interval_ms"`
 		Fall     int  `json:"fall"`
 		Rise     int  `json:"rise"`
 	} `json:"health_check"`
-	Backends []struct {
-		Address string `json:"address"`
-		Port    int    `json:"port"`
-		Weight  int    `json:"weight"`
-		Backup  bool   `json:"backup"`
-	} `json:"backends"`
+	MaxConnections int         `json:"max_connections,omitempty"`
+	Backends       []haBackend `json:"backends"`
 }
 
 func haAddress(host string, port int) string { return net.JoinHostPort(host, strconv.Itoa(port)) }

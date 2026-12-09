@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/mail"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type certRequest struct {
+	Domain string `json:"domain"`
+	Email  string `json:"email"`
+	Test   bool   `json:"test"`
+}
+type certIssueResult struct {
+	Domain      string `json:"domain"`
+	Certificate string `json:"cert_path"`
+	Key         string `json:"key_path"`
+	Expires     string `json:"expires_at,omitempty"`
+	Auto        bool   `json:"auto_renew"`
+	Test        bool   `json:"test"`
+	Email       string `json:"email_used,omitempty"`
+	Installed   bool   `json:"certbot_installed_now,omitempty"`
+	Challenge   string `json:"challenge"`
+	Output      string `json:"stdout,omitempty"`
+}
+
+func certDomainForNode(ctx context.Context, domain string, sites sitePolicy) error {
+	if !siteDomain(domain) {
+		return errors.New("укажите полное доменное имя ноды")
+	}
+	for _, site := range sites {
+		if site.Domain == domain {
+			return nil
+		}
+	}
+	lookup, done := context.WithTimeout(ctx, 6*time.Second)
+	defer done()
+	ips, e := net.DefaultResolver.LookupNetIP(lookup, "ip", domain)
+	if e != nil || len(ips) == 0 {
+		return errors.New("DNS не вернул адреса домена ноды")
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || !localCascadeAddress(ip) {
+			return errors.New("домен не привязан к этой ноде: проверьте DNS или привязку сайта")
+		}
+	}
+	return nil
+}
+func certArguments(q certRequest, nginx bool) ([]string, error) {
+	if !siteDomain(q.Domain) || len(q.Email) > 254 {
+		return nil, errors.New("неверный домен или адрес почты")
+	}
+	args := []string{"certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring", "--preferred-challenges", "http-01", "--cert-name", q.Domain, "-d", q.Domain}
+	if q.Email != "" {
+		m, e := mail.ParseAddress(q.Email)
+		if e != nil || m.Address != q.Email || strings.HasPrefix(q.Email, "-") {
+			return nil, errors.New("недопустимый адрес электронной почты")
+		}
+		args = append(args, "--email", q.Email)
+	} else {
+		args = append(args, "--register-unsafely-without-email")
+	}
+	if q.Test {
+		args = append(args, "--dry-run")
+	}
+	if nginx {
+		args = append(args, "--nginx")
+	} else {
+		args = append(args, "--standalone")
+	}
+	return args, nil
+}
+func issueNodeCert(ctx context.Context, p nativePolicy, raw json.RawMessage) (certIssueResult, error) {
+	var q certRequest
+	var r certIssueResult
+	if e := strictTask(raw, &q); e != nil {
+		return r, e
+	}
+	if !p.nodeServices || p.agentID == "" || p.ReceiptDir == "" {
+		return r, errors.New("выпуск сертификата требует действующей регистрации ноды")
+	}
+	if e := certDomainForNode(ctx, q.Domain, p.Sites); e != nil {
+		return r, e
+	}
+	lock, e := lockServiceChanges(p.ReceiptDir)
+	if e != nil {
+		return r, e
+	}
+	defer lock.Close()
+	nginx := false
+	listen, e := net.Listen("tcp", ":80")
+	if e == nil {
+		listen.Close()
+	} else {
+		if _, ok := nodeStatusCommand(ctx, "systemctl", "is-active", "--quiet", "nginx.service"); !ok {
+			return r, errors.New("TCP/80 занят, не найден действующий Nginx для HTTP-01")
+		}
+		nginx = true
+	}
+	args, e := certArguments(q, nginx)
+	if e != nil {
+		return r, e
+	}
+	r = certIssueResult{Domain: q.Domain, Test: q.Test, Email: q.Email, Challenge: "http-01"}
+	if _, e = os.Stat("/usr/bin/certbot"); e != nil {
+		if !p.manageNodePackages {
+			return r, errors.New("Certbot не установлен, установка пакетов отключена")
+		}
+		if _, r.Installed, e = systemPackages().ensure(ctx, "certbot"); e != nil {
+			return r, e
+		}
+	}
+	if nginx {
+		status, e := installedPackage(ctx, "python3-certbot-nginx")
+		if e != nil {
+			return r, e
+		}
+		if !status.Installed {
+			if !p.manageNodePackages {
+				return r, errors.New("требуется модуль Certbot для Nginx")
+			}
+			if e = runNodeAPT(ctx, "-y", "--no-install-recommends", "--no-remove", "install", "python3-certbot-nginx"); e != nil {
+				return r, e
+			}
+		}
+	}
+	op, done := context.WithTimeout(ctx, 3*time.Minute)
+	defer done()
+	c := exec.CommandContext(op, "/usr/bin/certbot", args...)
+	c.Env = []string{"LC_ALL=C", "HOME=/root", "PATH=/usr/bin:/usr/sbin:/bin:/sbin"}
+	c.WaitDelay = time.Second
+	if e = c.Run(); e != nil {
+		return r, fmt.Errorf("Certbot HTTP-01 завершился ошибкой: %w. Журнал /var/log/letsencrypt/letsencrypt.log", e)
+	}
+	if q.Test {
+		r.Output = "Проверка HTTP-01 прошла"
+		return r, nil
+	}
+	dir := filepath.Join("/etc/letsencrypt/live", q.Domain)
+	r.Certificate = filepath.Join(dir, "fullchain.pem")
+	r.Key = filepath.Join(dir, "privkey.pem")
+	pair, e := tls.LoadX509KeyPair(r.Certificate, r.Key)
+	if e != nil || len(pair.Certificate) == 0 {
+		return r, errors.New("Certbot не создал согласованную пару сертификата и ключа")
+	}
+	cert, e := x509.ParseCertificate(pair.Certificate[0])
+	if e != nil || cert.VerifyHostname(q.Domain) != nil || time.Now().Before(cert.NotBefore) || !time.Now().Before(cert.NotAfter) {
+		return r, errors.New("сертификат не соответствует домену или сроку действия")
+	}
+	r.Expires = cert.NotAfter.UTC().Format(time.RFC3339)
+	_, r.Auto = nodeStatusCommand(ctx, "systemctl", "is-active", "--quiet", "certbot.timer")
+	return r, nil
+}

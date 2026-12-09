@@ -20,6 +20,7 @@ import (
 const maxManifest = 2 << 20
 
 var officialBackend = regexp.MustCompile(`^(?:docker\.io/)?remnawave/backend(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?$`)
+var officialNode = regexp.MustCompile(`^(?:docker\.io/)?remnawave/node(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?$`)
 var imageDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func fingerprint(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -97,6 +98,9 @@ type imageField struct {
 }
 
 func backendField(raw []byte, service string) (imageField, error) {
+	return composeImageField(raw, service, officialBackend)
+}
+func composeImageField(raw []byte, service string, official *regexp.Regexp) (imageField, error) {
 	var zero imageField
 	d := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc, next yaml.Node
@@ -114,8 +118,8 @@ func backendField(raw []byte, service string) (imageField, error) {
 			return zero, errors.New("shared Compose image definitions require a dedicated service image")
 		}
 	}
-	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || !officialBackend.MatchString(n.Value) {
-		return zero, errors.New("expected a literal official Remnawave backend image in Compose")
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || !official.MatchString(n.Value) {
+		return zero, errors.New("expected a literal official Remnawave service image in Compose")
 	}
 	// yaml.Node uses one-based character columns, including for JSON. Preserve
 	// comments, anchors on unrelated services, quote style and line endings.
@@ -191,4 +195,26 @@ func replaceManifest(path, oldHash string, raw []byte) error {
 		return e
 	}
 	return syncDir(dir)
+}
+
+// NodeImage checks a root-owned Compose manifest and changes only remnanode's literal image.
+func NodeImage(path, target string, write bool, expected string) (source, before, after string, err error) {
+	if !officialNode.MatchString(target) {
+		err = errors.New("expected an official Remnawave node image")
+		return
+	}
+	raw, _, err := readManifest(path)
+	if err != nil {
+		return
+	}
+	field, err := composeImageField(raw, "remnanode", officialNode)
+	if err != nil {
+		return
+	}
+	data := field.replace(raw, target)
+	source, before, after = field.value, fingerprint(raw), fingerprint(data)
+	if write {
+		err = replaceManifest(path, expected, data)
+	}
+	return
 }

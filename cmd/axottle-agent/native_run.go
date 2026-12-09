@@ -101,10 +101,11 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 	// An enrolled stable node can install the fixed distribution packages. Keep
 	// canary, imported restricted and Remnawave-only registrations read-only here.
 	p.manageNodePackages = s.Role == "node" && p.ManagedEgressNode == s.NodeID && s.SourcePanel != ""
+	p.nodeServices = p.manageNodePackages
 	if p.AllowNodePackages != nil {
 		p.manageNodePackages = s.Role == "node" && *p.AllowNodePackages
 	}
-	if p.manageNodePackages && p.SystemdActions == nil && p.ReceiptDir != "" {
+	if p.nodeServices && p.SystemdActions == nil && p.ReceiptDir != "" {
 		for _, unit := range []string{"fail2ban.service", "crowdsec.service", "caddy.service"} {
 			if !slices.Contains(p.RestartServices, unit) {
 				p.RestartServices = append(p.RestartServices, unit)
@@ -188,6 +189,12 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 		return errors.New("service panel differs from enrolled origin")
 	}
 	c := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	if p.nodeServices {
+		workers.Go(func() { watchHA(ctx) })
+	}
 	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token, p.nativePolicy) }, time.Second); e != nil {
 		return e
 	}
@@ -204,9 +211,6 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { cancel(); workers.Wait() }()
 	if p.ReportNodeHealth {
 		p.publishMetrics = func(ctx context.Context) error { return sampleNativeMetrics(ctx, c, origin, s.Token) }
 		workers.Go(func() { streamNativeHealth(ctx, c, origin, s.Token, durationWithin(s.MetricsSeconds, 20)) })

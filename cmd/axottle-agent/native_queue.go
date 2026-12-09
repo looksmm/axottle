@@ -24,6 +24,7 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
 	AllowNodePackages  *bool `json:"allow_node_packages,omitempty"`
+	nodeServices       bool
 	manageNodePackages bool
 	CascadeFirewall    *cascadeFirewall `json:"ufw_cascade,omitempty"`
 	Sites              sitePolicy       `json:"sites,omitempty"`
@@ -131,10 +132,13 @@ func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string, po
 	}
 	heartbeat := map[string]any{
 		"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok",
+		"can_manage_ufw": policy.nodeServices, "can_manage_fail2ban": policy.nodeServices, "can_manage_crowdsec": policy.nodeServices,
+		"can_restore_performance_runtime": policy.nodeServices,
+		"can_security_check":              true, "can_apply_qos": policy.nodeServices, "can_read_conntrack_table": hasConntrack(),
 		"can_manage_systemd": len(policy.SystemdActions) > 0, "can_sync_geo_assets": policy.Geo != nil && len(policy.Geo.Sources) > 0,
 		// Stable Engine refreshes these capabilities on heartbeat. Existing node
 		// registrations may have previously advertised a different implementation.
-		"can_manage_haproxy": false, "can_inspect_haproxy_runtime": false,
+		"can_manage_haproxy": policy.nodeServices, "can_inspect_haproxy_runtime": false,
 		"can_manage_psiphon": false, "can_manage_scanner_guard": false,
 	}
 	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/heartbeat", heartbeat)
@@ -167,12 +171,17 @@ func pollNativeTask(ctx context.Context, c *http.Client, origin, key string) (*p
 	return &task, nil
 }
 
+var errNativeTaskGone = errors.New("Engine closed this task before accepting the result")
+
 func submitNativeResult(ctx context.Context, c *http.Client, origin, key, id string, result productionResult) error {
 	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/tasks/"+id+"/result", result)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusGone {
+		return errNativeTaskGone
+	}
 	if res.StatusCode != 200 && res.StatusCode != 204 {
 		return fmt.Errorf("native task result returned HTTP %d", res.StatusCode)
 	}
@@ -227,6 +236,10 @@ func runNativeTasks(ctx context.Context, c *http.Client, origin, key string, pol
 		}
 		if err == nil && task != nil {
 			err = submitNativeResult(ctx, c, origin, key, task.ID, result)
+			if errors.Is(err, errNativeTaskGone) {
+				log.Print("native agent: expired result discarded by Engine")
+				err = nil
+			}
 			if err == nil {
 				task = nil
 			}

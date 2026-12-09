@@ -19,6 +19,9 @@ func readTaskEnvelope(in io.Reader) (productionTask, error) {
 	if json.Unmarshal(raw, &t) != nil || !nativeTaskID.MatchString(t.ID) || len(t.Payload) == 0 {
 		return productionTask{}, errors.New("invalid task envelope")
 	}
+	if t.Kind == "webserver.config" && len(raw) <= 2<<20 {
+		return t, nil
+	}
 	if len(raw) > nativeSmallEnvelopeLimit && t.Kind != "decoy.install" {
 		return productionTask{}, errors.New("task exceeds 64 KiB")
 	}

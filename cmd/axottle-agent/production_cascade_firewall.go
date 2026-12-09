@@ -24,6 +24,16 @@ type cascadeFirewall struct {
 	Ports []uint16     `json:"ports"`
 }
 
+// Prefer the verified exact-tuple worker for enrolled cascade grants. A full
+// node registration can still use the ordinary firewall editor for other rules.
+func (p *cascadeFirewall) matches(raw json.RawMessage) bool {
+	if p == nil {
+		return false
+	}
+	var a cascadeRuleRequest
+	return strictTask(raw, &a) == nil && a.Action == "allow_port" && a.Protocol == "tcp" && a.Direction == "in" &&
+		slices.Contains(p.Peers, a.Source) && slices.Contains(p.Ports, a.Port) && a.Destination.IsValid()
+}
 func cascadeAddress(a netip.Addr) bool { return a.IsGlobalUnicast() && !a.Is4In6() && a.Zone() == "" }
 func (p *cascadeFirewall) validate() error {
 	if p == nil {
@@ -57,6 +67,7 @@ type cascadeRuleRequest struct {
 	Enhanced    bool       `json:"enhanced_confirmed"`
 }
 type cascadeFirewallPlan struct {
+	RuntimeOnly  bool     `json:"runtime_only,omitempty"`
 	Action       string   `json:"action"`
 	Affected     []string `json:"affected"`
 	Commands     []string `json:"commands"`
