@@ -332,3 +332,42 @@ func TestReadingOldDecisionDoesNotRestartChecksAndApplyRenewsOnce(t *testing.T) 
 		t.Fatal("expired proof authorized apply")
 	}
 }
+
+func TestNodeCanFinishProbeWhileAnotherBindingIsSlow(t *testing.T) {
+	db := testPreflight{raw: threeNodePlan(t)}
+	var p realityPlan
+	if err := json.Unmarshal([]byte(db.raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	var s LocalReality
+	r := httptest.NewRequest("POST", "/api/v1/connection-units/flow/compile", nil)
+	blocked, release := make(chan struct{}), make(chan struct{})
+	// The slow binding ultimately refuses access. It must not receive a probe.
+	read := func(r *http.Request, path string, out any) int {
+		if path == "/api/v1/nodes/ge4/agent" {
+			close(blocked)
+			<-release
+			return 403
+		}
+		return db.read(r, path, out)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan []nodeResult, 1)
+	go func() { done <- s.probePlan(r.WithContext(ctx), read, p, p.diagnosticSelections()) }()
+	<-blocked
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	answerNode(t, &s, "node", "ready")
+	answerNode(t, &s, "ne2", "planned_ready")
+	close(release)
+	results := <-done
+	if len(results) != 3 || results[0].state != "ready" || results[1].state != "agent_unavailable" || results[1].job != "" || results[2].state != "planned_ready" {
+		t.Fatal(results)
+	}
+}

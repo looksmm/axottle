@@ -360,3 +360,30 @@ func TestHTMLWaitsForRestartingEngineSocket(t *testing.T) {
 		t.Fatal(w.Code, calls.Load())
 	}
 }
+
+func TestFlowGraphWaitsForWarmSocketWithoutRetryingNativeResponse(t *testing.T) {
+	var calls atomic.Int32
+	target := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+	socket := filepath.Join(filepath.Dir(target), "warming-graph")
+	s, err := New(Config{Version: "v1", EngineSocket: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ready := make(chan error, 1)
+	go func() { time.Sleep(50 * time.Millisecond); ready <- os.Symlink(target, socket) }()
+	r := httptest.NewRequest("GET", "/api/v1/connection-units/demo/graph", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 503 || w.Header().Get("X-Axottle-Gateway-Stage") != "engine-response" || calls.Load() != 1 {
+		t.Fatal(w.Code, w.Header(), calls.Load())
+	}
+	for _, path := range []string{"/api/v1/connection-units/demo/apply", "/api/v1/connection-units/demo/compile-plan", "/agent/v1/tasks/poll"} {
+		if flowPageRead(httptest.NewRequest("GET", path, nil)) {
+			t.Fatal(path)
+		}
+	}
+}

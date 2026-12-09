@@ -211,7 +211,7 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 		if bindRealityVersion(next, read, &p, check) != 200 || !check[0].Changed || check[0].Version != targets[0].Version {
 			return fmt.Errorf("Изменилась активная версия Flow или уже идёт применение.")
 		}
-		codes := s.bindRealityAgents(next, read, check)
+		codes := s.bindRealityAgents(next, read, check, nil)
 		for i := range check {
 			if codes[i] != 200 || check[i].Agent != targets[i].Agent {
 				return fmt.Errorf("%s · не удалось подтвердить привязку агента.", targets[i].Target.SNI)

@@ -49,10 +49,18 @@ func IsFlowApply(r *http.Request) bool {
 func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler {
 	target := &url.URL{Scheme: "http", Host: "engine"}
 	ordinary := &httputil.ReverseProxy{
-		Transport:      c.transport,
-		BufferPool:     proxyBuffers,
-		ModifyResponse: project,
-		FlushInterval:  -1,
+		Transport:  c.transport,
+		BufferPool: proxyBuffers,
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
+				resp.Header.Set("X-Axottle-Gateway-Stage", "engine-response")
+			}
+			if project != nil {
+				return project(resp)
+			}
+			return nil
+		},
+		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -65,6 +73,7 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 			p.Out.Header.Set(PeerHeader, p.In.RemoteAddr)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			w.Header().Set("X-Axottle-Gateway-Stage", "engine-transport")
 			http.Error(w, "Axottle engine is unavailable", http.StatusServiceUnavailable)
 		},
 	}
@@ -77,10 +86,7 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			log.Print("flow apply: Engine returned HTTP 503")
 		}
-		if project != nil {
-			return project(resp)
-		}
-		return nil
+		return ordinary.ModifyResponse(resp)
 	}
 	apply.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		if !errors.Is(err, context.Canceled) {

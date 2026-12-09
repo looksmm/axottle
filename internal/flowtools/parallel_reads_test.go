@@ -33,7 +33,7 @@ func TestBindingsOverlapAndPreserveEachTarget(t *testing.T) {
 		return 200
 	}
 	go func() {
-		done <- new(LocalReality).bindRealityAgents(httptest.NewRequest("GET", "/", nil), reader, targets)
+		done <- new(LocalReality).bindRealityAgents(httptest.NewRequest("GET", "/", nil), reader, targets, nil)
 	}()
 	seen := map[string]bool{}
 	for range 2 {

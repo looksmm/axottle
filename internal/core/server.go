@@ -43,6 +43,7 @@ type Config struct {
 }
 
 type Server struct {
+	healthPolls     healthPolls
 	config          Config
 	engine          *enginebridge.Client
 	proxy           http.Handler
@@ -189,6 +190,20 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 	return err, database
 }
 
+// Only idempotent reads used to open the Flow canvas may wait for a
+// transient handshake failure. No application request has been sent yet.
+func flowPageRead(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.URL.RawPath != "" {
+		return false
+	}
+	tail, ok := strings.CutPrefix(r.URL.Path, "/api/v1/connection-units/")
+	if !ok {
+		return r.URL.Path == "/api/v1/connection-units"
+	}
+	id, resource, _ := strings.Cut(tail, "/")
+	return id != "" && (resource == "" || resource == "graph" || resource == "versions")
+}
+
 func transientIdentityError(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF)
@@ -248,6 +263,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"engine_configured": s.engine != nil,
 		})
 		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+		strings.HasPrefix(r.URL.Path, "/api/v1/") && r.URL.Path != "/api/v1/client-events" {
+		s.healthPolls.invalidate()
+		defer s.healthPolls.invalidate()
 	}
 	if s.config.SourceEngine {
 		s.proxy.ServeHTTP(w, request)
@@ -334,6 +354,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err, _ := s.compatible(r.Context()); err != nil {
+			w.Header().Set("X-Axottle-Gateway-Stage", "engine-identity")
 			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
 			return
 		}
@@ -368,7 +389,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	err, _ := s.compatible(r.Context())
 	apply := enginebridge.IsFlowApply(request)
-	if err != nil && flowtools.Document(request) && transientIdentityError(err) {
+	if err != nil && (flowtools.Document(request) || flowPageRead(request)) && transientIdentityError(err) {
 		// A freshly restarted Engine may not have bound its Unix socket yet.
 		// Retry only the handshake. The page request has not been forwarded.
 		select {
@@ -395,7 +416,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Axottle-Apply-State", "not-forwarded")
 			log.Printf("flow apply not forwarded: Engine readiness: %v", err)
 		}
+		w.Header().Set("X-Axottle-Gateway-Stage", "engine-identity")
 		http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
+		return
+	}
+	if isBadgeRead(request) {
+		request.Header.Del(healthPollHeader)
+		s.serveHealthPoll(w, request)
 		return
 	}
 	if s.listenerWorkers.Poll(request) {

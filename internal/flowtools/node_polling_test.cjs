@@ -44,3 +44,19 @@ test('opening a directory link cancels only the outstanding full list',async()=>
   await assert.rejects(a,{name:'AbortError'});assert.equal(controls[1].signal.aborted,false);
   controls[1].resolve(Response.json({}));await b;
 });
+
+test('only the navigation badge opts into a scoped monitoring snapshot',async()=>{
+  const requests=[],page=tab(),f=ctx.panelReads(async(u,o)=>{requests.push([new Headers(o.headers).get('X-Axottle-Health-Poll'),o.referrerPolicy]);return Response.json({})},page);
+  const scope={headers:{'X-Axottle-Project':'project'}};
+  const source=location.pathname;
+  try{
+    await f('/api/v1/health/summary',scope);
+    await f('/api/v1/health/incidents?since=24h&limit=100',scope);
+    await f('/api/v1/health/incidents?since=24h&limit=500',scope);
+    location.pathname='/new/health';
+    await f('/api/v1/health/summary',scope);
+    location.pathname=source;page.querySelector=()=>({});
+    await f('/api/v1/health/summary',scope);
+    assert.deepEqual(requests,[['1','origin'],['1','origin'],[null,undefined],[null,undefined],[null,undefined]]);
+  } finally { location.pathname=source }
+});

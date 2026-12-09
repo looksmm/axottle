@@ -196,46 +196,47 @@ func (s *LocalReality) probePlan(r *http.Request, read Reader, p realityPlan, ta
 	}
 	results := resultStates(targets, "agent_unavailable")
 	type pending struct {
-		index int
-		id    string
-		done  <-chan struct{}
+		id   string
+		done <-chan struct{}
 	}
-	var wait []pending
-	codes := s.bindRealityAgents(r, read, targets)
-	for i := range targets {
-		t := &targets[i]
-		if codes[i] != 200 {
-			continue
+	wait := make([]pending, len(targets))
+	s.bindRealityAgents(r, read, targets, func(i int) {
+		if r.Context().Err() != nil {
+			results[i].state = "node_timeout"
+			return
 		}
+		t := targets[i]
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		now := time.Now()
 		s.expire(now)
-		jobs, code := s.queueChecks(p, []localSelection{*t}, now)
+		jobs, code := s.queueChecks(p, []localSelection{t}, now)
 		if code == 202 {
 			j := jobs[0]
-			wait = append(wait, pending{i, j.ID, j.done})
-			results[i] = nodeResult{target: *t, job: j.ID, state: "node_timeout"}
+			wait[i] = pending{j.ID, j.done}
+			results[i] = nodeResult{target: t, job: j.ID, state: "node_timeout"}
 		} else {
-			results[i] = nodeResult{target: *t, state: "queue_busy"}
+			results[i] = nodeResult{target: t, state: "queue_busy"}
 		}
-		s.mu.Unlock()
-	}
+	})
 	for _, w := range wait {
-		select {
-		case <-w.done:
-		case <-r.Context().Done():
+		if w.done != nil {
+			select {
+			case <-w.done:
+			case <-r.Context().Done():
+			}
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, w := range wait {
+	for i, w := range wait {
 		if j := s.jobs[w.id]; j != nil {
 			if j.State == "pending" {
 				j.State = "node_timeout"
 				close(j.done)
 			}
-			results[w.index].state = j.State
-			results[w.index].largest = j.Largest
+			results[i].state = j.State
+			results[i].largest = j.Largest
 		}
 	}
 	return results
