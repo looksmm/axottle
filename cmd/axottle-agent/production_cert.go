@@ -17,9 +17,13 @@ import (
 )
 
 type certRequest struct {
-	Domain string `json:"domain"`
-	Email  string `json:"email"`
-	Test   bool   `json:"test"`
+	Path     string `json:"path,omitempty"`
+	Key      string `json:"key_path,omitempty"`
+	Expected string `json:"expected_server_name,omitempty"`
+	DomainID string `json:"node_domain_id,omitempty"`
+	Domain   string `json:"domain"`
+	Email    string `json:"email"`
+	Test     bool   `json:"test"`
 }
 type certIssueResult struct {
 	Domain      string `json:"domain"`
@@ -57,6 +61,16 @@ func certDomainForNode(ctx context.Context, domain string, sites sitePolicy) err
 	}
 	return nil
 }
+func (q certRequest) checkBinding() error {
+	if !siteDomain(q.Domain) || q.DomainID != "" && !nativeTaskID.MatchString(q.DomainID) || q.Expected != "" && !strings.EqualFold(q.Expected, q.Domain) {
+		return errors.New("домен, SNI или идентификатор домена не соответствуют запросу сертификата")
+	}
+	dir := filepath.Join("/etc/letsencrypt/live", q.Domain)
+	if q.Path != "" && q.Path != filepath.Join(dir, "fullchain.pem") || q.Key != "" && q.Key != filepath.Join(dir, "privkey.pem") {
+		return errors.New("пути сертификата и ключа должны соответствовать домену в каталоге Certbot")
+	}
+	return nil
+}
 func certArguments(q certRequest, nginx bool) ([]string, error) {
 	if !siteDomain(q.Domain) || len(q.Email) > 254 {
 		return nil, errors.New("неверный домен или адрес почты")
@@ -81,10 +95,33 @@ func certArguments(q certRequest, nginx bool) ([]string, error) {
 	}
 	return args, nil
 }
+func certbotFailure(detail []byte) string {
+	message := strings.ToLower(string(detail))
+	for _, rule := range []struct{ needle, reason string }{
+		{"ratelimited", "достигнут лимит запросов центра сертификации"},
+		{"too many certificates", "достигнут лимит выпуска сертификатов"},
+		{"nxdomain", "домен не найден в DNS"},
+		{"no valid a records", "в DNS нет действующей записи адреса"},
+		{"invalid response from", "сервер HTTP вернул неверный ответ на проверку домена"},
+		{"timeout during connect", "центр сертификации не смог подключиться к домену по TCP/80"},
+		{"connection refused", "в соединении отказано при проверке HTTP-01"},
+		{"another instance of certbot", "на ноде уже запущен Certbot"},
+		{"temporary failure in name resolution", "с ноды недоступен DNS"},
+		{"network is unreachable", "у ноды нет сетевого маршрута к центру сертификации"},
+	} {
+		if strings.Contains(message, rule.needle) {
+			return rule.reason
+		}
+	}
+	return "проверка HTTP-01 завершилась ошибкой"
+}
 func issueNodeCert(ctx context.Context, p nativePolicy, raw json.RawMessage) (certIssueResult, error) {
 	var q certRequest
 	var r certIssueResult
 	if e := strictTask(raw, &q); e != nil {
+		return r, e
+	}
+	if e := q.checkBinding(); e != nil {
 		return r, e
 	}
 	if !p.nodeServices || p.agentID == "" || p.ReceiptDir == "" {
@@ -140,8 +177,10 @@ func issueNodeCert(ctx context.Context, p nativePolicy, raw json.RawMessage) (ce
 	c := exec.CommandContext(op, "/usr/bin/certbot", args...)
 	c.Env = []string{"LC_ALL=C", "HOME=/root", "PATH=/usr/bin:/usr/sbin:/bin:/sbin"}
 	c.WaitDelay = time.Second
+	var diagnostic aptDiagnostics
+	c.Stdout, c.Stderr = &diagnostic, &diagnostic
 	if e = c.Run(); e != nil {
-		return r, fmt.Errorf("Certbot HTTP-01 завершился ошибкой: %w. Журнал /var/log/letsencrypt/letsencrypt.log", e)
+		return r, fmt.Errorf("Certbot: %s (%w). Журнал /var/log/letsencrypt/letsencrypt.log", certbotFailure(diagnostic.tail), e)
 	}
 	if q.Test {
 		r.Output = "Проверка HTTP-01 прошла"
