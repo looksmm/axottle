@@ -369,6 +369,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.engine.ProjectedProxy(func(resp *http.Response) error { return s.listenerWorkers.Forward(request, resp) }).ServeHTTP(w, request)
 		return
 	}
+	if node := nodediag.AddressInventoryNode(request); node != "" {
+		request.Header.Set("Accept-Encoding", "identity")
+		for _, k := range []string{"If-Modified-Since", "If-None-Match", "Range"} {
+			request.Header.Del(k)
+		}
+		s.engine.ProjectedProxy(func(resp *http.Response) error {
+			return nodediag.ProjectAddressInventory(node, resp)
+		}).ServeHTTP(w, request)
+		return
+	}
 	if nodediag.TaskView(request) {
 		request.Header.Set("Accept-Encoding", "identity")
 		request.Header.Del("If-None-Match")
