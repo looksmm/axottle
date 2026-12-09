@@ -156,7 +156,7 @@ func TestEachPhysicalNodeRequiresItsOwnLoopbackProof(t *testing.T) {
 	for i := range targets {
 		s := &targets[i]
 		s.Changed = true
-		state.jobs[s.Node] = &localJob{State: "ready", project: plan.Project, flow: plan.Flow, plan: plan.ID, revision: plan.Revision, node: s.Node, block: s.Block, siteIP: s.SiteIP, Target: s.Target, Changed: true}
+		state.jobs[s.Node] = &localJob{State: "ready", project: plan.Project, flow: plan.Flow, plan: plan.ID, revision: plan.Revision, node: s.Node, Block: s.Block, siteIP: s.SiteIP, Target: s.Target, Changed: true}
 	}
 	for _, tc := range []struct {
 		ids string
@@ -215,5 +215,19 @@ func TestPendingFirewallAllowsLocalDiagnosisOnly(t *testing.T) {
 	p.Firewall.Status = "ready"
 	if _, ok := s.proofs(j[0].ID, p, ts); !ok {
 		t.Fatal("ready plan blocked")
+	}
+}
+
+func TestIndependentIssueStillAllowsNodeDiagnosis(t *testing.T) {
+	var plan realityPlan
+	if err := json.Unmarshal([]byte(strings.Replace(realityFixture, `"issues":[`, `"issues":[{"code":"warp.config_invalid"},`, 1)), &plan); err != nil {
+		t.Fatal(err)
+	}
+	nodes := plan.diagnosticSelections()
+	if len(nodes) != 1 || nodes[0].Block != "outer" {
+		t.Fatal("expected exactly the local target")
+	}
+	if _, ok := plan.selections(); ok {
+		t.Fatal("independent blocker accepted for apply")
 	}
 }
