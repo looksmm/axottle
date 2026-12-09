@@ -228,6 +228,11 @@ func nodeSecurityAction(ctx context.Context, p nativePolicy, t productionTask) (
 			return nil, e
 		}
 	}
+	if c.kind == "ufw.service_action" && q.Action == "enable" {
+		if e := guardUFWEnable(ctx); e != nil {
+			return nil, e
+		}
+	}
 	if q.Action == "delete_rule" {
 		state, e := networkstatus.InspectNativeUFW(ctx)
 		if e != nil {

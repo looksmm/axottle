@@ -16,7 +16,7 @@ import (
 // Package names and executables are local constants, never supplied to APT by a task.
 var nodePackages = map[string]string{
 	"wireguard-tools": "/usr/bin/wg-quick", "certbot": "/usr/bin/certbot", "ufw": "/usr/sbin/ufw", "fail2ban": "/usr/bin/fail2ban-client",
-	"crowdsec": "/usr/bin/cscli", "nftables": "/usr/sbin/nft", "iproute2": "/usr/sbin/tc", "docker.io": "/usr/sbin/dockerd", "haproxy": "/usr/sbin/haproxy",
+	"crowdsec": "/usr/bin/cscli", "nftables": "/usr/sbin/nft", "iproute2": "/usr/sbin/tc", "docker.io": "/usr/sbin/dockerd", "haproxy": "/usr/sbin/haproxy", "nginx": "/usr/sbin/nginx",
 }
 
 type packageState struct {
@@ -107,7 +107,8 @@ func (r packageRuntime) ensure(ctx context.Context, name string) (packageState, 
 	if err != nil {
 		return state, false, err
 	}
-	if state.Installed && r.executable(path) {
+	hasBinary := func() bool { return r.executable(path) || name == "docker.io" && r.executable("/usr/bin/dockerd") }
+	if state.Installed && hasBinary() {
 		return state, false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
@@ -127,7 +128,7 @@ func (r packageRuntime) ensure(ctx context.Context, name string) (packageState, 
 	if err != nil {
 		return state, false, err
 	}
-	if !state.Installed || !r.executable(path) {
+	if !state.Installed || !hasBinary() {
 		return state, false, fmt.Errorf("%s installation was not confirmed by dpkg and %s", name, filepath.Base(path))
 	}
 	return state, true, nil

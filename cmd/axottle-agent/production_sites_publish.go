@@ -109,11 +109,19 @@ func (r siteRuntime) vhost(a siteInstall, dir string) (filename, body string, cr
 	if e = trustedSiteDir(r.conf); e != nil {
 		return
 	}
-	filename = filepath.Join(r.conf, "axottle-decoy-domain-"+strings.ReplaceAll(a.Domain, ".", "-")+".conf")
+	filename = siteConfigPath(r.conf, a.Domain)
 	current := filepath.Join(dir, "current")
 	body = fmt.Sprintf("server {\n    listen 127.0.0.1:8080;\n    server_name %s;\n    root %s;\n    index index.html;\n    location / { try_files $uri $uri/ /index.html =404; }\n}\n", a.Domain, current)
 	data, err := readBoundedRegularFile(filename, 256<<10)
 	if errors.Is(err, os.ErrNotExist) {
+		if r.chooseIP != nil {
+			ip, err := r.chooseIP()
+			if err != nil {
+				e = err
+				return
+			}
+			body = strings.Replace(body, primarySiteIP+":8080", ip+":8080", 1)
+		}
 		create = true
 		return
 	}
@@ -124,6 +132,11 @@ func (r siteRuntime) vhost(a siteInstall, dir string) (filename, body string, cr
 	// Imported standalone sites can already own TLS or share their listener with
 	// a Flow. Retain the complete vhost when it serves this bound domain and root.
 	host, root := false, false
+	oldRoot := filepath.Join(r.base, r.previousSlug, "current") + ";"
+	text := string(data)
+	if ip := siteListenIP(text); ip != "" {
+		body = strings.Replace(body, primarySiteIP+":8080", ip+":8080", 1)
+	}
 	for l := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(strings.TrimSpace(l))
 		if len(fields) < 2 {
@@ -137,12 +150,18 @@ func (r siteRuntime) vhost(a siteInstall, dir string) (filename, body string, cr
 			}
 			host = true
 		case "root":
-			if len(fields) != 2 || fields[1] != current+";" {
+			if len(fields) == 2 && fields[1] == oldRoot && r.previousSlug != "" && r.previousSlug != a.Slug {
+				text = strings.ReplaceAll(text, l, strings.Replace(l, oldRoot, current+";", 1))
+				create = true
+			} else if len(fields) != 2 || fields[1] != current+";" {
 				e = errors.New("Nginx file has a different document root")
 				return
 			}
 			root = true
 		}
+	}
+	if create {
+		body = text
 	}
 	if !root || !host {
 		e = errors.New("could not identify managed site in existing Nginx file")
@@ -152,6 +171,7 @@ func (r siteRuntime) vhost(a siteInstall, dir string) (filename, body string, cr
 
 type siteIntent struct {
 	Task, Deployment, Version, Old, Previous, ConfigSHA string
+	OldConfig                                           string `json:",omitempty"`
 	CreatedVersion                                      bool
 }
 type siteReceipt struct {
@@ -183,10 +203,15 @@ func (r siteRuntime) undo(ctx context.Context, dir, pending, conf string, tx sit
 	if tx.ConfigSHA != "" {
 		data, e := readBoundedRegularFile(conf, 256<<10)
 		if e == nil {
-			if fmt.Sprintf("%x", sha256.Sum256(data)) != tx.ConfigSHA {
+			if tx.OldConfig != "" && string(data) == tx.OldConfig {
+				// Failed or interrupted before replacement.
+			} else if fmt.Sprintf("%x", sha256.Sum256(data)) != tx.ConfigSHA {
 				return errors.New("Nginx configuration changed after deployment")
-			}
-			if e = os.Remove(conf); e != nil {
+			} else if tx.OldConfig != "" {
+				if e = replaceNodeFile(conf, []byte(tx.OldConfig), 0644); e != nil {
+					return e
+				}
+			} else if e = os.Remove(conf); e != nil {
 				return e
 			}
 		} else if !errors.Is(e, os.ErrNotExist) {
@@ -240,6 +265,19 @@ func (r siteRuntime) publish(ctx context.Context, task string, a siteInstall, na
 	if e = ensureSiteDir(records, 0700); e != nil {
 		return zero, e
 	}
+	if r.prepare != nil {
+		bindingFile := filepath.Join(records, "site-domain")
+		b, err := readBoundedRegularFile(bindingFile, 1024)
+		var domain string
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if e = persistServiceReceipt(records, bindingFile, a.Domain); e != nil {
+				return zero, e
+			}
+		case err != nil || json.Unmarshal(b, &domain) != nil || domain != a.Domain:
+			return zero, errors.New("каталог сайта привязан к другому домену")
+		}
+	}
 	if e = finishSiteRemoval(dir, records); e != nil {
 		return zero, e
 	}
@@ -254,7 +292,7 @@ func (r siteRuntime) publish(ctx context.Context, task string, a siteInstall, na
 	if e != nil {
 		return zero, e
 	}
-	if data, e := readBoundedRegularFile(pending, 8192); e == nil {
+	if data, e := readBoundedRegularFile(pending, 2<<20); e == nil {
 		var tx siteIntent
 		if json.Unmarshal(data, &tx) != nil || !nativeTaskID.MatchString(tx.Task) || !siteID.MatchString(tx.Version) || tx.Deployment != a.Deployment || tx.Old != "" && !siteID.MatchString(tx.Old) || tx.Previous != "" && !siteID.MatchString(tx.Previous) {
 			return zero, errors.New("unrecognized pending site operation")
@@ -308,6 +346,14 @@ func (r siteRuntime) publish(ctx context.Context, task string, a siteInstall, na
 	}
 	tx := siteIntent{Task: task, Deployment: a.Deployment, Version: a.Version, Old: old, Previous: prev, CreatedVersion: errors.Is(statErr, os.ErrNotExist)}
 	if create {
+		if previous, err := readBoundedRegularFile(conf, 256<<10); err == nil {
+			if r.previousSlug == "" {
+				return zero, errors.New("конфигурация Nginx изменилась во время установки")
+			}
+			tx.OldConfig = string(previous)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return zero, err
+		}
 		tx.ConfigSHA = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 	}
 	if e = persistServiceReceipt(records, pending, tx); e != nil {
@@ -337,7 +383,16 @@ func (r siteRuntime) publish(ctx context.Context, task string, a siteInstall, na
 			if ce != nil {
 				return ce
 			}
-			if e = os.Link(tmp.Name(), conf); e != nil {
+			if tx.OldConfig != "" {
+				b, err := readBoundedRegularFile(conf, 256<<10)
+				if err != nil || string(b) != tx.OldConfig {
+					return errors.New("конфигурация сайта изменилась во время установки")
+				}
+				e = os.Rename(tmp.Name(), conf)
+			} else {
+				e = os.Link(tmp.Name(), conf)
+			}
+			if e != nil {
 				return e
 			}
 		}

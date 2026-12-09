@@ -76,6 +76,10 @@ func detectSecurityServices(ctx context.Context, p nativePolicy) (map[string]any
 				return nil, errors.New("UFW не подтвердил режим фильтрации")
 			}
 			running = strings.HasPrefix(out, "Status: active")
+			state = "inactive"
+			if running {
+				state = "active"
+			}
 		}
 		status := map[string]any{"installed": installed, "running": running, "state": state, "enabled_on_boot": props["UnitFileState"] == "enabled", "managed": false}
 		if pkg.Version != "" {

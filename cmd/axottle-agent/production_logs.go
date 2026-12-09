@@ -21,7 +21,7 @@ type nativeLogTail struct {
 	Truncated bool   `json:"truncated"`
 }
 
-var logSources = []string{"systemd:axottle-agent.service", "systemd:docker.service", "systemd:remnanode.service", "systemd:xray.service", "systemd:caddy.service", "systemd:nginx.service", "systemd:axottle-haproxy.service", "systemd:warp-svc.service", "docker:remnanode", "docker:warp", "docker:caddy", "docker:nginx"}
+var logSources = []string{"systemd:ufw.service", "systemd:fail2ban.service", "systemd:crowdsec.service", "systemd:axottle-agent.service", "systemd:docker.service", "systemd:remnanode.service", "systemd:xray.service", "systemd:caddy.service", "systemd:nginx.service", "systemd:axottle-haproxy.service", "systemd:warp-svc.service", "docker:remnanode", "docker:warp", "docker:caddy", "docker:nginx"}
 
 type logWindow struct {
 	b       []byte

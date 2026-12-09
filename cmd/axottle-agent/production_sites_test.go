@@ -235,3 +235,49 @@ func TestRemoveSiteReplayAndRepublish(t *testing.T) {
 		t.Fatal("existing virtual host changed", err)
 	}
 }
+
+func TestTemplateSwitchPreservesTLSAndRollsBackOnProbeFailure(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := siteRuntime{base: filepath.Join(base, "sites"), conf: filepath.Join(base, "conf")}
+	if err = os.Mkdir(r.conf, 0755); err != nil {
+		t.Fatal(err)
+	}
+	r.check = func(context.Context) error { return nil }
+	r.reload = r.check
+	r.repair = func(context.Context, string) error { return nil }
+	r.probe = func(context.Context, string, string) error { return nil }
+	before := sampleSite("v1", "first")
+	if _, err = r.install(t.Context(), siteTask("id1", before), testSitePolicy()); err != nil {
+		t.Fatal(err)
+	}
+	conf := siteConfigPath(r.conf, before.Domain)
+	b, _ := os.ReadFile(conf)
+	b = []byte(strings.Replace(string(b), "server_name", "listen 443 ssl;\n    server_name", 1))
+	if err = os.WriteFile(conf, b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	after := sampleSite("v2", "second")
+	after.Slug = "devbox"
+	after.Deployment = "new"
+	binding := sitePolicy{"new": {Slug: after.Slug, Domain: after.Domain}}
+	r.previousSlug = before.Slug
+	r.probe = func(context.Context, string, string) error { return fmt.Errorf("wrong origin") }
+	if _, err = r.install(t.Context(), siteTask("id2", after), binding); err == nil {
+		t.Fatal("failed origin accepted")
+	}
+	cfg, _ := os.ReadFile(conf)
+	if string(cfg) != string(b) {
+		t.Fatal("original TLS vhost was not restored")
+	}
+	r.probe = func(context.Context, string, string) error { return nil }
+	if _, err = r.install(t.Context(), siteTask("id3", after), binding); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = os.ReadFile(conf)
+	if string(cfg) != strings.Replace(string(b), "/fixture-site/current", "/devbox/current", 1) {
+		t.Fatal("unexpected template switch", string(cfg))
+	}
+}

@@ -15,14 +15,22 @@ import (
 )
 
 // These are the only native edits allowed by automatic HTTPS publication.
-var simpleSite = regexp.MustCompile(`^server \{ listen 127\.0\.0\.1:([1-9][0-9]{0,4}); server_name ([a-z0-9.-]+); root (/var/lib/axottle/decoy-sites/[a-zA-Z0-9_-]+/current); index index\.html; location / \{ try_files \$uri \$uri/ /index\.html; \} \}$`)
+var simpleSite = regexp.MustCompile(`^server \{ listen 127\.0\.0\.[12]:([1-9][0-9]{0,4}); server_name ([a-z0-9.-]+); root (/var/lib/axottle/decoy-sites/[a-zA-Z0-9_-]+/current); index index\.html; location / \{ try_files \$uri \$uri/ /index\.html(?: =404)?; \} \}$`)
 
-func withHTTPS(content, domain, root string, addresses []netip.Addr) (string, bool) {
+// SiteHTTPSConfig accepts only the generated standalone template. Both Core
+// and Agent derive the same change independently before opening TLS.
+func SiteHTTPSConfig(content, domain, root string, addresses []netip.Addr, http4, http6 bool) (string, bool) {
 	m := simpleSite.FindStringSubmatch(strings.Join(strings.Fields(content), " "))
 	if m == nil || !domainName(domain) || m[2] != domain || m[3] != root || len(addresses) == 0 {
 		return "", false
 	}
 	var lines strings.Builder
+	if http4 {
+		lines.WriteString("    listen 80;\n")
+	}
+	if http6 {
+		lines.WriteString("    listen [::]:80;\n")
+	}
 	for _, ip := range addresses {
 		if !publicNodeIP(ip) {
 			return "", false
@@ -204,6 +212,8 @@ type publicationTask struct {
 		Targets                 []target
 		Content, Revision, Path string
 		Applied, Valid          bool
+		HTTP4                   bool `json:"nginx_http4"`
+		HTTP6                   bool `json:"nginx_http6"`
 	}
 }
 
@@ -348,7 +358,7 @@ func (p publisher) ensureHTTPS(r *http.Request, node string, s siteDeployment, h
 	if !ok || t.Result.Path != path || fmt.Sprintf("%x", sha256.Sum256([]byte(t.Result.Content))) != t.Result.Revision {
 		return fail("config_unrecognized")
 	}
-	content, ok := withHTTPS(t.Result.Content, name, d.Root, addresses)
+	content, ok := SiteHTTPSConfig(t.Result.Content, name, d.Root, addresses, t.Result.HTTP4, t.Result.HTTP6)
 	if !ok {
 		return fail("config_unrecognized")
 	}
