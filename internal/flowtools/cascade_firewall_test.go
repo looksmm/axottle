@@ -3,6 +3,7 @@ package flowtools
 import (
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 
 	"net/http"
 	"net/http/httptest"
@@ -253,20 +254,20 @@ func TestAllFirewallPreviewsPrecedeWrites(t *testing.T) {
 		}
 		return 200
 	}
-	var previews, writes int
+	var previews, writes atomic.Int32
 	s.PostTask = func(_ *http.Request, path string, body, out any) int {
 		var value string
 		switch body.(map[string]any)["kind"] {
 		case "ufw.status":
 			value = `{"ok":true,"result":{"enabled":true,"rules":[]}}`
 		case "ufw.preview":
-			previews++
+			previews.Add(1)
 			if strings.Contains(path, "/other/") {
 				return 403
 			}
 			value = `{"ok":true,"result":{"action":"allow_port","requires_enhanced_confirmation":false,"commands":["ufw allow in from 2001:db8:2::1 to 2001:db8::1 port 2053 proto tcp"]}}`
 		case "ufw.apply_rule":
-			writes++
+			writes.Add(1)
 			return 403
 		}
 		value = strings.Replace(value, `"ok":true`, fmt.Sprintf(`"id":"job","node_id":%q,"status":"succeeded","kind":%q`, strings.Split(path, "/")[4], body.(map[string]any)["kind"]), 1)
@@ -276,8 +277,8 @@ func TestAllFirewallPreviewsPrecedeWrites(t *testing.T) {
 		return 200
 	}
 	err := s.prepareGrants(httptest.NewRequest("POST", "/", nil), read, gs, func() error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "GE") || previews != 2 || writes != 0 {
-		t.Fatal(err, previews, writes)
+	if err == nil || !strings.Contains(err.Error(), "GE") || previews.Load() != 2 || writes.Load() != 0 {
+		t.Fatal(err, previews.Load(), writes.Load())
 	}
 }
 
