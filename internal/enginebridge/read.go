@@ -59,8 +59,11 @@ func (c *Client) callJSON(r *http.Request, method, path string, bodyReader io.Re
 		}
 		return http.StatusBadGateway
 	}
-	const maxDocument = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDocument+1))
+	maxDocument := 1 << 20
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/connection-units/") && strings.HasSuffix(path, "/compile-plan") {
+		maxDocument = 8 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxDocument)+1))
 	if err != nil || len(body) > maxDocument || (result != nil && json.Unmarshal(body, result) != nil) {
 		return http.StatusBadGateway
 	}

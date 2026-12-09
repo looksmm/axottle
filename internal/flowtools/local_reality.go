@@ -75,9 +75,12 @@ type localSelection struct {
 
 var localName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func (p *realityPlan) selectTarget() (localSelection, bool) {
+func (p *realityPlan) otherChecksReady() bool {
+	return p.DNS.Status == "ready" && (p.Firewall.Status == "ready" || p.Firewall.Status == "changes_required")
+}
+func (p *realityPlan) nodeTarget() (localSelection, bool) {
 	var s localSelection
-	if p.Status != "failed" || p.DNS.Status != "ready" || (p.Firewall.Status != "ready" && p.Firewall.Status != "changes_required") || p.Reality.Status != "blocked" || len(p.Issues) != 1 {
+	if p.Status != "failed" || p.Reality.Status != "blocked" || len(p.Issues) != 1 {
 		return s, false
 	}
 	i := p.Issues[0]
@@ -162,7 +165,7 @@ func (p *realityPlan) selectTarget() (localSelection, bool) {
 // Each failed target must map to exactly one issue and a distinct physical
 // node. A proof for ::1 on one node says nothing about ::1 on its neighbour.
 func (p *realityPlan) selections() ([]localSelection, bool) {
-	if len(p.Issues) == 0 || len(p.Issues) > 32 {
+	if !p.otherChecksReady() || len(p.Issues) == 0 || len(p.Issues) > 32 {
 		return nil, false
 	}
 	failed := 0
@@ -195,7 +198,7 @@ func (p *realityPlan) diagnosticSelections() []localSelection {
 				part.Reality.Targets = append(part.Reality.Targets, t)
 			}
 		}
-		if selected, ok := part.selectTarget(); ok {
+		if selected, ok := part.nodeTarget(); ok {
 			counts[selected.Node]++
 			targets = append(targets, selected)
 		}
@@ -204,6 +207,7 @@ func (p *realityPlan) diagnosticSelections() []localSelection {
 }
 
 type localJob struct {
+	done                                                chan struct{}
 	siteIP                                              string
 	ID                                                  string      `json:"id"`
 	State                                               string      `json:"state"`
@@ -216,8 +220,9 @@ type localJob struct {
 	expires                                             time.Time
 }
 type LocalReality struct {
-	mu   sync.Mutex
-	jobs map[string]*localJob
+	mu       sync.Mutex
+	jobs     map[string]*localJob
+	previews map[planKey]*preflightRun
 }
 
 func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (realityPlan, []localSelection, int) {
@@ -241,30 +246,42 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 	if len(selected) == 0 {
 		return p, nil, 422
 	}
-	for index := range selected {
-		s := &selected[index]
-		var n node
-		if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
-			return p, nil, c
+	for i := range selected {
+		if code := bindRealityAgent(r, read, &selected[i]); code != 200 {
+			return p, nil, code
 		}
-		if n.ID != s.Node {
-			return p, nil, 409
-		}
-		s.Name = n.Name
-		var a struct {
-			Agent *struct {
-				ID   string
-				Node string `json:"node_id"`
-			}
-		}
-		if c := read(r, "/api/v1/nodes/"+s.Node+"/agent", &a); c != 200 {
-			return p, nil, c
-		}
-		if a.Agent == nil || a.Agent.Node != s.Node || !identifier.MatchString(a.Agent.ID) {
-			return p, nil, 424
-		}
-		s.Agent = a.Agent.ID
 	}
+	code := bindRealityVersion(r, read, &p, selected)
+	return p, selected, code
+}
+
+func bindRealityAgent(r *http.Request, read Reader, s *localSelection) int {
+	var n node
+	if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
+		return c
+	}
+	if n.ID != s.Node {
+		return 409
+	}
+	s.Name = n.Name
+	var a struct {
+		Agent *struct {
+			ID   string
+			Node string `json:"node_id"`
+		}
+	}
+	if c := read(r, "/api/v1/nodes/"+s.Node+"/agent", &a); c != 200 {
+		return c
+	}
+	if a.Agent == nil || a.Agent.Node != s.Node || !identifier.MatchString(a.Agent.ID) {
+		return 424
+	}
+	s.Agent = a.Agent.ID
+	return 200
+}
+
+func bindRealityVersion(r *http.Request, read Reader, p *realityPlan, selected []localSelection) int {
+	root := "/api/v1/connection-units/" + p.Flow
 	var u struct {
 		Active string `json:"active_version_id"`
 		Draft  string `json:"draft_version_id"`
@@ -276,15 +293,15 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 		}
 	}
 	if c := read(r, root, &u); c != 200 {
-		return p, nil, c
+		return c
 	}
 	if u.State.Applied.Transition != "idle" || !identifier.MatchString(p.Draft) || p.Draft != u.Draft {
-		return p, nil, 409
+		return 409
 	}
 	changed := u.State.Desired.Changes
 	if changed && u.Active != "" {
 		if !identifier.MatchString(u.Active) {
-			return p, nil, 409
+			return 409
 		}
 		var v struct {
 			Model struct {
@@ -292,7 +309,7 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 			} `json:"normalized_model"`
 		}
 		if code := read(r, root+"/versions/"+u.Active, &v); code != 200 {
-			return p, nil, code
+			return code
 		}
 		if v.Model.Revision == p.Revision {
 			changed = false
@@ -302,7 +319,7 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 		selected[i].Version = u.Active
 		selected[i].Changed = changed
 	}
-	return p, selected, 200
+	return 200
 }
 func (s *LocalReality) expire(now time.Time) {
 	for key, j := range s.jobs {
@@ -456,7 +473,7 @@ func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now 
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return nil, 500
 		}
-		jobs = append(jobs, &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", Block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: p.Project, flow: p.Flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)})
+		jobs = append(jobs, &localJob{done: make(chan struct{}), ID: hex.EncodeToString(nonce[:]), State: "pending", Block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: p.Project, flow: p.Flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)})
 	}
 	if s.jobs == nil {
 		s.jobs = make(map[string]*localJob)
@@ -470,42 +487,22 @@ func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now 
 // A review is a read-only projection of the native preview, bound to the
 // existing Engine plan. Its status cannot authorize a subsequent application.
 func writeLocalReview(w http.ResponseWriter, p realityPlan, jobs []localJob, now time.Time) {
-	var doc map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(p.document))
-	decoder.UseNumber()
-	if err := decoder.Decode(&doc); err != nil {
-		w.WriteHeader(502)
-		return
-	}
-	preflight := doc["reality_preflight"].(map[string]any)
+	results := make([]nodeResult, 0, len(jobs))
 	expiry := jobs[0].expires
 	for _, j := range jobs {
 		if j.expires.Before(expiry) {
 			expiry = j.expires
 		}
-		for _, item := range preflight["targets"].([]any) {
-			target := item.(map[string]any)
-			blocks, _ := target["block_ids"].([]any)
-			if target["target"] == j.Target.Address && target["server_name"] == j.Target.SNI && target["status"] == "tcp_failed" && slices.Contains(blocks, any(j.Block)) {
-				target["status"] = "ready"
-				target["probe_source"] = "node"
-				target["tls_version"] = "TLS 1.3"
-				target["alpn"] = "h2"
-				target["largest_server_record_bytes"] = j.Largest
-				target["server_record_limit_bytes"] = j.Target.Limit
-				target["message"] = "Проверено с ноды " + j.Name
-				if j.State == "planned_ready" {
-					target["probe_source"] = "node_draft"
-					target["message"] = "Порт свободен; HTTPS конечной цели проверен с " + j.Name + ". Локальный вход будет создан при применении."
-				}
-			}
-		}
+		t := localSelection{Node: j.node, SiteIP: j.siteIP, Block: j.Block, Target: j.Target}
+		results = append(results, nodeResult{target: t, job: j.ID, state: j.State, largest: j.Largest})
 	}
-	preflight["status"] = "ready"
-	doc["status"] = "compiled"
-	doc["issues"] = []any{}
+	out, err := renderNodeResults(p.document, p, p.diagnosticSelections(), results)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
 	w.Header().Set("X-Axottle-Review-Ms", strconv.FormatInt(expiry.Sub(now).Milliseconds(), 10))
-	response(w, 200, doc)
+	response(w, 200, json.RawMessage(out))
 }
 
 func (j *localJob) matches(p realityPlan, t localSelection) bool {
@@ -576,12 +573,20 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(409)
 		return
 	}
+	if p.Firewall.Status != "ready" {
+		response(w, 409, map[string]string{"message": "Для каскада требуется подтверждение правил сетевого экрана."})
+		return
+	}
+	if !targets[0].Changed {
+		response(w, 409, map[string]string{"message": "Эта конфигурация уже активна."})
+		return
+	}
 	s.mu.Lock()
 	now := time.Now()
 	s.expire(now)
 	if _, ok := s.proofs(r.Header.Get(LocalProofHeader), p, targets); !ok {
 		s.mu.Unlock()
-		http.Error(w, "Проверка устарела. Откройте план и нажмите «Исправить».", 409)
+		http.Error(w, "Проверка устарела или план уже отправлен. Откройте актуальный план.", 409)
 		return
 	}
 	// One dispatch per plan, including concurrent tabs. A lost response must
@@ -680,6 +685,9 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		return
 	}
 	j.State = in.Status
+	if j.done != nil {
+		close(j.done)
+	}
 	j.Largest = in.Largest
 	j.expires = time.Now().Add(90 * time.Second)
 	w.WriteHeader(204)

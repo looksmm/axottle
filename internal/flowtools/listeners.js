@@ -270,8 +270,6 @@ async function beforeApply(a,fetcher){
 function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
-    const compilation=watchLocalCompile(input,init,original.bind(this));
-    if(compilation)return compilation;
     let site;
     try{site=nativeSiteInstall(input,init);}catch{}
     if(site)return handleSiteInstall(site,input,init,original.bind(this));
@@ -279,8 +277,6 @@ function watchNativeRequests(){
     try{warp=nativeWarpStatus(input,init);attempt=rememberApply(input,init);}catch{}
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
       const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
-      const rejected=attachLocalProof(attempt,headers);
-      if(rejected)return rejected;
       headers.set('X-Axottle-Apply-Receipt','2');
       const response=await original.call(this,input,{...init,headers});
       if((response.ok||response.status===409) && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){

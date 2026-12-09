@@ -380,6 +380,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.localReality.Apply(w, request, s.engine.ReadJSON, s.proxy)
 		return
 	}
+	if apply && s.localReality.ApplyPreview(w, request, s.engine.ReadJSON, s.proxy) {
+		return
+	}
+	if flowtools.CompileResource(request) != "" {
+		request.Header.Set("Accept-Encoding", "identity")
+		for _, k := range []string{"If-None-Match", "If-Modified-Since", "Range"} {
+			request.Header.Del(k)
+		}
+		s.engine.ProjectedProxy(func(resp *http.Response) error {
+			return s.localReality.CompileResponse(request, resp, s.engine.ReadJSON)
+		}).ServeHTTP(w, request)
+		return
+	}
 	if request.Method == "GET" && request.URL.Path == "/install/axottle-agent.sh" {
 		request.Header.Set("Accept-Encoding", "identity")
 		request.Header.Del("If-None-Match")
