@@ -53,6 +53,7 @@ function mountNodeDirectory() {
            event.defaultPrevented||typeof window.next?.router?.push!=='function')return;
         event.preventDefault();
         try { window.next.router.push(link.pathname); } catch { location.assign(link.href); }
+        document.dispatchEvent(new Event('axottle-directory-open'));
       });
       run.nav=nav;loader.append(nav);
     }catch{ /* The full native list supplies the authoritative error or result. */ }

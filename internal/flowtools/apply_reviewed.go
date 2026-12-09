@@ -103,9 +103,9 @@ func (p realityPlan) readinessError(code int) string {
 // without recompiling the Flow or repeating firewall changes.
 func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler, input localApplyInput, key planKey, run *preflightRun) {
 	fail := func(code int, msg string) { response(w, code, map[string]string{"message": msg}) }
-	p, targets, code := localPlan(r, read, key.flow, false)
+	p, targets, code := s.localPlan(r, read, key.flow, false)
 	if code == 422 && p.key() == key && p.firewallTimedOut() {
-		p, targets, code = localPlan(r, read, key.flow, false)
+		p, targets, code = s.localPlan(r, read, key.flow, false)
 	}
 	if code != 200 {
 		if code == 422 && p.Firewall.Status == "blocked" {
@@ -194,7 +194,7 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 		if bindRealityVersion(next, read, &p, check) != 200 || !check[0].Changed || check[0].Version != targets[0].Version {
 			return fmt.Errorf("Изменилась активная версия Flow или уже идёт применение.")
 		}
-		codes := bindRealityAgents(next, read, check)
+		codes := s.bindRealityAgents(next, read, check)
 		for i := range check {
 			if codes[i] != 200 || check[i].Agent != targets[i].Agent {
 				return fmt.Errorf("%s · не удалось подтвердить привязку агента.", targets[i].Target.SNI)

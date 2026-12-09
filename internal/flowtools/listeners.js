@@ -334,6 +334,9 @@ function watchNativeRequests(){
     const req=input instanceof Request?input:null,url=new URL(req?.url||input,location.href);
     const resource=url.origin===location.origin&&url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/(compile|compile-plan)$/);
     const method=(init?.method||req?.method||'GET').toUpperCase();
+    if(method==='GET' && url.origin===location.origin && url.pathname==='/api/v1/nodes' && /^\/new\/nodes\/?$/.test(location.pathname)){
+      queueMicrotask(mountNodeDirectory);
+    }
     const writing=resource?.[2]==='compile'&&method==='POST';
     if(resource&&(writing||resource[2]==='compile-plan'&&method==='GET')){
       const compileFlow=resource[1],workspace=project();

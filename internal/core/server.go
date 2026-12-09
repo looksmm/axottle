@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/netip"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/looksmm/axottle/internal/applyreceipt"
@@ -94,6 +96,7 @@ func New(cfg Config) (*Server, error) {
 			s.database.SetMaxOpenConns(4)
 			s.database.SetMaxIdleConns(1)
 			s.database.SetConnMaxIdleTime(2 * time.Minute)
+			s.localReality.Database = s.database
 			s.pointJSON = pointjson.New(s.database)
 			client.ApplyReceipt = applyreceipt.Store(s.database)
 		}
@@ -184,6 +187,11 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 	s.statusErr, s.statusDatabase = err, database
 	s.statusUntil = time.Now().Add(time.Second)
 	return err, database
+}
+
+func transientIdentityError(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF)
 }
 
 // Refuse ambiguous paths before a downstream router can canonicalize them.
@@ -360,6 +368,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	err, _ := s.compatible(r.Context())
 	apply := enginebridge.IsFlowApply(request)
+	if err != nil && flowtools.Document(request) && transientIdentityError(err) {
+		// A freshly restarted Engine may not have bound its Unix socket yet.
+		// Retry only the handshake. The page request has not been forwarded.
+		select {
+		case <-time.After(1100 * time.Millisecond):
+			err, _ = s.compatible(request.Context())
+		case <-request.Context().Done():
+			return
+		}
+		if transientIdentityError(err) {
+			w.Header().Set("Retry-After", "2")
+		}
+	}
 	if apply && errors.Is(err, context.DeadlineExceeded) {
 		// Only the read-only identity check is retried, before dispatch.
 		select {

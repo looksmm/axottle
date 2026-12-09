@@ -58,6 +58,9 @@ function panelReads(fetcher, page = document, now = Date.now) {
         page.addEventListener('visibilitychange', visible);
         ctl.signal.addEventListener('abort', wake, {once:true});
       }) : Promise.resolve();
+      const originList = url.pathname==='/api/v1/nodes' && /^\/new\/nodes\/?$/.test(location.pathname);
+      const leaveList = () => ctl.abort();
+      if(originList)page.addEventListener('axottle-directory-open',leaveList,{once:true});
       running.set(key, entry);
       entry.result = gate.then(() => {
         ctl.signal.throwIfAborted();
@@ -82,7 +85,10 @@ function panelReads(fetcher, page = document, now = Date.now) {
           }
         }
         return response;
-      }).finally(() => { if (running.get(key) === entry) running.delete(key); });
+      }).finally(() => {
+        if(originList)page.removeEventListener('axottle-directory-open',leaveList);
+        if (running.get(key) === entry) running.delete(key);
+      });
     }
     const entry = job;
     entry.count++;
