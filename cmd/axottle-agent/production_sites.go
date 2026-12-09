@@ -45,8 +45,9 @@ func siteDomain(s string) bool {
 }
 
 type siteBinding struct {
-	Slug   string `json:"slug"`
-	Domain string `json:"domain"`
+	AllowRemove bool   `json:"allow_remove,omitempty"`
+	Slug        string `json:"slug"`
+	Domain      string `json:"domain"`
 }
 type sitePolicy map[string]siteBinding
 
@@ -320,7 +321,7 @@ func (r siteRuntime) install(ctx context.Context, t productionTask, bindings sit
 	if e := bindings.validate(); e != nil {
 		return res, e
 	}
-	if bindings[a.Deployment] != (siteBinding{Slug: a.Slug, Domain: a.Domain}) {
+	if b, ok := bindings[a.Deployment]; !ok || b.Slug != a.Slug || b.Domain != a.Domain {
 		return res, errors.New("site deployment is not registered for this domain on the node")
 	}
 	index, ok := a.Files["index.html"]

@@ -111,7 +111,7 @@ func (r siteRuntime) vhost(a siteInstall, dir string) (filename, body string, cr
 	}
 	filename = filepath.Join(r.conf, "axottle-decoy-domain-"+strings.ReplaceAll(a.Domain, ".", "-")+".conf")
 	current := filepath.Join(dir, "current")
-	body = fmt.Sprintf("server {\n    listen 127.0.0.1:8080;\n    server_name %s;\n    root %s;\n    index index.html;\n    location / { try_files $uri $uri/ /index.html; }\n}\n", a.Domain, current)
+	body = fmt.Sprintf("server {\n    listen 127.0.0.1:8080;\n    server_name %s;\n    root %s;\n    index index.html;\n    location / { try_files $uri $uri/ /index.html =404; }\n}\n", a.Domain, current)
 	data, err := readBoundedRegularFile(filename, 256<<10)
 	if errors.Is(err, os.ErrNotExist) {
 		create = true
@@ -206,27 +206,44 @@ func (r siteRuntime) undo(ctx context.Context, dir, pending, conf string, tx sit
 	}
 	return os.Remove(pending)
 }
+func (r siteRuntime) lockSites() (*os.File, error) {
+	if e := ensureSiteDir(filepath.Dir(r.base), 0700); e != nil {
+		return nil, e
+	}
+	if e := ensureSiteDir(r.base, 0755); e != nil {
+		return nil, e
+	}
+	lock, err := os.Open(r.base)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, errors.New("another site change is in progress")
+	}
+	return lock, nil
+}
 func (r siteRuntime) publish(ctx context.Context, task string, a siteInstall, names []string, total int64) (installedSite, error) {
 	var zero installedSite
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if e := ensureSiteDir(filepath.Dir(r.base), 0700); e != nil {
-		return zero, e
-	}
-	dir := filepath.Join(r.base, a.Slug)
-	if e := ensureSiteDir(filepath.Join(dir, "versions"), 0755); e != nil {
-		return zero, e
-	}
-	lock, e := os.Open(r.base)
+	lock, e := r.lockSites()
 	if e != nil {
 		return zero, e
 	}
 	defer lock.Close()
-	if e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		return zero, errors.New("another site publication is in progress")
-	}
+	dir := filepath.Join(r.base, a.Slug)
 	records := filepath.Join(dir, ".source-receipts")
+	if e = ensureSiteDir(dir, 0755); e != nil {
+		return zero, e
+	}
 	if e = ensureSiteDir(records, 0700); e != nil {
+		return zero, e
+	}
+	if e = finishSiteRemoval(dir, records); e != nil {
+		return zero, e
+	}
+	if e = ensureSiteDir(filepath.Join(dir, "versions"), 0755); e != nil {
 		return zero, e
 	}
 	raw, _ := json.Marshal(a)

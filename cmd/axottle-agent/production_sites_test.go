@@ -167,3 +167,71 @@ func TestSiteWithLinuxNginx(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestRemoveSiteReplayAndRepublish(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(base, "conf")
+	if err = os.Mkdir(conf, 0750); err != nil {
+		t.Fatal(err)
+	}
+	no := func(context.Context) error { return nil }
+	r := siteRuntime{base: filepath.Join(base, "sites"), conf: conf, check: no, reload: no, probe: func(context.Context, string, string) error { return nil }, repair: func(context.Context, string) error { return nil }}
+	p := testSitePolicy()
+	a := sampleSite("v1", "first")
+	install := siteTask("id1", a)
+	if _, err = r.install(t.Context(), install, p); err != nil {
+		t.Fatal(err)
+	}
+	rem := productionTask{ID: "revoke", Kind: "decoy.remove", Payload: []byte(`{"slug":"fixture-site","deployment_id":"decoy_dep_fixture"}`)}
+	if _, err = r.remove(t.Context(), rem, p); err == nil {
+		t.Fatal("unapproved removal succeeded")
+	}
+	binding := p[a.Deployment]
+	binding.AllowRemove = true
+	p[a.Deployment] = binding
+	dir := filepath.Join(r.base, a.Slug)
+	records := filepath.Join(dir, ".source-receipts")
+	// Reconstruct the boundary after the atomic directory rename and before acknowledgements.
+	result := removedSite{Slug: a.Slug, Deployment: a.Deployment, Path: filepath.Join(dir, "current"), Removed: true}
+	op := removalIntent{Task: rem.ID, Version: a.Version, Result: result}
+	if err = persistServiceReceipt(records, filepath.Join(records, "pending-removal"), op); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(filepath.Join(dir, "versions"), filepath.Join(records, "detached-"+rem.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.remove(t.Context(), rem, p); err != nil || got != result {
+		t.Fatal(got, err)
+	}
+	if _, err = r.install(t.Context(), install, p); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := readOptionalLink(dir, "current"); v != "" || err != nil {
+		t.Fatal("stale install reactivated removed site", v, err)
+	}
+	a = sampleSite("v2", "second")
+	if _, err = r.install(t.Context(), siteTask("id2", a), p); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.remove(t.Context(), rem, p); err != nil || got != result {
+		t.Fatal(got, err)
+	}
+	if v, err := loadActive(dir, "current"); v != a.Version || err != nil {
+		t.Fatal("stale removal affected new release", v, err)
+	}
+	rem.ID = "again"
+	rem.Payload = []byte(`{"slug":"fixture-site"}`)
+	if got, err := r.remove(t.Context(), rem, p); err != nil || !got.Removed || got.Deployment != "" {
+		t.Fatal(got, err)
+	}
+	rem.ID = "absent"
+	if got, err := r.remove(t.Context(), rem, p); err != nil || got.Removed {
+		t.Fatal("already removed", got, err)
+	}
+	if _, err = os.Stat(filepath.Join(conf, "axottle-decoy-domain-site-example-org.conf")); err != nil {
+		t.Fatal("existing virtual host changed", err)
+	}
+}
