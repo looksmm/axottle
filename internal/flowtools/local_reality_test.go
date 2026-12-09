@@ -23,7 +23,7 @@ func TestLocalTargetRejectsUnrelatedFailures(t *testing.T) {
 		if err := json.Unmarshal([]byte(strings.ReplaceAll(realityFixture, c.from, c.to)), &p); err != nil {
 			t.Fatal(err)
 		}
-		_, ok := p.selectTarget()
+		_, ok := p.selections()
 		if ok != c.ok {
 			t.Fatal(c.from, ok)
 		}

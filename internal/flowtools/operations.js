@@ -482,7 +482,7 @@ function opsControls(){
   connectFleetUpdate();
   mountRealityDefaults();
   const flow=url.match(flowPath)?.[1];
-  if(flow){mountLocalReality(flow);mountTransitListeners(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow); }
+  if(flow){mountTransitListeners(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow); }
   const bell=document.querySelector('[role=dialog] button[title="Обновить уведомления"]')?.closest('[role=dialog]');
   if(bell){
     opsMount(bell,'notifications',box=>{box.style.maxHeight='48vh';box.style.overflowY='auto';opsIncidentPanel(box);});
