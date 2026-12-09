@@ -18,12 +18,30 @@ import (
 const receiptHeader = "X-Axottle-Apply-Receipt"
 
 type applyContextKey struct{}
+type verifiedLocalApplyKey struct{}
+
+// WithVerifiedLocalApply marks an apply request whose force_apply flag was set
+// internally by Core after verifying node-local REALITY targets, allowing
+// version-based receipt recovery if Engine closes the socket on write timeout.
+func WithVerifiedLocalApply(ctx context.Context) context.Context {
+	return context.WithValue(ctx, verifiedLocalApplyKey{}, true)
+}
+
+func isVerifiedLocalApply(ctx context.Context) bool {
+	v, _ := ctx.Value(verifiedLocalApplyKey{}).(bool)
+	return v
+}
 
 type flowState struct {
 	ID      string
 	Project string `json:"project_id"`
 	Active  string `json:"active_version_id"`
 	Draft   string `json:"draft_version_id"`
+	State   struct {
+		Applied struct {
+			Transition string `json:"transition"`
+		} `json:"applied"`
+	} `json:"state"`
 }
 
 type applyAttempt struct {
@@ -89,8 +107,12 @@ func ordinaryRevision(r *http.Request) string {
 			if json.Unmarshal(value, &revision) != nil {
 				return ""
 			}
-		case "enable_remnawave_serve_json_at_base_subscription", "force_recreate_remnawave_resources", "confirm_unresolved_dns", "force_apply":
+		case "enable_remnawave_serve_json_at_base_subscription", "force_recreate_remnawave_resources", "confirm_unresolved_dns":
 			if string(value) != "false" {
+				return ""
+			}
+		case "force_apply":
+			if string(value) != "false" && !(string(value) == "true" && isVerifiedLocalApply(r.Context())) {
 				return ""
 			}
 		default:
@@ -280,7 +302,10 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 	if a == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	// If Engine closed the Unix socket at its internal WriteTimeout (~120s)
+	// while still finishing the apply in the background, keep waiting while
+	// state.applied.transition reports "applying".
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 	r = readerRequest(r, ctx)
 	u, ok := a.readFlow(c, r)
@@ -288,14 +313,16 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 		log.Printf("flow apply receipt unavailable: editor=%s stage=flow-access", a.mode)
 		return false
 	}
-	for i := 0; i < 3; i++ {
+	idleChecks := 0
+	for {
 		out, err := c.ApplyReceipt(ctx, u.Project, a.flow, a.id, "")
 		if err != nil {
 			log.Printf("flow apply receipt unavailable: editor=%s stage=audit-read", a.mode)
 			return false
 		}
 		match := "request"
-		if out == nil && i == 2 {
+		stillApplying := u.State.Applied.Transition == "applying"
+		if out == nil && !stillApplying && idleChecks == 2 {
 			out = a.matchedVersion(c, r, u)
 			match = "version"
 		}
@@ -309,11 +336,25 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 			log.Printf("flow apply receipt: editor=%s match=%s version=%d outcome=%s", a.mode, match, out.Number, out.Status)
 			return true
 		}
-		if i < 2 {
-			select {
-			case <-time.After(250 * time.Millisecond):
-			case <-ctx.Done():
-				return false
+		if !stillApplying {
+			idleChecks++
+			if idleChecks >= 3 {
+				break
+			}
+		}
+		wait := 250 * time.Millisecond
+		if stillApplying {
+			wait = 1500 * time.Millisecond
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			log.Printf("flow apply receipt unavailable: editor=%s stage=timeout", a.mode)
+			return false
+		}
+		if stillApplying {
+			if fresh, freshOK := a.readFlow(c, r); freshOK {
+				u = fresh
 			}
 		}
 	}

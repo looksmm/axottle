@@ -165,3 +165,73 @@ func TestNativePartialResponseKeepsItsBody(t *testing.T) {
 		t.Fatal("native response or verified warning lost")
 	}
 }
+
+func TestRecoverApplyWaitsWhileEngineIsStillApplyingAndSupportsVerifiedForce(t *testing.T) {
+	socket := shortSocket(t)
+	l, err := ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appliedAt atomic.Value
+	var flowReads atomic.Int32
+	const body = `{"expected_compile_plan_id":"preview","expected_compile_revision":"revision","force_apply":true}`
+	engine := &http.Server{WriteTimeout: 25 * time.Millisecond, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/connection-units/f/apply":
+			time.Sleep(60 * time.Millisecond)
+			// Simulate Engine finishing commit AFTER WriteTimeout closed the socket.
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				appliedAt.Store(time.Now().UTC())
+			}()
+			fmt.Fprint(w, `{"status":"applied"}`)
+		case "/api/v1/connection-units/f":
+			n := flowReads.Add(1)
+			if n == 1 {
+				// Before apply starts.
+				fmt.Fprint(w, `{"id":"f","project_id":"p","draft_version_id":"draft","active_version_id":"v37","state":{"applied":{"transition":"idle"}}}`)
+				return
+			}
+			if appliedAt.Load() == nil {
+				// Still applying in Engine after socket EOF!
+				fmt.Fprint(w, `{"id":"f","project_id":"p","draft_version_id":"draft","active_version_id":"v37","state":{"applied":{"transition":"applying"}}}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"f","project_id":"p","draft_version_id":"draft","active_version_id":"v38","state":{"applied":{"transition":"idle"}}}`)
+		case "/api/v1/connection-units/f/versions/v38":
+			ts := appliedAt.Load().(time.Time)
+			fmt.Fprintf(w, `{"id":"v38","status":"applied","bundle_id":"f","compile_plan_id":"rebuilt","created_by":"admin","applied_at":"%s","normalized_model":{"source_draft_version_id":"draft","compile_revision":"revision"}}`, ts.Format(time.RFC3339Nano))
+		case "/api/v1/auth/me":
+			fmt.Fprint(w, `{"username":"admin"}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	})}
+	go engine.Serve(l)
+	defer engine.Close()
+	c, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ApplyReceipt = func(_ context.Context, project, flow, id, version string) (*applyreceipt.Result, error) {
+		if id != "" || version != "v38" || appliedAt.Load() == nil {
+			return nil, nil
+		}
+		return &applyreceipt.Result{Version: "v38", Number: 38, Plan: "rebuilt", Status: "applied"}, nil
+	}
+	in := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/f/apply", strings.NewReader(body))
+	in = in.WithContext(WithVerifiedLocalApply(in.Context()))
+	in.Header.Set("Origin", "https://panel.test")
+	in.Header.Set("Sec-Fetch-Site", "same-origin")
+	in.Header.Set("Cookie", "session=local")
+	in.Header.Set(receiptHeader, "2")
+	w := httptest.NewRecorder()
+	c.Proxy().ServeHTTP(w, in)
+	if w.Code != 200 {
+		t.Fatalf("expected 200 after waiting for Engine commit, got HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get(receiptHeader) != "verified" {
+		t.Fatal("missing verified receipt header")
+	}
+}

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/looksmm/axottle/internal/enginebridge"
 )
 
 // All dial parameters come from the current Engine plan. The browser only
@@ -793,7 +795,7 @@ func (s *LocalReality) dispatchChecked(w http.ResponseWriter, r *http.Request, a
 	s.mu.Unlock()
 	input.Force = true
 	payload, _ := json.Marshal(input)
-	next := r.Clone(r.Context())
+	next := r.Clone(enginebridge.WithVerifiedLocalApply(r.Context()))
 	next.Header.Del(LocalProofHeader)
 	next.Header.Del(cascadeReviewHeader)
 	next.Body = io.NopCloser(bytes.NewReader(payload))
