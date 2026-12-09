@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const source = readFileSync(join(__dirname, 'operations.js'), 'utf8');
 const sandbox = vm.createContext({
-  watchNativeRequests() {}, window: {addEventListener() {}}, document: {body: {}}, location: {pathname: '/login'},
+  mountNodeDirectory() {}, watchNativeRequests() {}, window: {addEventListener() {}}, document: {body: {}}, location: {pathname: '/login'},
   MutationObserver: class {observe() {}}, URLSearchParams
 });
 vm.runInContext(source, sandbox);

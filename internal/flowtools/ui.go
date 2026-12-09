@@ -41,6 +41,9 @@ var pointJSONScript []byte
 //go:embed reality_defaults.js
 var realityDefaultsScript []byte
 
+//go:embed node_directory.js
+var directoryScript []byte
+
 //go:embed node_polling.js
 var pollingScript []byte
 
@@ -56,7 +59,7 @@ var ChannelOnly string
 var scriptAsset = sync.OnceValues(func() ([]byte, string) {
 	body := bytes.Join([][]byte{
 		[]byte("const flowLinksEnabled = " + strconv.FormatBool(ChannelOnly != "true") + ";\n"),
-		[]byte("const nativeButtonTheme = "), buttontheme.JSON, []byte(";\n"), script, diagnosticsScript, ipv6Script, warpScript, regionScript, pollingScript, listenersScript, realityDefaultsScript, pointJSONScript, operationsScript,
+		[]byte("const nativeButtonTheme = "), buttontheme.JSON, []byte(";\n"), script, diagnosticsScript, ipv6Script, warpScript, regionScript, directoryScript, pollingScript, listenersScript, realityDefaultsScript, pointJSONScript, operationsScript,
 	}, nil)
 	return body, assetETag(body)
 })

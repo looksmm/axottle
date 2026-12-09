@@ -289,6 +289,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
+		if r.URL.Path == "/api/v1/flow-tools/node-directory" {
+			flowtools.NodeDirectory(w, request, s.engine.ReadJSON, s.database)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/apply-outcome/") {
 			flowtools.ApplyOutcome(w, request, s.engine.ReadJSON, s.engine.ApplyReceipt)
 			return

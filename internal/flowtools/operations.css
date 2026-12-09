@@ -108,3 +108,12 @@ button[data-flow-pending]::before,.axo-bridge-switch[aria-busy=true]::after {
 
 /* A native rerender can replace the local-stage children of this status cell. */
 [data-axo-site-published] > :not([data-axo-site-status]) { display:none !important; }
+
+main > :has(> .axo-node-directory) { font-size: 0; }
+.axo-node-directory { color: var(--axo-text); font-size: .875rem; }
+.axo-node-directory h1 { font-size: 1.5rem; font-weight: 600; }
+.axo-node-directory p { margin: .25rem 0 1rem; color: var(--axo-text-muted); }
+.axo-node-directory ul { list-style: none; padding: 0; margin: 0; border: 1px solid var(--axo-border); border-radius: .75rem; background: var(--axo-surface); overflow: hidden; }
+.axo-node-directory li + li { border-top: 1px solid var(--axo-border); }
+.axo-node-directory a { display: block; padding: .5rem 1rem; color: inherit; }
+.axo-node-directory a:hover, .axo-node-directory a:focus-visible { background: var(--axo-surface-2); }
