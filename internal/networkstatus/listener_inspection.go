@@ -15,13 +15,20 @@ type listenerTarget struct {
 	Protocol string `json:"protocol"`
 }
 type listenerSocket struct {
-	Local    string `json:"local_addr"`
-	Protocol string `json:"proto"`
-	State    string `json:"state"`
+	Inode    string          `json:"inode,omitempty"`
+	Owners   []listenerOwner `json:"owners,omitempty"`
+	Local    string          `json:"local_addr"`
+	Protocol string          `json:"proto"`
+	State    string          `json:"state"`
 }
 type listenerOwner struct {
-	Process string `json:"process"`
-	PID     int    `json:"pid"`
+	Executable  string `json:"exe,omitempty"`
+	StartTicks  uint64 `json:"start_ticks,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Cgroup      string `json:"cgroup,omitempty"`
+	SocketInode string `json:"socket_inode,omitempty"`
+	Process     string `json:"process"`
+	PID         int    `json:"pid"`
 }
 type inspectedListener struct {
 	listenerTarget
@@ -85,16 +92,19 @@ func inspectNativeListeners(ctx context.Context, payload json.RawMessage, run ru
 			if s.Protocol == "udp" {
 				state = "UNCONN"
 			}
-			item.Sockets = append(item.Sockets, listenerSocket{Local: addr, Protocol: s.Protocol, State: state})
+			sock := listenerSocket{Inode: s.inode, Local: addr, Protocol: s.Protocol, State: state}
 			if s.MoreOwners {
 				return listenerReport{}, errors.New("listener owner list was truncated")
 			}
 			for _, o := range s.Owners {
-				owner := listenerOwner{Process: o.Name, PID: o.PID}
+				owner := listenerOwner{SocketInode: s.inode, Process: o.Name, PID: o.PID}
+				owner.readIdentity("/proc", s.descriptors[o.PID])
+				sock.Owners = append(sock.Owners, owner)
 				if !slices.Contains(item.Owners, owner) {
 					item.Owners = append(item.Owners, owner)
 				}
 			}
+			item.Sockets = append(item.Sockets, sock)
 		}
 		item.Free = boolRef(len(item.Sockets) == 0)
 		item.OwnerCount = len(item.Owners)

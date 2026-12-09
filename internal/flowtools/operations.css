@@ -105,3 +105,6 @@ button[data-flow-pending]::before,.axo-bridge-switch[aria-busy=true]::after {
   button[data-flow-pending]::before,.axo-bridge-switch[aria-busy=true]::after { animation:none; }
   .axo-bridge-switch span { transition:none; }
 }
+
+/* A native rerender can replace the local-stage children of this status cell. */
+[data-axo-site-published] > :not([data-axo-site-status]) { display:none !important; }

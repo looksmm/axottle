@@ -36,6 +36,41 @@ function ownersKey(t) {
   const owners=(t.owners||[]).map(o=>[o.process,o.pid,o.container].join('/')).sort();
   return JSON.stringify([owners,(t.sockets||[]).map(socketIP).sort()]);
 }
+// Only a socket-specific observation identifies the owner of the selected bind.
+function boundSocket(row,t){
+  const addr=portIP(row.listen),matches=(t.sockets||[]).filter(s=>socketIP(s)===addr);
+  if(matches.length!==1)return null;
+  const s=matches[0];
+  const owners=s.owners?.length?s.owners:(s.inode?(t.owners||[]).filter(o=>o.socket_inode===s.inode):[]);
+  return {owners,inode:s.inode};
+}
+async function offerSocketRepair(card,row,live){
+  const path='flow-tools/agent-policy/'+encodeURIComponent(row.node);
+  const p=await opsGet(path);live();
+  const standard=p.runtime_version==='v1.3.23';
+  const build=p.package?.version;
+  const target=standard?build:p.source_available;
+  const current=standard?p.installed_manager:p.runtime_version;
+  if(!target||!current||!p.agent||!standard&&!current.startsWith('looksmm-'))return;
+  if(current===target){opsText(card,'Установлена текущая версия. Повторите проверку, когда диагностика ноды будет доступна.');return;}
+  if(p.manager_target===target||p.source_target===target){opsText(card,'Обновление уже в очереди этой ноды.');return;}
+  opsButton(opsActions(card),'Исправить учёт порта на '+row.name,async b=>{
+    live();const now=await opsGet(path);live();
+    if(now.agent!==p.agent||now.runtime_version!==p.runtime_version||now.installed_manager!==p.installed_manager)throw Error('Агент изменился. Повторите проверку.');
+    const body=standard?{agent:p.agent,manager_target:target,installed_manager:current}:{agent:p.agent,source_target:target};
+    const ack=await opsWrite(path,'PUT',body);live();
+    if(ack.manager_target!==target&&ack.source_target!==target&&ack.installed_manager!==target&&ack.runtime_version!==target)throw Error('Панель не подтвердила заказ обновления.');
+    b.remove();opsText(card,'Обновление заказано для '+row.name+'. После отчёта ноды нажмите «Проверить порты каскада».');
+  });
+}
+function conflictLocation(doc){
+  for(const entry of [doc?.error,doc,...(Array.isArray(doc?.issues)?doc.issues:[])]){
+    if(entry?.code!=='flow.listener_port_conflict')continue;
+    const p=entry.params||entry.details?.params||{};
+    if(typeof p.node_id==='string'&&typeof p.listen_address==='string'&&Number.isInteger(p.port))
+      return {id:entry.block_id||entry.block,node:p.node_id,port:p.port,listen:p.listen_address};
+  }
+}
 function portMismatch(row,t,errorText) {
   if(t.free)return false;
   const reported=errorText.includes('flow.listener_port_conflict')&&errorText.includes(row.id)&&errorText.includes(row.node);
@@ -43,7 +78,7 @@ function portMismatch(row,t,errorText) {
   const addresses=(t.sockets||[]).map(socketIP);
   const wildcard=addr=>addr==='*'||addr===(target.includes(':')?'::':'0.0.0.0');
   const oldBind=specific&&addresses.some(wildcard);
-  const other=(t.owners||[]).some(o=>o.process&&!['rw-core','xray'].includes(o.process));
+  const other=boundSocket(row,t)?.owners.some(o=>o.process&&!['rw-core','xray'].includes(o.process));
   return reported || oldBind || (other&&addresses.some(a=>a===target||wildcard(a)));
 }
 function sameListener(a,b) {
@@ -260,6 +295,9 @@ function watchNativeRequests(){
           opsSchedule();
         }
       }
+      if(!response.ok&&response.status!==503){
+        try{attempt.conflict=conflictLocation(await response.clone().json());}catch{}
+      }
       attempt.notForwarded=response.status===503 && response.headers.get('X-Axottle-Apply-State')==='not-forwarded';
       return response;
     });
@@ -456,7 +494,21 @@ function mountTransitListeners(flow) {
         }
         return;
       }
-      const implicated=rows.find(r=>errorText.includes(r.id)&&errorText.includes(r.node));
+      const recent=submittedApply?.dialog===dialog&&submittedApply.workspace===project()&&submittedApply.flow===flow&&submittedApply.id===p.id?submittedApply.conflict:null;
+      const detail=[...dialog.querySelectorAll('details')].find(d=>d.textContent.includes('flow.listener_port_conflict'))?.textContent||'';
+      let implicated=recent?rows.find(r=>r.node===recent.node&&r.port===recent.port&&portIP(r.listen)===portIP(recent.listen)&&(!recent.id||recent.id===r.id)):
+        rows.find(r=>detail.includes(r.id)&&detail.includes(r.node));
+      if(!implicated && (dialog.innerText.includes('Порт уже используется')||detail)){
+        try{
+          const audit=await opsGet('audit-log?limit=80');valid();
+          const events=(Array.isArray(audit)?audit:audit.events||audit.entries||audit.items||[]).filter(e=>e.resource_id===flow&&e.resource_type==='connection_unit'&&e.action==='connection_units.apply');
+          const last=events.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at))[0],m=last?.metadata;
+          if(last?.status==='failed'&&m?.issue_code==='flow.listener_port_conflict'&&m.project_id===project()){
+            implicated=rows.find(r=>r.node===m.node_id&&r.id===m.block_id&&r.port===m.port&&portIP(r.listen)===portIP(m.listen_address));
+            if(implicated)opsText(out,'Последняя ошибка применения · '+opsDate(last.created_at)+' · '+implicated.name+'. Проверяем текущее состояние.');
+          }
+        }catch{valid();}
+      }
       if(!rows.length){opsText(out,'В плане нет назначенных нодам транзитных TCP-входов.');return;}
       async function display(row){
         valid();
@@ -465,14 +517,18 @@ function mountTransitListeners(flow) {
         const stillHere=()=>{valid();if(!card.isConnected)throw Error('Выбор ноды изменился.');};
         try{
           const socket=await inspectTCP(row.node,row.port,stillHere);stillHere();
-          const owners=(socket.owners||[]).map(o=>(o.process||'процесс')+(o.pid?' (PID '+o.pid+')':'')).join(', ');
+          const binding=boundSocket(row,socket);
+          const owners=(binding?.owners||[]).map(o=>(o.process||'процесс')+(o.pid?' (PID '+o.pid+')':'')).join(', ');
           const addrs=[...new Set((socket.sockets||[]).map(socketIP).filter(Boolean))].join(', ');
-          status.textContent=row.name+' · TCP/'+row.port+(socket.free?' свободен.':' · '+(owners||'владелец неизвестен')+(addrs?' · слушает '+addrs:'')+'.')+' В плане — '+row.listen+'.';
+          status.textContent=row.name+' · '+row.listen+' · TCP/'+row.port+' · '+(socket.free?'порт свободен':binding?(owners||'агент не указал владельца этого сокета'):'точная привязка отсутствует')+'.';
           const plannedBlock=p.resolved_graph_snapshot.blocks.find(b=>b.id===row.id);
           const port=configuredTransitPort(plannedBlock?.data,row.port);
           if(port===row.port){
-            if(portMismatch(row,socket,errorText)){
-              const ownName=(socket.owners||[]).some(o=>['rw-core','xray'].includes(o.process));
+            if(binding&&!binding.owners.length){
+              opsText(card,'Порт занят на этом адресе. В отчёте агента нет связи между сокетом и PID. Для проверки нужен агент с учётом владельца каждого сокета.');
+              await offerSocketRepair(card,row,stillHere);
+            }else if(portMismatch(row,socket,detail)||row===implicated&&!socket.free){
+              const ownName=(binding?.owners||[]).some(o=>['rw-core','xray'].includes(o.process));
               opsText(card,ownName?'Штатный TCP/'+port+' сохранён. Агент видит работающий вход. Сверьте его адрес и зафиксированную версию Flow перед перепривязкой.':'Штатный TCP/'+port+' занят. Владельца можно проверить в службах ноды.');
               opsLink(opsActions(card),'Владелец порта','/new/nodes/'+encodeURIComponent(row.node));
               const unitState=await opsGet(unit);stillHere();
@@ -524,7 +580,7 @@ function mountTransitListeners(flow) {
       }
       if(implicated){await display(implicated);return;}
       if(rows.length<=4){for(const row of rows)await display(row);return;}
-      const choose=picker(out,'Нода',rows.map((r,i)=>[String(i),r.name+' · TCP/'+r.port]));
+      const choose=picker(out,'Нода',rows.map((r,i)=>[String(i),r.name+' · '+r.listen+' · TCP/'+r.port]));
       const initial=Array.from(out.children);
       choose.onchange=async()=>{if(saving||stale)return;for(const child of [...out.children])if(!initial.includes(child))child.remove();await display(rows[Number(choose.value)]);};
       await display(rows[Number(choose.value)]);

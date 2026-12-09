@@ -5,7 +5,7 @@ let localReviewedPlan;
 // endpoint resolves ownership and verifies the revision before queuing work.
 function localPreviewIssues(plan){
   const issues=plan.issues;
-  if(plan.status!=='failed'||plan.dns_preflight?.status!=='ready'||plan.firewall_preflight?.status!=='ready'||
+  if(plan.status!=='failed'||plan.dns_preflight?.status!=='ready'||!['ready','changes_required'].includes(plan.firewall_preflight?.status)||
      plan.reality_preflight?.status!=='blocked'||!Array.isArray(issues)||!issues.length||issues.length>32)return [];
   const targets=[];
   for(const issue of issues){
@@ -46,7 +46,9 @@ function watchLocalCompile(input,init,fetcher){
       try{
         const p=await response.clone().json();
         if(p.project_id===ticket.workspace&&p.bundle_id===flow&&p.id&&p.revision){
-          ticket.id=p.id;ticket.revision=p.revision;ticket.targets=localPreviewIssues(p);
+          ticket.id=p.id;ticket.revision=p.revision;ticket.targets=localPreviewIssues(p);ticket.firewall=p.firewall_preflight?.status;
+          ticket.pendingRules=ticket.firewall==='changes_required'?transitListeners(p).filter(row=>row.rules.some(rule=>rule.status==='will_open')&&row.listen.includes(':')&&row.listen!=='::1'):[];
+          ticket.reasons=(p.reality_preflight?.targets||[]).filter(t=>t.status!=='ready').map(t=>({status:t.status,target:t.target,name:t.server_name,blocks:t.block_ids||[]}));
         }
       }catch{}
     }
@@ -150,6 +152,11 @@ async function presentLocalReview(review,dialog,job,valid){
     }
   },Math.max(0,proof.until-performance.now()));
 }
+function panelProbeReason(target){
+  if(target.status==='tcp_failed'&&/^(?:127\.0\.0\.1|\[::1\]):/.test(target.target))
+    return 'Панель проверила свой '+target.target+'. Для этой цели нужен замер с ноды. До проверки TLS соединение не дошло.';
+  return ({tcp_failed:'Панель не установила TCP-соединение с целью.',tls_failed:'Не удалось согласовать TLS с выбранным отпечатком.',h2_unsupported:'Цель не согласовала HTTP/2.',tls_version:'Цель не согласовала TLS 1.3.',record_size:'Размер TLS-записи превысил допустимый.'})[target.status]||'Проверка цели завершилась со статусом '+target.status+'.';
+}
 function mountLocalReality(flow){
   const dialog=[...document.querySelectorAll('[role=dialog]')].find(d=>d.innerText.includes('План изменений'));
   if(!dialog)return;
@@ -166,7 +173,20 @@ function mountLocalReality(flow){
     },true);
     return;
   }
-  const details=[...dialog.querySelectorAll('details')].find(d=>d.textContent.includes('flow.reality_target_preflight_failed')&&/\[::1\]|127\.0\.0\.1/.test(d.textContent));
+  const panels=[...dialog.querySelectorAll('details')];
+  for(const entry of panels){
+    if(!entry.textContent.includes('flow.reality_target_preflight_failed'))continue;
+    const target=review?.reasons?.find(t=>t.blocks.some(id=>entry.textContent.includes(id))&&entry.textContent.includes(t.target));
+    const host=entry.closest('li')||entry.parentElement;
+    if(target&&host)opsMount(host,'realityreason:'+review.id+':'+target.name,box=>{
+      box.className=diagText;box.textContent=target.name+' · '+panelProbeReason(target);
+      if(!review.targets?.includes(target.target)){
+        const opener=previewCommand(dialog);
+        if(opener)opsButton(opsActions(box),'Повторить проверку',()=>opener.click());
+      }
+    });
+  }
+  const details=panels.find(d=>d.textContent.includes('flow.reality_target_preflight_failed')&&/\[::1\]|127\.0\.0\.1/.test(d.textContent));
   if(details && review?.restore?.dialog===dialog){
     const saved=review.restore;delete review.restore;restoreReviewOptions(saved);
   }
@@ -177,7 +197,7 @@ function mountLocalReality(flow){
     const workspace=project(),valid=()=>localReviewedPlan===review&&box.isConnected&&dialog.isConnected&&project()===workspace&&location.pathname.match(flowPath)?.[1]===flow;
     const prefix=encodeURIComponent(flow)+'/';
     const status=element('span','',diagText);status.setAttribute('role','status');
-    const btn=element('button','Исправить',diagStyle);btn.type='button';
+    const btn=element('button','Исправить и проверить',diagStyle);btn.type='button';
     box.className='flex flex-wrap items-center gap-2';box.append(btn,status);
     btn.onclick=async()=>{
       if(btn.disabled||!valid())return;btn.disabled=true;
@@ -196,11 +216,24 @@ function mountLocalReality(flow){
           if(!Array.isArray(jobs)||jobs.map(j=>j.id).join(',')!==group)throw Error('Панель не подтвердила состав проверки.');
         }
         if(!valid())return;
-        const failed=jobs.find(j=>!['ready','planned_ready'].includes(j.state));
-        if(failed)throw Error(failed.name+' · '+(localRealityMessages[failed.state]||'Агент не подтвердил проверку.'));
+        const failed=jobs.filter(j=>!['ready','planned_ready'].includes(j.state));
+        if(failed.length)throw Error(jobs.map(j=>j.name+' · '+({ready:'TLS проверен',planned_ready:'цель проверена, порт свободен'}[j.state]||localRealityMessages[j.state]||'Агент не подтвердил проверку.')).join(' / '));
         const prepared=jobs.filter(j=>j.state==='planned_ready').map(j=>j.name);
         const verified={prepared,id:jobs.map(j=>j.id).join(','),name:jobs.map(j=>j.name).join(', ')};
         status.textContent='Проверено с нод: '+verified.name+'.';
+        if(review.firewall==='changes_required'){
+          status.textContent+=' Для продолжения подтвердите адресные правила сетевого экрана и пересоберите план.';
+          const actions=element('div','','grid gap-2');box.querySelector('[data-axo-pending-rules]')?.remove();
+          actions.dataset.axoPendingRules='';box.append(actions);
+          const fresh=()=>opsGet('connection-units/'+encodeURIComponent(flow)+'/compile-plan');
+          for(const row of review.pendingRules){
+            const card=element('div','','grid gap-1');actions.append(card);
+            opsText(card,row.rules[0].source_name+' → '+row.name+' · TCP/'+row.port);
+            await portFirewall(card,row,{revision:review.revision},fresh,()=>{if(!valid())throw Error('План изменился.');});
+          }
+          opsButton(opsActions(actions),'Пересобрать план',()=>previewCommand(dialog)?.click());
+          return;
+        }
         if(!jobs.every(j=>j.changes===true)){btn.hidden=true;return;}
         await presentLocalReview(review,dialog,verified,valid);
       }catch(e){if(valid())status.textContent=e.message;}

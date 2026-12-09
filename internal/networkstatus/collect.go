@@ -61,14 +61,16 @@ func command(ctx context.Context, program string, args ...string) ([]byte, Statu
 	return out.buf.Bytes(), OK
 }
 
-var ownerPattern = regexp.MustCompile(`\("([^"\\]+)",pid=([0-9]+),`)
+var ownerPattern = regexp.MustCompile(`\("([^"\\]+)",pid=([0-9]+),(?:fd=([0-9]+))?`)
+
+var socketInode = regexp.MustCompile(`(?:^|\s)ino:([1-9][0-9]{0,19})(?:\s|$)`)
 
 func sockets(ctx context.Context, run runner, ipv6 bool, filter ...string) Family {
 	family, wild := "-4", "0.0.0.0"
 	if ipv6 {
 		family, wild = "-6", "::"
 	}
-	args := append([]string{"-H", "-n", "-l", "-t", "-u", "-p", family}, filter...)
+	args := append([]string{"-H", "-n", "-l", "-t", "-u", "-peO", family}, filter...)
 	data, st := run(ctx, "ss", args...)
 	f := Family{Status: st, Sockets: []Socket{}}
 	if st != OK {
@@ -99,11 +101,20 @@ func sockets(ctx context.Context, run runner, ipv6 bool, filter ...string) Famil
 			break
 		}
 		s := Socket{Protocol: fields[0], Address: ip.String(), Interface: iface, Port: uint16(n)}
+		if inode := socketInode.FindStringSubmatch(line); len(inode) == 2 {
+			s.inode = inode[1]
+		}
 		for _, m := range ownerPattern.FindAllStringSubmatch(line, -1) {
 			pid, err := strconv.Atoi(m[2])
 			if err != nil || pid <= 0 || !processName.MatchString(m[1]) {
 				s.MoreOwners = true
 				continue
+			}
+			if s.inode != "" {
+				if s.descriptors == nil {
+					s.descriptors = make(map[int]string)
+				}
+				s.descriptors[pid] = m[3]
 			}
 			owner := Owner{m[1], pid}
 			if slices.Contains(s.Owners, owner) {

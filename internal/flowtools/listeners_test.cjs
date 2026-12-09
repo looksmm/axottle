@@ -89,3 +89,14 @@ test('Engine may recompile the submitted draft before committing its active vers
   assert.equal(classify(a,{...u,active_version_id:'v37'}),'pending');
   assert.equal(classify(a,u,{...v,status:'failed'}),'pending');
 });
+
+test('two sockets on one port retain separate ownership, including incomplete legacy evidence',()=>{
+  let t={free:false,owners:[{process:'nginx',pid:18,socket_inode:'52'}],sockets:[
+    {local_addr:'[::1]:2053',inode:'52'},
+    {local_addr:'['+row.listen+']:2053',inode:'53'}]};
+  assert.equal(lib.boundSocket(row,t).owners.length,0);
+  assert.equal(lib.portMismatch(row,t,''),false);
+  t.sockets[1].owners=[{process:'nginx',pid:18,socket_inode:'53'}];
+  assert.equal(lib.portMismatch(row,t,''),true);
+  assert.equal(lib.conflictLocation({error:{code:'flow.listener_port_conflict',block_id:row.id,params:{node_id:row.node,listen_address:row.listen,port:2053}}}).node,row.node);
+});

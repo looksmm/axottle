@@ -77,7 +77,7 @@ var localName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z
 
 func (p *realityPlan) selectTarget() (localSelection, bool) {
 	var s localSelection
-	if p.Status != "failed" || p.DNS.Status != "ready" || p.Firewall.Status != "ready" || p.Reality.Status != "blocked" || len(p.Issues) != 1 {
+	if p.Status != "failed" || p.DNS.Status != "ready" || (p.Firewall.Status != "ready" && p.Firewall.Status != "changes_required") || p.Reality.Status != "blocked" || len(p.Issues) != 1 {
 		return s, false
 	}
 	i := p.Issues[0]
@@ -501,7 +501,7 @@ func (j *localJob) matches(p realityPlan, t localSelection) bool {
 
 // A review or apply requires a fresh proof for every failing block.
 func (s *LocalReality) proofs(ids string, p realityPlan, targets []localSelection) ([]localJob, bool) {
-	if len(ids) > 32*33 {
+	if p.Firewall.Status != "ready" || len(ids) > 32*33 {
 		return nil, false
 	}
 	parts := strings.Split(ids, ",")

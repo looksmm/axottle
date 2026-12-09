@@ -94,3 +94,10 @@ test('TCP checks use both forms of assignment and check a shared node/port only 
   assert.deepEqual(Array.from(result.targets[1].binds),['::1']);
   assert.deepEqual(Array.from(result.unresolved),['PL · не задан TCP-порт в графе']);
 });
+
+test('a verified family and an unreachable panel route have distinct installation and network status',()=>{
+  const lib=load(),checks=[{address:'2001:db8::1',state:'panel_no_route'},{address:'192.0.2.1',state:'verified'}];
+  assert.match(lib.siteMessage({state:'verification_limited',checks}),/Сайт установлен.*IPv4 проверен.*нет маршрута.*IPv6/);
+  checks[0].state='different_content';
+  assert.doesNotMatch(lib.siteMessage({state:'external_check_failed',checks}),/Сайт установлен/);
+});

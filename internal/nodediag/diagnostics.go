@@ -17,9 +17,12 @@ type owner struct {
 	Process   string `json:"process"`
 	PID       int    `json:"pid"`
 	Container string `json:"container,omitempty"`
+	Inode     string `json:"socket_inode,omitempty"`
 }
 type socket struct {
-	Address string `json:"local_addr"`
+	Inode   string  `json:"inode,omitempty"`
+	Owners  []owner `json:"owners,omitempty"`
+	Address string  `json:"local_addr"`
 }
 type target struct {
 	Port      int      `json:"port"`
@@ -104,6 +107,20 @@ func Project(res *http.Response) error {
 		} else if t.Kind != "listener.inspect" || !matchesRequest(res.Request, t) {
 			res.StatusCode = http.StatusNotFound
 		} else {
+			for i := range t.Result.Targets {
+				item := &t.Result.Targets[i]
+				for n := range item.Sockets {
+					sock := &item.Sockets[n]
+					if sock.Inode == "" || len(sock.Owners) > 0 {
+						continue
+					}
+					for _, o := range item.Owners {
+						if o.PID > 0 && o.Inode == sock.Inode {
+							sock.Owners = append(sock.Owners, o)
+						}
+					}
+				}
+			}
 			out, _ = json.Marshal(t)
 		}
 	} else if res.StatusCode < 400 {

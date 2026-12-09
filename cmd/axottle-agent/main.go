@@ -179,6 +179,9 @@ func run(ctx context.Context, args []string) error {
 	if len(args) == 1 && (args[0] == "check-native-queue" || args[0] == "serve-native-canary") {
 		return checkNativeQueue(ctx, os.Stdin, args[0] == "serve-native-canary")
 	}
+	if len(args) == 1 && args[0] == "serve-listener-inspection" {
+		return runListenerWorker(ctx)
+	}
 	if len(args) == 1 && args[0] == "inspect-production-task" {
 		return replayProductionTask(ctx, os.Stdin, os.Stdout)
 	}

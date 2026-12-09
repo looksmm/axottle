@@ -191,3 +191,29 @@ func TestGroupChecksAtomicAndIdempotent(t *testing.T) {
 		t.Fatal("partially queued conflicting group")
 	}
 }
+
+func TestPendingFirewallAllowsLocalDiagnosisOnly(t *testing.T) {
+	var p realityPlan
+	if err := json.Unmarshal([]byte(realityFixture), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Firewall.Status = "changes_required"
+	ts, ok := p.selections()
+	if !ok || len(ts) != 1 {
+		t.Fatal("diagnosis hidden by unrelated firewall preflight")
+	}
+	s := LocalReality{jobs: make(map[string]*localJob)}
+	ts[0].Changed = true
+	j, c := s.queueChecks(p, ts, time.Now())
+	if c != 202 {
+		t.Fatal(c)
+	}
+	j[0].State = "ready"
+	if _, ok := s.proofs(j[0].ID, p, ts); ok {
+		t.Fatal("firewall requirement lost during review")
+	}
+	p.Firewall.Status = "ready"
+	if _, ok := s.proofs(j[0].ID, p, ts); !ok {
+		t.Fatal("ready plan blocked")
+	}
+}

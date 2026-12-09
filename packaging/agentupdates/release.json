@@ -1,6 +1,6 @@
 {
-  "version": "2026.12.12",
-  "tag": "flow-30",
-  "release_date": "2026-12-08",
+  "version": "2026.12.13",
+  "tag": "flow-42",
+  "release_date": "2026-12-09",
   "runtime": "v1.3.23"
 }
