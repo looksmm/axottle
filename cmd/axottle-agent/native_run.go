@@ -94,13 +94,16 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 		return s, p, errors.New("local policy does not match this native enrollment")
 	}
 	p.agentID = s.AgentID
-	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0) {
+	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0 || len(p.SystemdActions) > 0 || p.Geo != nil) {
 		return s, p, errors.New("Remnawave registration requires a database policy scoped to this connection")
 	}
 	if e = p.WarpControl.validate(); e != nil {
 		return s, p, e
 	}
 	if e = p.Remnawave.Validate(); e != nil {
+		return s, p, e
+	}
+	if e = p.Geo.validate(); e != nil {
 		return s, p, e
 	}
 	return s, p, p.validateRestarts()
@@ -157,7 +160,7 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 		return e
 	}
 	c := &http.Client{Timeout: 32 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token) }, time.Second); e != nil {
+	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token, p.nativePolicy) }, time.Second); e != nil {
 		return e
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -175,7 +178,7 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if e := nativeHeartbeat(ctx, c, origin, s.Token); e != nil && ctx.Err() == nil {
+				if e := nativeHeartbeat(ctx, c, origin, s.Token, p.nativePolicy); e != nil && ctx.Err() == nil {
 					log.Print("native agent: heartbeat unavailable")
 				}
 			}

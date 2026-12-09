@@ -22,11 +22,14 @@ var restartTargets = []string{"nginx.service", "caddy.service", "warp-svc.servic
 var systemdInvocation = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (p nativePolicy) validateRestarts() error {
-	if len(p.RestartServices) == 0 && p.ReceiptDir == "" {
+	if len(p.RestartServices) == 0 && len(p.SystemdActions) == 0 && p.ReceiptDir == "" {
 		return nil
 	}
-	if len(p.RestartServices) == 0 || len(p.RestartServices) > len(restartTargets) || !filepath.IsAbs(p.ReceiptDir) {
+	if (len(p.RestartServices) == 0 && len(p.SystemdActions) == 0) || len(p.RestartServices) > len(restartTargets) || !filepath.IsAbs(p.ReceiptDir) {
 		return errors.New("invalid restart registration")
+	}
+	if err := validateActionPolicy(p.SystemdActions); err != nil {
+		return err
 	}
 	info, e := os.Lstat(p.ReceiptDir)
 	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
@@ -93,7 +96,7 @@ func issueRestart(ctx context.Context, s string) error {
 	cmd.WaitDelay = time.Second
 	return cmd.Run()
 }
-func persistRestart(dir, path string, record restartRecord) error {
+func persistServiceReceipt(dir, path string, record any) error {
 	f, e := os.CreateTemp(dir, ".restart-")
 	if e != nil {
 		return e
@@ -141,14 +144,11 @@ func restartNativeService(ctx context.Context, p nativePolicy, t productionTask,
 	}
 	// A receipt directory belongs to just one registration. Serialize service
 	// transitions across workers and retain acknowledgements across process exit.
-	lock, e := os.OpenFile(filepath.Join(p.ReceiptDir, "restart.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	lock, e := lockServiceChanges(p.ReceiptDir)
 	if e != nil {
 		return restartOutcome{}, e
 	}
 	defer lock.Close()
-	if e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		return restartOutcome{}, errors.New("another service transition is in progress")
-	}
 	path := filepath.Join(p.ReceiptDir, "task-"+t.ID+".json")
 	data, e := os.ReadFile(path)
 	record := restartRecord{Service: args.Service}
@@ -169,7 +169,7 @@ func restartNativeService(ctx context.Context, p nativePolicy, t productionTask,
 	}
 	if !existing {
 		record.Before = current.ID
-		if e = persistRestart(p.ReceiptDir, path, record); e != nil {
+		if e = persistServiceReceipt(p.ReceiptDir, path, record); e != nil {
 			return restartOutcome{}, e
 		}
 		// A timed-out restart may still finish. Reconcile against the supervisor
@@ -182,7 +182,7 @@ func restartNativeService(ctx context.Context, p nativePolicy, t productionTask,
 		current, e = inspect(until, args.Service)
 		if e == nil && current.Active && current.ID != "" && current.ID != record.Before {
 			record.After = current.ID
-			if e = persistRestart(p.ReceiptDir, path, record); e != nil {
+			if e = persistServiceReceipt(p.ReceiptDir, path, record); e != nil {
 				return restartOutcome{}, e
 			}
 			return restartOutcome{Service: args.Service}, nil
@@ -193,4 +193,17 @@ func restartNativeService(ctx context.Context, p nativePolicy, t productionTask,
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+func lockServiceChanges(dir string) (*os.File, error) {
+	lock, e := os.OpenFile(filepath.Join(dir, "restart.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if e != nil {
+		return nil, e
+	}
+
+	if e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+		lock.Close()
+		return nil, errors.New("another service transition is in progress")
+	}
+	return lock, nil
 }

@@ -77,6 +77,28 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
+	case "fail2ban.status":
+		var args struct {
+			Reason string `json:"reason"`
+		}
+		if err = strictTask(t.Payload, &args); err == nil {
+			result.Result, err = networkstatus.InspectFail2Ban(ctx)
+		}
+	case "geo.sync", "geo.verify":
+		result.Result, err = nativeGeo(ctx, t, policy.Geo, geoHTTPClient())
+	case "qos.status":
+		var args struct {
+			Reason string `json:"reason"`
+		}
+		if err = strictTask(t.Payload, &args); err == nil {
+			result.Result, err = networkstatus.InspectNativeQoS(ctx)
+		}
+	case "haproxy.status":
+		result.Result, err = inspectHAProxy(ctx, t.Payload)
+	case "systemd.inspect":
+		result.Result, err = inspectSystemd(ctx, t.Payload, policy)
+	case "systemd.action":
+		result.Result, err = changeSystemd(ctx, policy, t)
 	case "service.status":
 		result.Result, err = productionServices(ctx, t.Payload)
 	case "logs.tail":

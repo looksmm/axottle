@@ -23,13 +23,15 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
+	Geo               *geoPolicy `json:"geodata,omitempty"`
 	agentID           string
 	Remnawave         *remnabackup.Policy `json:"remnawave,omitempty"`
 	WarpControl       *warpControl        `json:"warp_control,omitempty"`
 	publishMetrics    func(context.Context) error
-	ManagedEgressNode string   `json:"managed_egress_node"`
-	RestartServices   []string `json:"restart_services"`
-	ReceiptDir        string   `json:"receipt_directory"`
+	ManagedEgressNode string              `json:"managed_egress_node"`
+	SystemdActions    map[string][]string `json:"systemd_actions,omitempty"`
+	RestartServices   []string            `json:"restart_services"`
+	ReceiptDir        string              `json:"receipt_directory"`
 }
 
 // A dedicated canary identity exercises the stable Engine's native queue.
@@ -59,6 +61,9 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 		return err
 	}
 	if err := reg.Remnawave.Validate(); err != nil {
+		return err
+	}
+	if err := reg.Geo.validate(); err != nil {
 		return err
 	}
 	if err := reg.validateRestarts(); err != nil {
@@ -112,12 +117,19 @@ type nativeHeartbeatHTTPError int
 func (e nativeHeartbeatHTTPError) Error() string {
 	return fmt.Sprintf("native heartbeat returned HTTP %d", int(e))
 }
-func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string) error {
+func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy) error {
 	host, err := os.Hostname()
 	if err != nil {
 		return err
 	}
-	heartbeat := map[string]string{"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok"}
+	heartbeat := map[string]any{
+		"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok",
+		"can_manage_systemd": len(policy.SystemdActions) > 0, "can_sync_geo_assets": policy.Geo != nil && len(policy.Geo.Sources) > 0,
+		// Stable Engine refreshes these capabilities on heartbeat. Existing node
+		// registrations may have previously advertised a different implementation.
+		"can_manage_haproxy": false, "can_inspect_haproxy_runtime": false,
+		"can_manage_psiphon": false, "can_manage_scanner_guard": false,
+	}
 	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/heartbeat", heartbeat)
 	if err != nil {
 		return err
@@ -165,7 +177,7 @@ func submitNativeResult(ctx context.Context, c *http.Client, origin, key, id str
 }
 
 func nativeQueueOnce(ctx context.Context, c *http.Client, origin, key string, policy nativePolicy) error {
-	if err := nativeHeartbeat(ctx, c, origin, key); err != nil {
+	if err := nativeHeartbeat(ctx, c, origin, key, policy); err != nil {
 		return err
 	}
 	task, err := pollNativeTask(ctx, c, origin, key)
@@ -199,7 +211,7 @@ func runNativeTasks(ctx context.Context, c *http.Client, origin, key string, pol
 	for ctx.Err() == nil {
 		var err error
 		if heartbeatInLoop && time.Since(lastHeartbeat) >= 25*time.Second {
-			err = nativeHeartbeat(ctx, c, origin, key)
+			err = nativeHeartbeat(ctx, c, origin, key, policy)
 			if err == nil {
 				lastHeartbeat = time.Now()
 			}
