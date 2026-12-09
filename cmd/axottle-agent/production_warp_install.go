@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -244,6 +243,10 @@ func clearPendingProxy() error {
 	return err
 }
 func installNativeWarp(ctx context.Context, c *warpControl, raw []byte) (warpInstallResult, error) {
+	c, err := c.resolve(raw)
+	if err != nil {
+		return warpInstallResult{}, err
+	}
 	a, err := decodeWarpInstall(raw, c)
 	if err != nil {
 		return warpInstallResult{}, err
@@ -251,15 +254,6 @@ func installNativeWarp(ctx context.Context, c *warpControl, raw []byte) (warpIns
 	result := warpInstallResult{Backend: a.Backend, Interface: a.Interface, Port: a.Port, WithPsiphon: a.WithPsiphon, Command: "axottle-agent warp.install"}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
 	defer cancel()
-	if a.WithPsiphon {
-		unit, ok := nodeStatusCommand(ctx, "systemctl", "show", "--property=ActiveState", "--value", "--", "axottle-psiphon.service")
-		if !ok || strings.TrimSpace(unit) != "active" {
-			return result, errors.New("requested Psiphon service is not active on the node")
-		}
-		if _, ok := warpTrace(ctx, warpEnvironment{run: nodeStatusCommand}, localSOCKS(a.PsiphonHost, a.PsiphonPort)); !ok {
-			return result, errors.New("requested local Psiphon proxy did not pass HTTPS verification")
-		}
-	}
 	permitted := c.AllowInstall && !a.CheckOnly
 	if permitted {
 		f, e := lockWarpInstall()
@@ -267,6 +261,11 @@ func installNativeWarp(ctx context.Context, c *warpControl, raw []byte) (warpIns
 			return result, e
 		}
 		defer f.Close()
+	}
+	if a.WithPsiphon {
+		if e := ensurePsiphon(ctx, a, permitted); e != nil {
+			return result, e
+		}
 	}
 	if !a.verified(ctx, c) {
 		if a.CheckOnly {
@@ -277,7 +276,12 @@ func installNativeWarp(ctx context.Context, c *warpControl, raw []byte) (warpIns
 		}
 		if a.Backend == "native_wireguard" {
 			if !managedWireGuard(a.Interface) {
-				return result, errors.New("native WireGuard installation requires an enrolled interface and its protected configuration")
+				if e := provisionNativeWG(ctx, c); e != nil {
+					return result, e
+				}
+			}
+			if _, err = runSystemctl(ctx, "enable", "--", "wg-quick@"+a.Interface+".service"); err != nil {
+				return result, err
 			}
 			payload, _ := json.Marshal(map[string]string{"backend": a.Backend, "interface": a.Interface})
 			_, err = controlNativeWarp(ctx, c, productionTask{Kind: "warp.connect", Payload: payload})

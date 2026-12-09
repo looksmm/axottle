@@ -194,6 +194,9 @@ func TestSourceAgentUpdateGoesOnlyToSelectedEnrollment(t *testing.T) {
 		t.Fatal("unselected agent received order", b)
 	}
 	current = target
+	if c, b := req("PUT", "one", order, false); c != 200 || b["runtime_version"] != target || b["source_target"] != "" {
+		t.Fatalf("already installed in the GET/PUT interval: %d %#v", c, b)
+	}
 	if _, b := req("GET", "one", "", false); b["source_target"] != "" {
 		t.Fatal("order not acknowledged", b)
 	}

@@ -192,8 +192,12 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
+	if p.ReportNodeHealth {
+		p.publishMetrics = func(ctx context.Context) error { return sampleNativeMetrics(ctx, c, origin, s.Token) }
+	}
 	if p.nodeServices {
 		workers.Go(func() { watchHA(ctx) })
+		workers.Go(func() { recoverNodeQoS(ctx, p.nativePolicy) })
 	}
 	if e = awaitNativeHeartbeat(ctx, func(ctx context.Context) error { return nativeHeartbeat(ctx, c, origin, s.Token, p.nativePolicy) }, time.Second); e != nil {
 		return e
@@ -212,7 +216,6 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 		}
 	}
 	if p.ReportNodeHealth {
-		p.publishMetrics = func(ctx context.Context) error { return sampleNativeMetrics(ctx, c, origin, s.Token) }
 		workers.Go(func() { streamNativeHealth(ctx, c, origin, s.Token, durationWithin(s.MetricsSeconds, 20)) })
 	}
 	workers.Go(func() {

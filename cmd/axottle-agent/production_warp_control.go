@@ -28,18 +28,70 @@ func (c *warpControl) validate() error {
 		return nil
 	}
 	switch c.Backend {
+	case "auto":
+		if c.Interface != "" || c.ProxyPort != 0 {
+			return errors.New("для автоматического выбора используются интерфейс warp и порт 40000")
+		}
 	case "cloudflare_proxy":
 		if c.Interface != "" {
 			return errors.New("proxy policy cannot select a WireGuard interface")
 		}
 	case "native_wireguard":
-		if c.AcceptTerms || c.ProxyPort != 0 || !interfaceName.MatchString(c.Interface) || strings.HasPrefix(c.Interface, "-") || c.Interface == "." || c.Interface == ".." || c.Interface == "lo" || c.Interface == "all" || c.Interface == "default" {
+		if c.ProxyPort != 0 || !interfaceName.MatchString(c.Interface) || strings.HasPrefix(c.Interface, "-") || c.Interface == "." || c.Interface == ".." || c.Interface == "lo" || c.Interface == "all" || c.Interface == "default" {
 			return errors.New("invalid WireGuard control policy")
 		}
 	default:
 		return errors.New("unsupported local WARP control backend")
 	}
 	return nil
+}
+
+// A fresh enrollment can take its backend from the node card. A local
+// installation fixes the choice for subsequent requests.
+func (c *warpControl) resolve(payload []byte) (*warpControl, error) {
+	if c == nil {
+		return nil, errors.New("управление WARP выключено в регистрации ноды")
+	}
+	if e := c.validate(); e != nil {
+		return nil, e
+	}
+	if c.Backend != "auto" {
+		return c, nil
+	}
+	var req struct{ Backend string }
+	if e := json.Unmarshal(payload, &req); e != nil {
+		return nil, e
+	}
+	_, err := os.Lstat("/etc/wireguard/warp.conf")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return c.selectBackend(req.Backend, warpCLIPath() != "", err == nil)
+}
+func (c warpControl) selectBackend(request string, proxy, wg bool) (*warpControl, error) {
+	switch request {
+	case "", "auto":
+		if proxy && wg {
+			return nil, errors.New("на ноде установлены оба режима WARP: выберите режим в карточке")
+		}
+		request = "cloudflare_proxy"
+		if wg {
+			request = "native_wireguard"
+		}
+	case "cloudflare_proxy", "native_wireguard":
+	default:
+		return nil, errors.New("неизвестный режим WARP")
+	}
+	if proxy && !wg && request == "native_wireguard" || wg && !proxy && request == "cloudflare_proxy" {
+		return nil, errors.New("выбранный режим отличается от установленного на ноде")
+	}
+	c.Backend = request
+	if request == "native_wireguard" {
+		c.Interface = "warp"
+	} else {
+		c.ProxyPort = 40000
+	}
+	return &c, nil
 }
 func managedWireGuard(name string) bool {
 	path := filepath.Join("/etc/wireguard", name+".conf")
@@ -105,7 +157,8 @@ func controlNativeWarp(ctx context.Context, c *warpControl, t productionTask) (m
 	if c == nil {
 		return nil, errors.New("WARP changes are disabled for this registration")
 	}
-	if e := c.validate(); e != nil {
+	c, e := c.resolve(t.Payload)
+	if e != nil {
 		return nil, e
 	}
 	o, e := decodeWarpOptions(t.Payload)

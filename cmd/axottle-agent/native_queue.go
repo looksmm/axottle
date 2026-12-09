@@ -130,16 +130,9 @@ func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string, po
 	if err != nil {
 		return err
 	}
-	heartbeat := map[string]any{
-		"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok",
-		"can_manage_ufw": policy.nodeServices, "can_manage_fail2ban": policy.nodeServices, "can_manage_crowdsec": policy.nodeServices,
-		"can_restore_performance_runtime": policy.nodeServices,
-		"can_security_check":              true, "can_apply_qos": policy.nodeServices, "can_read_conntrack_table": hasConntrack(),
-		"can_manage_systemd": len(policy.SystemdActions) > 0, "can_sync_geo_assets": policy.Geo != nil && len(policy.Geo.Sources) > 0,
-		// Stable Engine refreshes these capabilities on heartbeat. Existing node
-		// registrations may have previously advertised a different implementation.
-		"can_manage_haproxy": policy.nodeServices, "can_inspect_haproxy_runtime": false,
-		"can_manage_psiphon": false, "can_manage_scanner_guard": false,
+	heartbeat := map[string]any{"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok"}
+	for name, enabled := range nativeCapabilities(policy) {
+		heartbeat[name] = enabled
 	}
 	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/heartbeat", heartbeat)
 	if err != nil {
