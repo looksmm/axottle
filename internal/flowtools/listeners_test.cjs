@@ -100,3 +100,21 @@ test('two sockets on one port retain separate ownership, including incomplete le
   assert.equal(lib.portMismatch(row,t,''),true);
   assert.equal(lib.conflictLocation({error:{code:'flow.listener_port_conflict',block_id:row.id,params:{node_id:row.node,listen_address:row.listen,port:2053}}}).node,row.node);
 });
+
+test('the firewall review names both routes and drops consent when a new plan fails',()=>{
+  let note;
+  const box={isConnected:true,querySelector:()=>note,prepend:n=>{note=n}};
+  const ctx=vm.createContext({
+    project:()=> 'project',element:()=>({dataset:{},rows:[],remove:()=>{note=undefined}}),
+    opsText:(n,text)=>n.rows.push(text)
+  });
+  vm.runInContext(readFileSync(join(__dirname,'listeners.js'),'utf8'),ctx);
+  const review={rules:['RU → NE-2','RU → GE-4'],token:'a'.repeat(64)};
+  const plan={bundle_id:'bridge',project_id:'project',id:'reviewed',revision:'v',status:'compiled',cascade_firewall_review:review};
+  ctx.showCascadeReview(box,plan,'bridge','project');
+  assert.deepEqual(note.rows.slice(1),review.rules);
+  assert.equal(note.dataset.plan,'reviewed');
+  assert.equal(note.dataset.cascadeReview,review.token);
+  ctx.showCascadeReview(box,{...plan,status:'failed'},'bridge','project');
+  assert.equal(note,undefined);
+});

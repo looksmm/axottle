@@ -22,6 +22,8 @@ type nodeResult struct {
 	largest    int
 }
 type preflightRun struct {
+	grants           []cascadeGrant
+	preparing        bool
 	done             chan struct{}
 	results          []nodeResult // immutable after done closes
 	created, refresh time.Time
@@ -97,7 +99,7 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 	now := time.Now()
 	s.mu.Lock()
 	run := s.previews[key]
-	if run == nil || start && !run.refresh.IsZero() && now.After(run.refresh) {
+	if run == nil || start && !run.preparing && !run.refresh.IsZero() && now.After(run.refresh) {
 		if !start {
 			s.mu.Unlock()
 			return resultStates(targets, "node_check_required")
@@ -108,7 +110,7 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 		if run == nil && len(s.previews) >= 256 {
 			var oldest planKey
 			for k, prev := range s.previews {
-				if prev.refresh.IsZero() {
+				if prev.refresh.IsZero() || prev.preparing {
 					continue
 				}
 				if oldest.id == "" || prev.created.Before(s.previews[oldest].created) {
@@ -121,7 +123,8 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 			}
 			delete(s.previews, oldest)
 		}
-		run = &preflightRun{done: make(chan struct{}), created: now}
+		grants, _ := p.firewallGrants()
+		run = &preflightRun{done: make(chan struct{}), created: now, grants: grants}
 		if s.previews == nil {
 			s.previews = make(map[planKey]*preflightRun)
 		}
@@ -334,10 +337,29 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 		}
 	}
 	pre["status"] = "ready"
+	grants, eligible := p.firewallGrants()
 	if p.Firewall.Status == "changes_required" {
-		issues = append(issues, map[string]any{"code": "flow.node_firewall_changes_required", "severity": "error", "field": "firewall_preflight", "message": "Для каскада требуются адресные правила сетевого экрана. Откройте «Проверить порты» и сверьте правила UFW."})
+		if eligible {
+			summaries := make([]string, 0, len(grants))
+			for _, g := range grants {
+				summaries = append(summaries, g.summary())
+			}
+			doc["cascade_firewall_review"] = map[string]any{"rules": summaries, "token": cascadeReviewToken(p.Project, p.Flow, p.ID, p.Revision, grants)}
+		} else {
+			var pending []string
+			for _, r := range p.Firewall.Rules {
+				if r.Status != "ready" {
+					pending = append(pending, r.SourceName+" → "+r.Name+" TCP/"+strconv.Itoa(r.Port)+" ("+r.Status+")")
+				}
+			}
+			message := "Engine не указал проверяемое адресное правило. Сверьте правила во вкладке UFW ноды и пересоберите план."
+			if len(pending) > 0 {
+				message = "Требуется ручная проверка UFW: " + strings.Join(pending, ", ") + ". Сверьте исходящий адрес каскада и порт назначения."
+			}
+			issues = append(issues, map[string]any{"code": "flow.firewall_preflight_failed", "severity": "error", "field": "firewall_preflight", "message": message})
+		}
 	}
-	if _, strict := p.selections(); strict && len(issues) == 0 && p.Firewall.Status == "ready" {
+	if _, strict := p.selections(); strict && len(issues) == 0 && eligible {
 		doc["status"] = "compiled"
 	}
 	if issues == nil {
@@ -384,10 +406,11 @@ func (s *LocalReality) ApplyPreview(w http.ResponseWriter, r *http.Request, read
 	}
 	s.mu.Lock()
 	var run *preflightRun
+	var key planKey
 	var results []nodeResult
 	for k, existing := range s.previews {
 		if k.flow == flow && k.project == project && k.id == in.ID && k.revision == in.Revision {
-			run = existing
+			key, run = k, existing
 			if time.Now().Before(run.refresh) {
 				results = run.results
 			}
@@ -414,7 +437,8 @@ func (s *LocalReality) ApplyPreview(w http.ResponseWriter, r *http.Request, read
 			return true
 		}
 		p, targets, code := localPlan(r, read, flow, false)
-		if code != 200 || p.ID != in.ID || p.Revision != in.Revision || p.Firewall.Status != "ready" {
+		grants, eligible := p.firewallGrants()
+		if code != 200 || p.ID != in.ID || p.Revision != in.Revision || !eligible || !slices.Equal(grants, run.grants) {
 			if code == 200 || code == 422 {
 				code = 409
 			}
@@ -434,6 +458,59 @@ func (s *LocalReality) ApplyPreview(w http.ResponseWriter, r *http.Request, read
 	next := r.Clone(r.Context())
 	next.Header.Set("X-Axottle-Action", "flow-tools")
 	next.Header.Set(LocalProofHeader, strings.Join(ids, ","))
-	s.Apply(w, next, read, apply)
+	if len(run.grants) == 0 {
+		s.Apply(w, next, read, apply)
+		return true
+	}
+	if r.Header.Get(cascadeReviewHeader) != cascadeReviewToken(project, flow, in.ID, in.Revision, run.grants) {
+		response(w, 409, map[string]string{"message": "Откройте актуальный план и подтвердите показанные правила UFW."})
+		return true
+	}
+	var verified localApplyInput
+	validate := r.Clone(r.Context())
+	validate.Body = io.NopCloser(bytes.NewReader(buf))
+	if !readOnlyJSON(validate, w, &verified) {
+		w.WriteHeader(400)
+		return true
+	}
+	if c := authorize(r, read, "connection_units.apply"); c != 200 {
+		w.WriteHeader(c)
+		return true
+	}
+	s.mu.Lock()
+	run = s.previews[key]
+	if run == nil || next.Header.Get(cascadeReviewHeader) != cascadeReviewToken(project, flow, in.ID, in.Revision, run.grants) {
+		s.mu.Unlock()
+		response(w, 409, map[string]string{"message": "Предварительный просмотр изменился. Откройте свежий план."})
+		return true
+	}
+	if run.preparing {
+		s.mu.Unlock()
+		response(w, 409, map[string]string{"message": "Проверка правил этого плана уже выполняется."})
+		return true
+	}
+	run.preparing = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); run.preparing = false; s.mu.Unlock() }()
+	current := func() bool {
+		p, ts, c := localPlan(next, read, flow, false)
+		if c != 200 || p.ID != in.ID || p.Revision != in.Revision || !p.samePendingGrants(run.grants) {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.expire(time.Now())
+		_, ok := s.nodeProofs(next.Header.Get(LocalProofHeader), p, ts)
+		return ok
+	}
+	if !current() {
+		response(w, 409, map[string]string{"message": "План, привязка ноды или результаты проверки изменились. Пересоберите план."})
+		return true
+	}
+	if err := s.prepareGrants(next, read, run.grants, current); err != nil {
+		response(w, 409, map[string]string{"code": "flow.firewall_prepare_failed", "message": err.Error()})
+		return true
+	}
+	s.applyPrepared(w, next, read, apply, run.grants)
 	return true
 }

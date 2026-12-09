@@ -83,6 +83,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		s.engine, s.proxy = client, client.Proxy()
+		s.localReality.PostTask = client.PostJSON
 		if !cfg.SourceEngine && cfg.DatabaseURL != "" {
 			s.database, err = sql.Open("pgx", cfg.DatabaseURL)
 			if err != nil {

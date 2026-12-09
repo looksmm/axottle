@@ -191,7 +191,7 @@ func TestNativeCompileKeepsOnlyGenuineBlockers(t *testing.T) {
 	}{
 		{"agent failure", "", "certificate", "ready", "flow.node_reality_check_failed"},
 		{"no agent", "ne2", "", "ready", "flow.node_reality_check_failed"},
-		{"firewall", "", "ready", "changes_required", "flow.node_firewall_changes_required"},
+		{"firewall", "", "ready", "changes_required", "flow.firewall_preflight_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := testPreflight{raw: strings.Replace(threeNodePlan(t), `"firewall_preflight":{"status":"ready"}`, fmt.Sprintf(`"firewall_preflight":{"status":%q}`, tc.firewall), 1), missing: tc.missing}
