@@ -59,3 +59,32 @@ func TestOneProcessOwnsTwoDifferentIPv6Sockets(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopbackProxyOwnedByDaemon(t *testing.T) {
+	proxy := Socket{Address: "127.0.0.1", Port: 40000, Protocol: "tcp", Owners: []Owner{{Name: "warp-svc", PID: 324}}}
+	for _, tc := range []struct {
+		name   string
+		modify func(*Family)
+		want   bool
+	}{
+		{"owned", func(*Family) {}, true},
+		{"foreign pid", func(f *Family) { f.Sockets[0].Owners[0].PID++ }, false},
+		{"wrong address", func(f *Family) { f.Sockets[0].Address = "127.0.0.2" }, false},
+		{"wrong port", func(f *Family) { f.Sockets[0].Port++ }, false},
+		{"unknown owners", func(f *Family) { f.Sockets[0].MoreOwners = true }, false},
+		{"partial", func(f *Family) { f.Status = Partial }, false},
+		{"mixed ownership", func(f *Family) {
+			f.Sockets = append(f.Sockets, Socket{Address: "127.0.0.1", Port: 40000, Protocol: "tcp"})
+		}, false},
+		{"wildcard", func(f *Family) { f.Sockets[0].Address = "0.0.0.0" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := Family{Status: OK, Sockets: []Socket{proxy}}
+			f.Sockets[0].Owners = append([]Owner(nil), proxy.Owners...)
+			tc.modify(&f)
+			if got := ownsLoopbackTCP(f, 40000, 324); got != tc.want {
+				t.Fatalf("ownership %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

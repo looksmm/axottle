@@ -43,6 +43,35 @@ type listenerReport struct {
 	Targets  []inspectedListener `json:"targets"`
 }
 
+// OwnsLoopbackTCP checks the IPv4 listener used by a local SOCKS client.
+func OwnsLoopbackTCP(ctx context.Context, port uint16, pid int) bool {
+	inventory := sockets(ctx, command, false, "sport", "=", ":"+strconv.Itoa(int(port)))
+	return ownsLoopbackTCP(inventory, port, pid)
+}
+
+func ownsLoopbackTCP(inventory Family, port uint16, pid int) bool {
+	if inventory.Status != OK || port == 0 || pid <= 0 {
+		return false
+	}
+	found := false
+	for _, sock := range inventory.Sockets {
+		if sock.Protocol != "tcp" || sock.Port != port {
+			continue
+		}
+		if sock.Address == "0.0.0.0" {
+			return false
+		}
+		if sock.Address != "127.0.0.1" {
+			continue
+		}
+		if sock.MoreOwners || len(sock.Owners) != 1 || sock.Owners[0].PID != pid {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // InspectNativeListeners uses the node's network namespace and reports an
 // address as free only after a complete IPv4 and IPv6 socket inventory.
 func InspectNativeListeners(ctx context.Context, payload json.RawMessage) (any, error) {
