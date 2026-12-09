@@ -97,6 +97,9 @@ var specialNetworks = []netip.Prefix{
 }
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
+// PublicNodeIP accepts only addresses usable for public node diagnostics.
+func PublicNodeIP(ip netip.Addr) bool { return publicNodeIP(ip.Unmap()) }
+
 func publicNodeIP(ip netip.Addr) bool {
 	if !ip.IsValid() || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !globalIPv6.Contains(ip)) {
 		return false

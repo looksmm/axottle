@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import sys
 import struct
 import tempfile
 from pathlib import Path
@@ -27,22 +28,38 @@ def trusted(path, directory=False):
     return st
 
 
+def process_status(proc):
+    return dict(line.split(":",1) for line in (proc/"status").read_text().splitlines() if ":" in line)
+
+
+def site_nginx(proc):
+    exe=proc/"exe"
+    info=exe.stat()
+    return exe.resolve().name=="nginx" and info.st_uid==0 and not info.st_mode & 0o022 and os.path.samefile(proc/"root"/str(BASE)[1:],BASE)
+
+
 def workers():
-    creds = set()
+    creds=set()
     for proc in Path("/proc").glob("[0-9]*"):
         try:
-            if (proc/"comm").read_text().strip() != "nginx":
-                continue
-            if (proc/"cmdline").read_bytes().split(b"\0",1)[0].strip()!=b"nginx: worker process":
-                continue
-            exe = proc/"exe"
-            if exe.resolve().name!="nginx" or exe.stat().st_uid or not os.path.samefile(proc/"root"/str(BASE)[1:], BASE):
-                continue
-            info=dict(x.split(":",1) for x in (proc/"status").read_text().splitlines() if ":" in x)
+            if (proc/"comm").read_text().strip()!="nginx":continue
+            if (proc/"cmdline").read_bytes().split(b"\0",1)[0].strip()!=b"nginx: worker process":continue
+            info=process_status(proc)
+            try:
+                verified=site_nginx(proc)
+            except PermissionError:
+                # A non-dumpable www-data worker can hide /proc/PID/exe from
+                # container root. Verify its actual parent, the root Nginx
+                # master serving this filesystem, before using worker creds.
+                ppid=info["PPid"].strip()
+                parent=Path("/proc")/ppid
+                verified=(ppid.isdecimal() and process_status(parent)["Uid"].split()[1]=="0"
+                          and (parent/"cmdline").read_bytes().startswith(b"nginx: master process ")
+                          and site_nginx(parent) and process_status(proc)["PPid"].strip()==ppid)
+            if not verified:continue
             uid=int(info["Uid"].split()[3])
-            if uid: creds.add((uid,int(info["Gid"].split()[3]),tuple(map(int,info["Groups"].split()))))
-        except (OSError,ValueError,KeyError):
-            continue
+            if uid:creds.add((uid,int(info["Gid"].split()[3]),tuple(map(int,info["Groups"].split()))))
+        except (OSError,ValueError,KeyError):continue
     return next(iter(creds)) if len(creds)==1 else None
 
 
@@ -181,4 +198,12 @@ def main():
         except (ValueError,OSError) as exc: print("pending",site,str(exc),flush=True)
 
 
-if __name__=="__main__":main()
+if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="--site" and NAME.fullmatch(sys.argv[2]):
+        CACHE.mkdir(mode=0o700,exist_ok=True)
+        trusted(CACHE,True)
+        identity=workers()
+        if identity is None:raise SystemExit("Nginx worker identity unavailable")
+        reconcile(sys.argv[2],identity)
+    elif len(sys.argv)==1:main()
+    else:raise SystemExit("invalid recovery arguments")
