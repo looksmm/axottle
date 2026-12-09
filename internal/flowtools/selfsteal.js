@@ -309,9 +309,9 @@ document.addEventListener('axottle-site-install',event=>{
 
 async function flowPorts(flow,read=api) {
   const get=cachedRead(read);
-  const [reply,{nodes}] = await Promise.all([get('/api/v1/connection-units/'+encodeURIComponent(flow)+'/graph'),get('/api/v1/nodes')]);
+  const [reply,names]=await Promise.all([get('/api/v1/connection-units/'+encodeURIComponent(flow)+'/graph'),flowNodeNames(get)]);
   const g=reply.graph||reply;
-  const names=new Map(nodes.map(n=>[n.id,n.name])),targets=new Map(),unresolved=[];
+  const targets=new Map(),unresolved=[];
   function add(block,outer,allowed) {
     if(!transitNode(block))return;
     const data=block.data,parent=outer.data,ids=transitIDs(block).filter(id=>!allowed||allowed.has(id));

@@ -221,3 +221,18 @@ test('different services, ambiguous credentials and unpaired local listeners can
     await assert.rejects(lib.saveTransit(ctx,p,async()=>{},async()=>assert.fail('write'),()=>{}));
   }
 });
+
+test('the canvas loads names without full node documents and preserves scoped inventory fallback',async()=>{
+  const {db,read}=setup(),paths=[];
+  const compact='/api/v1/flow-tools/node-directory',full='/api/v1/nodes';
+  const scoped=async p=>{paths.push(p);return read(p)};
+  db.set(compact,{rows:db.get(full).nodes.map(n=>({node_id:n.id,name:n.name}))});
+  const ctx=await lib.transitTopology('f','',scoped);
+  assert.equal(ctx.rows.length,6);assert.equal(ctx.names.get('7'),'node 7');
+  assert.ok(paths.includes(compact));assert.ok(!paths.includes(full));
+  for(const rows of [null,Array(1001).fill({node_id:'1',name:'A'})]){
+    paths.length=0;db.set(compact,{rows});
+    assert.equal((await lib.flowNodeNames(scoped)).get('7'),'node 7');
+    assert.deepEqual(paths,[compact,full]);
+  }
+});

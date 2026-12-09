@@ -96,12 +96,25 @@ function cachedRead(read){
     return cache.get(path);
   };
 }
+async function flowNodeNames(get) {
+  // The graph uses IDs and labels only. Operators without directory access can
+  // still use the inventory provided by their normal nodes permission.
+  let directory;
+  try { directory=await get('/api/v1/flow-tools/node-directory'); } catch {}
+  const rows=directory?.rows;
+  if(Array.isArray(rows)&&rows.length<=1000&&rows.every(r=>typeof r?.node_id==='string'&&typeof r.name==='string')){
+    const names=new Map(rows.map(r=>[r.node_id,r.name]));
+    if(names.size===rows.length)return names;
+  }
+  const {nodes}=await get('/api/v1/nodes');
+  return new Map(nodes.map(n=>[n.id,n.name]));
+}
 // Inventory and editability are visible before any network diagnostics start.
 async function transitTopology(flow,edge,read) {
   const get=cachedRead(read),path='/api/v1/connection-units/'+encodeURIComponent(flow)+'/graph';
-  const [reply,{nodes}]=await Promise.all([get(path),get('/api/v1/nodes')]);
+  const [reply,names]=await Promise.all([get(path),flowNodeNames(get)]);
   const graph=reply.graph||reply;
-  const names=new Map(nodes.map(n=>[n.id,n.name])),groups=new Map();
+  const groups=new Map();
   const byID=new Map(graph.blocks.map(b=>[b.id,b]));
   const links=graph.edges.map(link=>({link,from:byID.get(link.source_block_id),to:byID.get(link.target_block_id)}))
     .filter(x=>x.from&&transitNode(x.from)&&x.to?.type==='transit_node');

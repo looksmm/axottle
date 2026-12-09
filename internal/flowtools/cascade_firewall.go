@@ -303,21 +303,32 @@ func (g cascadeGrant) payload() map[string]any {
 // Validate every participant and agent preview before the first write. The
 // native Engine retains ownership of its own scoped will_open operations.
 func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []cascadeGrant, current func() error) error {
-	nets := map[string]cascadeNetwork{}
+	index := map[string]int{}
+	var endpoints []string
+	for _, grant := range grants {
+		for _, id := range []string{grant.Upstream, grant.Node} {
+			if _, seen := index[id]; !seen {
+				index[id] = len(endpoints)
+				endpoints = append(endpoints, id)
+			}
+		}
+	}
+	networks := make([]cascadeNetwork, len(endpoints))
+	parallelNodeReads(len(endpoints), func(i int) {
+		id := endpoints[i]
+		var n cascadeNetwork
+		if read(r, "/api/v1/nodes/"+id+"/network", &n) == 200 && n.Node == id {
+			networks[i] = n
+		}
+	})
 	byNode := map[string][]int{}
 	var nodes []string
 	for i, g := range grants {
-		for _, id := range []string{g.Upstream, g.Node} {
-			if _, seen := nets[id]; seen {
-				continue
-			}
-			var n cascadeNetwork
-			if read(r, "/api/v1/nodes/"+id+"/network", &n) != 200 || n.Node != id {
-				return fmt.Errorf("%s → %s: не удалось подтвердить адреса нод", g.SourceName, g.Name)
-			}
-			nets[id] = n
+		from, to := networks[index[g.Upstream]], networks[index[g.Node]]
+		if from.Node == "" || to.Node == "" {
+			return fmt.Errorf("%s → %s: не удалось подтвердить адреса нод", g.SourceName, g.Name)
 		}
-		if !nets[g.Upstream].assigned(g.Source) || !nets[g.Upstream].assigned(g.NativeSource) || !nets[g.Node].assigned(g.Destination) {
+		if !from.assigned(g.Source) || !from.assigned(g.NativeSource) || !to.assigned(g.Destination) {
 			return fmt.Errorf("%s → %s: адрес в плане отсутствует на интерфейсе ноды", g.SourceName, g.Name)
 		}
 		if len(byNode[g.Node]) == 0 {

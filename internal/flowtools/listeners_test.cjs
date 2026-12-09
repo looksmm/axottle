@@ -118,3 +118,57 @@ test('the firewall review names both routes and drops consent when a new plan fa
   ctx.showCascadeReview(box,{...plan,status:'failed'},'bridge','project');
   assert.equal(note,undefined);
 });
+
+test('the compiled port view keeps no profile credentials or readiness decisions',()=>{
+  const p={...plan(),id:'plan',revision:'rev',status:'failed'};
+  p.profiles[0].body.outbounds[0].settings.vnext[0].users=[{id:'secret-client'}];
+  p.resolved_graph_snapshot.blocks[1].data={secret:'secret-key',axottle_transit_v1:{port:443}};
+  p.firewall_preflight={rules:[{node_id:'po',block_ids:[row.id],port:2053,protocol:'tcp',source_node_id:'ru',source_mode:'upstream_node',secret:'secret-rule'}]};
+  const view=lib.listenerPlanView(p),second=view.rows[1];
+  assert.equal(second.canMove,true);assert.equal(second.reserved,false);
+  assert.equal(second.expectedPort,443);assert.equal(second.rules[0].source_node_id,'ru');
+  assert.doesNotMatch(JSON.stringify(view),/secret|profiles|status|outbounds/);
+});
+
+test('one open compile dialog reuses its port view and a new compile or edit invalidates it',async()=>{
+  const raw={...plan(),id:'plan',revision:'rev',bundle_id:'bridge',project_id:'project'};
+  let path='/new/connection-units/bridge',workspace='project',calls=0;
+  const dialog={isConnected:true};
+  const ctx=vm.createContext({URL,Request,Headers,flowPath:/connection-units\/([\w-]+)/,
+    location:{get pathname(){return path},origin:'https://panel.test',href:'https://panel.test'+path},
+    document:{querySelector:()=>null},project:()=>workspace,
+    panelReads:f=>f,window:{fetch:async()=>{calls++;return Response.json(raw)}}});
+  vm.runInContext(readFileSync(join(__dirname,'listeners.js'),'utf8'),ctx);
+  ctx.watchNativeRequests();
+  await ctx.window.fetch('/api/v1/connection-units/bridge/compile',{method:'POST'});
+  assert.equal(ctx.takeListenerView('bridge','another',dialog),null);
+  for(let i=0;i<2;i++)assert.equal(ctx.takeListenerView('bridge',workspace,dialog).rows[1].port,2053);
+  assert.equal(calls,1);
+  assert.equal(ctx.takeListenerView('bridge',workspace,{isConnected:true}),null);
+  await ctx.window.fetch('/api/v1/node-groups/group',{method:'PUT'});
+  assert.equal(ctx.takeListenerView('bridge',workspace,dialog),null);
+});
+
+test('reading a listener uses agent evidence; a firewall write rejects a changed upstream',async()=>{
+  const buttons=[],tasks=[];
+  const listen='2001:db8:1::1',src='2001:db8:2::1';
+  const ctx=vm.createContext({URL,opsActions:()=>({replaceChildren(){}}),opsButton:(_,label,fn)=>buttons.push(fn),
+    opsText(){},transitChoices:n=>n.ips,opsGet:async path=>({node_id:path.split('/')[1],ips:[path.includes('/ru/')?src:listen]}),
+    opsWrite:async(_,__,{kind})=>{
+      tasks.push(kind);
+      const result=kind==='ufw.status'?{enabled:true,rules:[]}:{action:'allow_port',requires_enhanced_confirmation:false,
+        commands:['ufw allow in from '+src+' to '+listen+' port 2053 proto tcp']};
+      return {ok:true,result};
+    }});
+  vm.runInContext(readFileSync(join(__dirname,'listeners.js'),'utf8'),ctx);
+  const compiled={...plan(),id:'plan',revision:'r'};
+  compiled.profiles[1].body.inbounds[1].listen=listen;
+  compiled.firewall_preflight={rules:[{block_ids:[row.id],node_id:'po',port:2053,protocol:'tcp',source_mode:'upstream_node',source_node_id:'ru'}]};
+  const view=ctx.listenerPlanView(compiled);
+  let reads=0;
+  await ctx.portFirewall({},view.rows[1],view,async()=>{reads++;return {...compiled,firewall_preflight:{rules:[]}}},()=>{});
+  await buttons.shift()();
+  assert.equal(reads,0);
+  await assert.rejects(buttons.shift()(),/Маршрут изменился/);
+  assert.equal(reads,1);assert.deepEqual(tasks,['ufw.status','ufw.preview']);
+});
