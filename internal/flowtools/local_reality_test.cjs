@@ -55,32 +55,54 @@ test('fix only refreshes the reviewed preview; confirmation belongs to the nativ
   assert.deepEqual(requests,['compile','review','compile','review','compile']);
 });
 
-test('opening a failed native preview costs no extra read and Fix requests the exact shown revision',async()=>{
-  const workspace='proj',flow='bridge',requests=[],buttons=[];
-  const details={textContent:'flow.reality_target_preflight_failed [::1]:2053',closest:()=>({})};
-  const dialog={innerText:'План изменений',querySelectorAll:()=>[details],querySelector:()=>null,isConnected:true};
-  const where=new URL('https://panel.test/new/connection-units/bridge');
-  const lib=vm.createContext({Request,Response,URL,Headers,location:where,flowPath:/connection-units\/([\w-]+)/,
-    project:()=>workspace,opsSchedule(){},document:{querySelectorAll:()=>[dialog]},diagStyle:'',diagText:'',
-    element:(tag)=>{const e={setAttribute(){}};if(tag==='button')buttons.push(e);return e;},
-    opsMount:(_owner,_kind,mount)=>mount({append(){},isConnected:true}),
-    fetch:async(path,req)=>{
-      requests.push([path,JSON.parse(req.body)]);
-      return Response.json([{id:'job',state:'ready',name:'NE-1',changes:false}],{status:202});
-    }});
-  vm.runInContext(fs.readFileSync(path.join(__dirname,'local_reality.js'),'utf8'),lib);
-  const issue={code:'flow.reality_target_preflight_failed',severity:'error',field:'reality.dest',block_id:'node',
-    params:{probe_source:'panel',status:'tcp_failed',target:'[::1]:2053'}};
+test('a preview checks each block once, even with an independent firewall blocker',async()=>{
+  const workspace='proj',flow='bridge',requests=[],byHost=[];
+  const hosts=['one','two','three'].map(block=>{
+    const boxes=new Map();
+    const host={dataset:{},querySelector:()=>boxes.get('nodeprobe')};
+    const detail={dataset:{},textContent:'flow.reality_target_preflight_failed '+block+' [::1]:2053',closest:()=>host};
+    byHost.push({host,boxes});
+    return detail;
+  });
+  const dialog={innerText:'План изменений',querySelectorAll:q=>q.startsWith('li >')?hosts:[],isConnected:true};
+  const jobs=['one','two','three'].map((block,i)=>({id:'job'+i,state:i?'planned_ready':'ready',name:block,block,
+    target:{address:'[::1]:2053',sni:block+'.example'},changes:true}));
+  const ctx=vm.createContext({Request,Response,URL,Headers,location:new URL('https://panel.test/new/connection-units/bridge'),
+    flowPath:/connection-units\/([\w-]+)/,project:()=>workspace,opsSchedule(){},diagText:'',setTimeout(){},
+    opsText(){},opsButton(){},opsActions(){},document:{querySelectorAll:()=>[dialog]},transitListeners:()=>[],
+    opsMount(host,key,build){const prefix=key.split(':')[0];
+      const boxes=byHost.find(v=>v.host===host).boxes;if(boxes.get(prefix)?.key===key)return;
+      const box={key,setAttribute(){}};boxes.set(prefix,box);build(box);},
+    fetch:async(path,o)=>{requests.push([path,o?.method]);return Response.json(jobs,{status:202});}});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'local_reality.js'),'utf8'),ctx);
+  const target=jobs.map(j=>({status:'tcp_failed',server_name:j.target.sni,target:j.target.address,block_ids:[j.block]}));
+  const issues=jobs.map(j=>({code:'flow.reality_target_preflight_failed',severity:'error',field:'reality.dest',block_id:j.block,
+    params:{probe_source:'panel',status:'tcp_failed',target:j.target.address}}));
   const p={id:'plan',revision:'rev',bundle_id:flow,project_id:workspace,status:'failed',dns_preflight:{status:'ready'},
-    firewall_preflight:{status:'ready'},reality_preflight:{status:'blocked'},issues:[issue]};
-  const compile=()=>lib.watchLocalCompile('/api/v1/connection-units/bridge/compile',{method:'POST'},async()=>Response.json(p));
-  await compile();lib.mountLocalReality(flow);
-  assert.equal(buttons.length,1);assert.deepEqual(requests,[]);
-  await buttons[0].onclick();
-  assert.deepEqual(requests,[['/api/v1/flow-tools/local-reality/bridge/checks',{plan:'plan',revision:'rev'}]]);
-  assert.equal(buttons[0].hidden,true);
-  p.issues.push({code:'lint.critical'});
-  await compile();lib.mountLocalReality(flow);assert.equal(buttons.length,1);
-  p.issues=[{...issue,params:{...issue.params,target:'[::1]:70000'}}];
-  await compile();lib.mountLocalReality(flow);assert.equal(buttons.length,1);
+    firewall_preflight:{status:'changes_required'},reality_preflight:{status:'blocked',targets:target},issues};
+  await ctx.watchLocalCompile('/api/v1/connection-units/bridge/compile',{method:'POST'},async()=>Response.json(p));
+  ctx.mountLocalReality(flow);ctx.mountLocalReality(flow);
+  await new Promise(resolve=>setImmediate(resolve));ctx.mountLocalReality(flow);
+  assert.deepEqual(requests,[['/api/v1/flow-tools/local-reality/bridge/checks','POST']]);
+  assert.match(byHost[0].boxes.get('nodeprobe').textContent,/TLS 1.3/);
+  assert.match(byHost[1].boxes.get('nodeprobe').textContent,/будет создан/);
+  assert.match(byHost[2].boxes.get('nodeprobe').textContent,/будет создан/);
+  assert.throws(()=>ctx.checkedJobs([jobs[0],jobs[0],jobs[2]],vm.runInContext('localReviewedPlan',ctx)));
+  assert.match(ctx.localProbeLabel('n',{state:'tls_failed'},{}),/не установлено/);
+});
+
+test('resuming a saved preview can restore checks; an older read cannot displace a new compile',async()=>{
+  const flow='bridge',project='workspace';
+  const ctx=vm.createContext({Request,Response,URL,Headers,location:new URL('https://panel.test/new/connection-units/bridge'),
+    flowPath:/connection-units\/([\w-]+)/,project:()=>project,opsSchedule(){}});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'local_reality.js'),'utf8'),ctx);
+  const base='/api/v1/connection-units/bridge/compile';
+  const response=id=>Response.json({project_id:project,bundle_id:flow,id,revision:id});
+  await ctx.watchLocalCompile(base+'-plan',{},async()=>response('first'));
+  assert.equal(vm.runInContext('localReviewedPlan.id',ctx),'first');
+  let finish;
+  const older=ctx.watchLocalCompile(base+'-plan',{},()=>new Promise(resolve=>{finish=resolve;}));
+  await ctx.watchLocalCompile(base,{method:'POST'},async()=>response('new'));
+  finish(response('other'));await older;
+  assert.equal(vm.runInContext('localReviewedPlan.id',ctx),'new');
 });

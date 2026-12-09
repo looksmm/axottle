@@ -108,3 +108,8 @@ button[data-flow-pending]::before,.axo-bridge-switch[aria-busy=true]::after {
 
 /* A native rerender can replace the local-stage children of this status cell. */
 [data-axo-site-published] > :not([data-axo-site-status]) { display:none !important; }
+
+/* Keep the panel-side TCP result available in technical details while the
+   node-local result occupies the same issue row. */
+li[data-node-probe] > :not([data-ops-kind=nodeprobe]):not([data-ops-kind=localreality]):not(details):not(:has(details[data-panel-evidence])) { display:none; }
+li[data-node-probe] > :has(> details[data-panel-evidence]) > :not(details) { display:none; }

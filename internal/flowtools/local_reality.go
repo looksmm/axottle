@@ -174,44 +174,53 @@ func (p *realityPlan) selections() ([]localSelection, bool) {
 	if failed != len(p.Issues) {
 		return nil, false
 	}
-	var selections []localSelection
-	nodes := map[string]bool{}
-	for n, i := range p.Issues {
+	targets := p.diagnosticSelections()
+	return targets, len(targets) == len(p.Issues)
+}
+
+// Unrelated blockers must not suppress a node-local diagnosis. Review and
+// apply still require a strict one-to-one match for every issue on the plan.
+func (p *realityPlan) diagnosticSelections() []localSelection {
+	if len(p.Issues) > 32 {
+		return nil
+	}
+	var targets []localSelection
+	counts := make(map[string]int)
+	for n, issue := range p.Issues {
 		part := *p
 		part.Issues = p.Issues[n : n+1]
 		part.Reality.Targets = nil
 		for _, t := range p.Reality.Targets {
-			if t.Status == "ready" || len(t.Blocks) == 1 && t.Blocks[0] == i.Block {
+			if t.Status == "ready" || len(t.Blocks) == 1 && t.Blocks[0] == issue.Block {
 				part.Reality.Targets = append(part.Reality.Targets, t)
 			}
 		}
-		selected, ok := part.selectTarget()
-		if !ok || nodes[selected.Node] {
-			return nil, false
+		if selected, ok := part.selectTarget(); ok {
+			counts[selected.Node]++
+			targets = append(targets, selected)
 		}
-		nodes[selected.Node] = true
-		selections = append(selections, selected)
 	}
-	return selections, true
+	return slices.DeleteFunc(targets, func(t localSelection) bool { return counts[t.Node] != 1 })
 }
 
 type localJob struct {
-	siteIP                                                     string
-	ID                                                         string      `json:"id"`
-	State                                                      string      `json:"state"`
-	Name                                                       string      `json:"name"`
-	Target                                                     localTarget `json:"target"`
-	Largest                                                    int         `json:"largest,omitempty"`
-	Changed                                                    bool        `json:"changes"`
-	project, flow, plan, revision, node, agent, version, block string
-	expires                                                    time.Time
+	siteIP                                              string
+	ID                                                  string      `json:"id"`
+	State                                               string      `json:"state"`
+	Name                                                string      `json:"name"`
+	Target                                              localTarget `json:"target"`
+	Largest                                             int         `json:"largest,omitempty"`
+	Changed                                             bool        `json:"changes"`
+	Block                                               string      `json:"block"`
+	project, flow, plan, revision, node, agent, version string
+	expires                                             time.Time
 }
 type LocalReality struct {
 	mu   sync.Mutex
 	jobs map[string]*localJob
 }
 
-func localPlan(r *http.Request, read Reader, flow string) (realityPlan, []localSelection, int) {
+func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (realityPlan, []localSelection, int) {
 	var p realityPlan
 	var selected []localSelection
 	root := "/api/v1/connection-units/" + flow
@@ -224,8 +233,12 @@ func localPlan(r *http.Request, read Reader, flow string) (realityPlan, []localS
 	if p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) {
 		return p, nil, 409
 	}
-	selected, ok := p.selections()
-	if !ok {
+	if diagnostic {
+		selected = p.diagnosticSelections()
+	} else if strict, ok := p.selections(); ok {
+		selected = strict
+	}
+	if len(selected) == 0 {
 		return p, nil, 422
 	}
 	for index := range selected {
@@ -354,7 +367,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		}
 		return
 	}
-	p, targets, c := localPlan(r, read, flow)
+	p, targets, c := localPlan(r, read, flow, op == "checks")
 	if c != 200 {
 		response(w, c, map[string]string{"error": "ineligible"})
 		return
@@ -429,7 +442,7 @@ func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now 
 	added := 0
 	for _, t := range targets {
 		if j := pending[t.Agent]; j != nil {
-			if j.project != p.Project || j.flow != p.Flow || j.plan != p.ID || j.revision != p.Revision || j.block != t.Block || j.node != t.Node || j.siteIP != t.SiteIP || j.Target != t.Target || j.version != t.Version || j.Changed != t.Changed {
+			if j.project != p.Project || j.flow != p.Flow || j.plan != p.ID || j.revision != p.Revision || j.Block != t.Block || j.node != t.Node || j.siteIP != t.SiteIP || j.Target != t.Target || j.version != t.Version || j.Changed != t.Changed {
 				return nil, 409
 			}
 			jobs = append(jobs, j)
@@ -443,7 +456,7 @@ func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now 
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return nil, 500
 		}
-		jobs = append(jobs, &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: p.Project, flow: p.Flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)})
+		jobs = append(jobs, &localJob{ID: hex.EncodeToString(nonce[:]), State: "pending", Block: t.Block, siteIP: t.SiteIP, Name: t.Name, Target: t.Target, Changed: t.Changed, project: p.Project, flow: p.Flow, plan: p.ID, revision: p.Revision, node: t.Node, agent: t.Agent, version: t.Version, expires: now.Add(95 * time.Second)})
 	}
 	if s.jobs == nil {
 		s.jobs = make(map[string]*localJob)
@@ -473,7 +486,7 @@ func writeLocalReview(w http.ResponseWriter, p realityPlan, jobs []localJob, now
 		for _, item := range preflight["targets"].([]any) {
 			target := item.(map[string]any)
 			blocks, _ := target["block_ids"].([]any)
-			if target["target"] == j.Target.Address && target["server_name"] == j.Target.SNI && target["status"] == "tcp_failed" && slices.Contains(blocks, any(j.block)) {
+			if target["target"] == j.Target.Address && target["server_name"] == j.Target.SNI && target["status"] == "tcp_failed" && slices.Contains(blocks, any(j.Block)) {
 				target["status"] = "ready"
 				target["probe_source"] = "node"
 				target["tls_version"] = "TLS 1.3"
@@ -496,7 +509,7 @@ func writeLocalReview(w http.ResponseWriter, p realityPlan, jobs []localJob, now
 }
 
 func (j *localJob) matches(p realityPlan, t localSelection) bool {
-	return j != nil && (j.State == "ready" || j.State == "planned_ready" && j.siteIP != "" && j.Changed) && j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.revision == p.Revision && j.node == t.Node && j.agent == t.Agent && j.block == t.Block && j.siteIP == t.SiteIP && j.Target == t.Target && j.version == t.Version && t.Changed && j.Changed
+	return j != nil && (j.State == "ready" || j.State == "planned_ready" && j.siteIP != "" && j.Changed) && j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.revision == p.Revision && j.node == t.Node && j.agent == t.Agent && j.Block == t.Block && j.siteIP == t.SiteIP && j.Target == t.Target && j.version == t.Version && t.Changed && j.Changed
 }
 
 // A review or apply requires a fresh proof for every failing block.
@@ -512,10 +525,10 @@ func (s *LocalReality) proofs(ids string, p realityPlan, targets []localSelectio
 	byBlock := map[string]*localJob{}
 	for _, id := range parts {
 		j := s.jobs[id]
-		if j == nil || byBlock[j.block] != nil {
+		if j == nil || byBlock[j.Block] != nil {
 			return nil, false
 		}
-		byBlock[j.block] = j
+		byBlock[j.Block] = j
 	}
 	for _, t := range targets {
 		j := byBlock[t.Block]
@@ -554,7 +567,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(400)
 		return
 	}
-	p, targets, c := localPlan(r, read, flow)
+	p, targets, c := localPlan(r, read, flow, false)
 	if c != 200 {
 		w.WriteHeader(c)
 		return
