@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -77,6 +78,10 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
+	case "webserver.config":
+		result.Result, err = inspectWebConfig(ctx, policy, t.Payload)
+	case "security_services.install":
+		result.Result, err = installSecurityService(ctx, policy, t.Payload)
 	case "crowdsec.status":
 		var args struct {
 			Reason string `json:"reason"`
@@ -165,6 +170,15 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 			err = errors.New("egress changes are disabled for this registration")
 		} else {
 			result.Result, err = networkstatus.ApplyNativeGuard(ctx, policy.ManagedEgressNode, t.Payload)
+			// Only a validated, node-bound policy reaches the missing-binary error.
+			if errors.Is(err, networkstatus.ErrNftMissing) && policy.manageNodePackages {
+				if err = nodePackageSupport(); err == nil {
+					_, _, err = systemPackages().ensure(ctx, "nftables")
+				}
+				if err == nil {
+					result.Result, err = networkstatus.ApplyNativeGuard(ctx, policy.ManagedEgressNode, t.Payload)
+				}
+			}
 		}
 	default:
 		err = errors.New("unsupported production task")
@@ -207,6 +221,9 @@ func productionServices(ctx context.Context, raw json.RawMessage) (productionSer
 	units := []string{}
 	for _, name := range p.Services {
 		if container, ok := strings.CutPrefix(name, "docker:"); ok {
+			if !slices.Contains(units, "docker.service") {
+				units = append(units, "docker.service")
+			}
 			if !slices.Contains(servicestatus.Containers, container) {
 				return productionServiceList{}, errors.New("unsupported container name")
 			}
@@ -244,6 +261,14 @@ func productionServices(ctx context.Context, raw json.RawMessage) (productionSer
 			return productionServiceList{}, errors.New("service inspection timed out")
 		}
 		if strings.HasPrefix(name, "docker:") {
+			if states["docker.service"].State == "absent" {
+				_, sockErr := os.Stat("/var/run/docker.sock")
+				_, binErr := exec.LookPath("dockerd")
+				if errors.Is(sockErr, os.ErrNotExist) && errors.Is(binErr, exec.ErrNotFound) {
+					r = append(r, productionService{Service: servicestatus.Service{Name: name, State: "absent"}, Detail: "local Docker is not installed"})
+					continue
+				}
+			}
 			r = append(r, productionContainer(ctx, client, name))
 			continue
 		}

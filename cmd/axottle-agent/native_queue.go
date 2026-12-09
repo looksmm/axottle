@@ -23,17 +23,19 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
-	CascadeFirewall   *cascadeFirewall `json:"ufw_cascade,omitempty"`
-	Sites             sitePolicy       `json:"sites,omitempty"`
-	Geo               *geoPolicy       `json:"geodata,omitempty"`
-	agentID           string
-	Remnawave         *remnabackup.Policy `json:"remnawave,omitempty"`
-	WarpControl       *warpControl        `json:"warp_control,omitempty"`
-	publishMetrics    func(context.Context) error
-	ManagedEgressNode string              `json:"managed_egress_node"`
-	SystemdActions    map[string][]string `json:"systemd_actions,omitempty"`
-	RestartServices   []string            `json:"restart_services"`
-	ReceiptDir        string              `json:"receipt_directory"`
+	AllowNodePackages  *bool `json:"allow_node_packages,omitempty"`
+	manageNodePackages bool
+	CascadeFirewall    *cascadeFirewall `json:"ufw_cascade,omitempty"`
+	Sites              sitePolicy       `json:"sites,omitempty"`
+	Geo                *geoPolicy       `json:"geodata,omitempty"`
+	agentID            string
+	Remnawave          *remnabackup.Policy `json:"remnawave,omitempty"`
+	WarpControl        *warpControl        `json:"warp_control,omitempty"`
+	publishMetrics     func(context.Context) error
+	ManagedEgressNode  string              `json:"managed_egress_node"`
+	SystemdActions     map[string][]string `json:"systemd_actions,omitempty"`
+	RestartServices    []string            `json:"restart_services"`
+	ReceiptDir         string              `json:"receipt_directory"`
 }
 
 // A dedicated canary identity exercises the stable Engine's native queue.

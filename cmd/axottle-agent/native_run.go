@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +98,24 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 		return s, p, errors.New("local policy does not match this native enrollment")
 	}
 	p.agentID = s.AgentID
+	// An enrolled stable node can install the fixed distribution packages. Keep
+	// canary, imported restricted and Remnawave-only registrations read-only here.
+	p.manageNodePackages = s.Role == "node" && p.ManagedEgressNode == s.NodeID && s.SourcePanel != ""
+	if p.AllowNodePackages != nil {
+		p.manageNodePackages = s.Role == "node" && *p.AllowNodePackages
+	}
+	if p.manageNodePackages && p.SystemdActions == nil && p.ReceiptDir != "" {
+		for _, unit := range []string{"fail2ban.service", "crowdsec.service", "caddy.service"} {
+			if !slices.Contains(p.RestartServices, unit) {
+				p.RestartServices = append(p.RestartServices, unit)
+			}
+		}
+		p.SystemdActions = map[string][]string{
+			"nginx.service": {"start", "stop", "reload", "restart"}, "caddy.service": {"start", "stop", "reload", "restart"},
+			"fail2ban.service": {"start", "stop", "restart"}, "crowdsec.service": {"start", "stop", "restart"},
+			"warp-svc.service": {"start", "stop", "restart"},
+		}
+	}
 	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0 || len(p.SystemdActions) > 0 || p.Geo != nil || len(p.Sites) > 0 || p.CascadeFirewall != nil) {
 		return s, p, errors.New("Remnawave registration requires a database policy scoped to this connection")
 	}

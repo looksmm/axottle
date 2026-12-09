@@ -39,7 +39,7 @@ type GuardReport struct {
 }
 
 var guardID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-var errNftMissing = errors.New("nftables utility is not installed")
+var ErrNftMissing = errors.New("nftables utility is not installed")
 
 func guardPorts(ports []uint16) []uint16 {
 	p := slices.Clone(ports)
@@ -101,7 +101,7 @@ func loadGuard(ctx context.Context, run runner) (guardSnapshot, error) {
 	var s guardSnapshot
 	raw, st := run(ctx, "nft", "-j", "list", "tables")
 	if st == Missing {
-		return s, errNftMissing
+		return s, ErrNftMissing
 	}
 	items, ok := nftItems(raw)
 	if st != OK || !ok {
@@ -229,7 +229,7 @@ func NativeGuardStatus(ctx context.Context, raw json.RawMessage) (GuardReport, e
 		return GuardReport{}, e
 	}
 	s, e := loadGuard(ctx, command)
-	if errors.Is(e, errNftMissing) {
+	if errors.Is(e, ErrNftMissing) {
 		return GuardReport{Status: "unsupported", CheckedAt: time.Now().UTC(), DesiredHash: p.Hash, Reason: e.Error()}, nil
 	}
 	if e != nil {
