@@ -259,13 +259,62 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 	if len(selected) == 0 {
 		return p, nil, 422
 	}
-	for i := range selected {
-		if code := bindRealityAgent(r, read, &selected[i]); code != 200 {
+	for _, code := range bindRealityAgents(r, read, selected) {
+		if code != 200 {
 			return p, nil, code
 		}
 	}
 	code := bindRealityVersion(r, read, &p, selected)
 	return p, selected, code
+}
+
+// Limit concurrent reads against the same Engine. Results remain indexed in
+// plan order so partial failures are reported against the correct block.
+func parallelNodeReads(count int, work func(int)) {
+	if count <= 1 {
+		if count == 1 {
+			work(0)
+		}
+		return
+	}
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(3, count) {
+		workers.Go(func() {
+			for i := range jobs {
+				work(i)
+			}
+		})
+	}
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+}
+
+func bindRealityAgents(r *http.Request, read Reader, selected []localSelection) []int {
+	groups := make(map[string][]int)
+	var nodes []string
+	for i, t := range selected {
+		if len(groups[t.Node]) == 0 {
+			nodes = append(nodes, t.Node)
+		}
+		groups[t.Node] = append(groups[t.Node], i)
+	}
+	codes := make([]int, len(selected))
+	parallelNodeReads(len(nodes), func(n int) {
+		indexes := groups[nodes[n]]
+		binding := localSelection{Node: nodes[n]}
+		code := bindRealityAgent(r, read, &binding)
+		for _, i := range indexes {
+			codes[i] = code
+			if code == 200 {
+				selected[i].Agent, selected[i].Name = binding.Agent, binding.Name
+			}
+		}
+	})
+	return codes
 }
 
 func bindRealityAgent(r *http.Request, read Reader, s *localSelection) int {

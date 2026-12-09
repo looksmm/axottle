@@ -201,9 +201,10 @@ func (s *LocalReality) probePlan(r *http.Request, read Reader, p realityPlan, ta
 		done  <-chan struct{}
 	}
 	var wait []pending
+	codes := bindRealityAgents(r, read, targets)
 	for i := range targets {
 		t := &targets[i]
-		if bindRealityAgent(r, read, t) != 200 {
+		if codes[i] != 200 {
 			continue
 		}
 		s.mu.Lock()

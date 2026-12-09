@@ -43,6 +43,36 @@ func engineFixture(t *testing.T, version string, handler http.Handler) string {
 	return socket
 }
 
+func TestVerifiedSocketServesWhileHealthProbeWaits(t *testing.T) {
+	socket := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+	s, err := New(Config{Version: "v1", EngineSocket: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err, _ := s.compatible(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.probeMu.Lock()
+	goDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/nodes", nil))
+		goDone <- w.Code
+	}()
+	select {
+	case code := <-goDone:
+		s.probeMu.Unlock()
+		if code != 204 {
+			t.Fatal(code)
+		}
+	case <-time.After(time.Second):
+		s.probeMu.Unlock()
+		<-goDone
+		t.Fatal("verified socket waited on a health probe")
+	}
+}
+
 func TestStandaloneCore(t *testing.T) {
 	srv, err := New(Config{Version: "v1.2.3"})
 	if err != nil {

@@ -267,6 +267,49 @@ async function beforeApply(a,fetcher){
     }
   }catch{}
 }
+// Publication and the final post-apply receipt are separate durable events.
+// Only report the version after it matches the submitter's current draft.
+function watchApplyProgress(a, fetcher) {
+  const box=a.dialog;
+  let timer, badge, stopped=false;
+  const controller=new AbortController();
+  const live=()=>!stopped && submittedApply===a && box.isConnected && project()===a.workspace && location.pathname.match(flowPath)?.[1]===a.flow;
+  const display=text=>{
+    if(!badge){
+      badge=element('p','',diagText);
+      badge.setAttribute('role','status');
+      const body=box.querySelector('[data-ops-kind=listener]')||box;
+      body.append(badge);
+    }
+    badge.textContent=text;
+  };
+  const path='/api/v1/connection-units/'+encodeURIComponent(a.flow);
+  const get=async path=>{
+    const response=await fetcher(path,{headers:{'X-Axottle-Project':a.workspace},cache:'no-store',
+      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(6000)])});
+    if(response.ok)return response.json();
+  };
+  const check=async()=>{
+    if(!live())return;
+    if(!document.hidden){
+      if(!badge)display('Применение выполняется. Ожидаем подтверждение Engine.');
+      try{
+        const u=await get(path);
+        if(live() && u?.id===a.flow && u.project_id===a.workspace && u.active_version_id &&
+            a.previous!==undefined && u.active_version_id!==a.previous){
+          const v=await get(path+'/versions/'+encodeURIComponent(u.active_version_id));
+          if(live() && Number.isInteger(v?.version_number) && ['exact','recompiled'].includes(activeRevision(a,u,v,a.flow,a.workspace))){
+            display('Версия v'+v.version_number+' активна. Ожидаем итог проверок.');
+            return;
+          }
+        }
+      }catch{}
+    }
+    if(live())timer=setTimeout(check,20000);
+  };
+  timer=setTimeout(check,15000);
+  return ()=>{stopped=true; clearTimeout(timer); controller.abort(); badge?.remove();};
+}
 // Keep only the reviewed rule summary. Native compile/recheck can complete
 // after the dialog mounts, so update the same element on each compile response.
 let cascadeReview=null,cascadeCompileSequence=0;
@@ -286,7 +329,7 @@ function showCascadeReview(box,plan,flow,workspace){
   if(old)old.replaceWith(note);else box.prepend(note);
 }
 function watchNativeRequests(){
-  const original=window.fetch;
+  const original=panelReads(window.fetch.bind(window));
   window.fetch=function(input,init){
     const req=input instanceof Request?input:null,url=new URL(req?.url||input,location.href);
     const resource=url.origin===location.origin&&url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/(compile|compile-plan)$/);
@@ -319,7 +362,9 @@ function watchNativeRequests(){
       headers.set('X-Axottle-Apply-Receipt','2');
       const note=attempt.dialog.querySelector('[data-cascade-review]')?.dataset;
       if(note&&note.plan===attempt.id&&note.revision===attempt.revision&&note.workspace===attempt.workspace&&note.flow===attempt.flow)headers.set('X-Axottle-Cascade-Review',note.cascadeReview);
-      const response=await original.call(this,input,{...init,headers});
+      const finishProgress=watchApplyProgress(attempt,original.bind(this));
+      let response;
+      try{response=await original.call(this,input,{...init,headers});}finally{finishProgress();}
       if((response.ok||response.status===409) && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){
         let data;
         try{

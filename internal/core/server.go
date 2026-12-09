@@ -45,6 +45,7 @@ type Server struct {
 	engine          *enginebridge.Client
 	proxy           http.Handler
 	trustedProxies  []netip.Prefix
+	probeMu         sync.Mutex
 	statusMu        sync.Mutex
 	statusUntil     time.Time
 	statusErr       error
@@ -139,17 +140,23 @@ func (s *Server) compatible(ctx context.Context) (error, bool) {
 
 // A single in-flight probe and a short TTL bound public readiness work.
 func (s *Server) readiness(ctx context.Context) (error, bool) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
 	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
 	if time.Now().Before(s.statusUntil) {
-		return s.statusErr, s.statusDatabase
+		err, database := s.statusErr, s.statusDatabase
+		s.statusMu.Unlock()
+		return err, database
 	}
+	s.statusMu.Unlock()
 	// This probe is shared by other requests for its entire TTL. A browser
 	// closing its own request must not publish a canceled result for everyone.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var err error
 	database := false
+	var verified os.FileInfo
+	var until time.Time
 	if s.engine != nil {
 		before, _ := os.Stat(s.config.EngineSocket)
 		var id enginebridge.Identity
@@ -158,13 +165,12 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 			err = id.Validate(s.config.Version)
 		}
 		after, statErr := os.Stat(s.config.EngineSocket)
-		s.verifiedSocket = after
-		s.verifiedUntil = time.Time{}
+		verified = after
 		if err == nil {
 			if before == nil || statErr != nil || !os.SameFile(before, after) {
 				err = fmt.Errorf("engine listener changed during handshake")
 			} else {
-				s.verifiedUntil = time.Now().Add(15 * time.Second)
+				until = time.Now().Add(15 * time.Second)
 			}
 		}
 	}
@@ -172,6 +178,9 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 		err = s.config.Readiness(ctx)
 		database = err != nil
 	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.verifiedSocket, s.verifiedUntil = verified, until
 	s.statusErr, s.statusDatabase = err, database
 	s.statusUntil = time.Now().Add(time.Second)
 	return err, database

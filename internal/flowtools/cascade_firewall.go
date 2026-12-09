@@ -269,23 +269,32 @@ func ufwHost(s string) netip.Addr {
 	return publicHost(s)
 }
 func (s *LocalReality) hasGrant(r *http.Request, read Reader, g cascadeGrant) (bool, error) {
+	rules, err := s.grantRules(r, read, g)
+	return matchesGrant(rules, g), err
+}
+
+func (s *LocalReality) grantRules(r *http.Request, read Reader, g cascadeGrant) ([]networkstatus.Rule, error) {
 	var v struct {
 		Enabled bool
 		Rules   []networkstatus.Rule
 	}
 	if err := s.ufwTask(r, read, g, "status", struct{}{}, &v); err != nil {
-		return false, err
+		return nil, err
 	}
 	if !v.Enabled || v.Rules == nil {
-		return false, fmt.Errorf("%s: агент не подтвердил действующие правила UFW", g.Name)
+		return nil, fmt.Errorf("%s: агент не подтвердил действующие правила UFW", g.Name)
 	}
-	for _, rule := range v.Rules {
+	return v.Rules, nil
+}
+
+func matchesGrant(rules []networkstatus.Rule, g cascadeGrant) bool {
+	for _, rule := range rules {
 		to := strings.Fields(strings.TrimSuffix(rule.To, " (v6)"))
 		if rule.Action == "ALLOW IN" && ufwHost(rule.From) == g.Source && len(to) == 2 && ufwHost(to[0]) == g.Destination && to[1] == strconv.Itoa(g.Port)+"/tcp" {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 func (g cascadeGrant) payload() map[string]any {
 	return map[string]any{"action": "allow_port", "direction": "in", "protocol": "tcp", "port": g.Port, "source": g.Source.String(), "destination": g.Destination.String(), "protected_ports": []int{22}}
@@ -295,10 +304,11 @@ func (g cascadeGrant) payload() map[string]any {
 // native Engine retains ownership of its own scoped will_open operations.
 func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []cascadeGrant, current func() error) error {
 	nets := map[string]cascadeNetwork{}
-	var missing []cascadeGrant
-	for _, g := range grants {
+	byNode := map[string][]int{}
+	var nodes []string
+	for i, g := range grants {
 		for _, id := range []string{g.Upstream, g.Node} {
-			if _, ok := nets[id]; ok {
+			if _, seen := nets[id]; seen {
 				continue
 			}
 			var n cascadeNetwork
@@ -310,29 +320,42 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 		if !nets[g.Upstream].assigned(g.Source) || !nets[g.Upstream].assigned(g.NativeSource) || !nets[g.Node].assigned(g.Destination) {
 			return fmt.Errorf("%s → %s: адрес в плане отсутствует на интерфейсе ноды", g.SourceName, g.Name)
 		}
-		found, err := s.hasGrant(r, read, g)
+		if len(byNode[g.Node]) == 0 {
+			nodes = append(nodes, g.Node)
+		}
+		byNode[g.Node] = append(byNode[g.Node], i)
+	}
+	missing := make([]bool, len(grants))
+	errors := make([]error, len(grants))
+	parallelNodeReads(len(nodes), func(n int) {
+		indexes := byNode[nodes[n]]
+		rules, err := s.grantRules(r, read, grants[indexes[0]])
+		if err != nil {
+			errors[indexes[0]] = err
+			return
+		}
+		for _, i := range indexes {
+			g := grants[i]
+			if matchesGrant(rules, g) {
+				continue
+			}
+			if err := s.previewGrant(r, read, g); err != nil {
+				errors[i] = err
+				return
+			}
+			missing[i] = true
+		}
+	})
+	for _, err := range errors {
 		if err != nil {
 			return err
 		}
-		if found {
-			continue
-		}
-		var v struct {
-			Action   string
-			Enhanced *bool `json:"requires_enhanced_confirmation"`
-			Commands []string
-		}
-		if err := s.ufwTask(r, read, g, "preview", g.payload(), &v); err != nil {
-			return err
-		}
-		want := fmt.Sprintf("ufw allow in from %s to %s port %d proto tcp", g.Source, g.Destination, g.Port)
-		if v.Action != "allow_port" || v.Enhanced == nil || *v.Enhanced || !slices.Equal(v.Commands, []string{want}) {
-			return fmt.Errorf("%s: предварительная проверка агента не подтвердила адресное правило %s", g.Name, want)
-		}
-		missing = append(missing, g)
 	}
 	var confirmed []string
-	for _, g := range missing {
+	for i, g := range grants {
+		if !missing[i] {
+			continue
+		}
 		var err error
 		if err = current(); err == nil {
 			err = s.installGrant(r, read, g)
@@ -344,6 +367,22 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 			return err
 		}
 		confirmed = append(confirmed, g.Name)
+	}
+	return nil
+}
+
+func (s *LocalReality) previewGrant(r *http.Request, read Reader, g cascadeGrant) error {
+	var v struct {
+		Action   string
+		Enhanced *bool `json:"requires_enhanced_confirmation"`
+		Commands []string
+	}
+	if err := s.ufwTask(r, read, g, "preview", g.payload(), &v); err != nil {
+		return err
+	}
+	want := fmt.Sprintf("ufw allow in from %s to %s port %d proto tcp", g.Source, g.Destination, g.Port)
+	if v.Action != "allow_port" || v.Enhanced == nil || *v.Enhanced || !slices.Equal(v.Commands, []string{want}) {
+		return fmt.Errorf("%s: предварительная проверка агента не подтвердила адресное правило %s", g.Name, want)
 	}
 	return nil
 }
