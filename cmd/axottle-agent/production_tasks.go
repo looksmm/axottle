@@ -91,6 +91,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		if err = strictTask(t.Payload, &args); err == nil {
 			result.Result, err = networkstatus.InspectFail2Ban(ctx)
 		}
+	case "decoy.remove":
+		result.Result, err = productionSiteRuntime().remove(ctx, t, policy.Sites)
 	case "decoy.install":
 		result.Result, err = productionSiteRuntime().install(ctx, t, policy.Sites)
 	case "decoy.verify":
