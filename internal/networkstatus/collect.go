@@ -132,7 +132,9 @@ func sockets(ctx context.Context, run runner, ipv6 bool, filter ...string) Famil
 }
 
 var defaultPolicies = regexp.MustCompile(`^Default: (allow|deny|reject|disabled) \(incoming\), (allow|deny|reject|disabled) \(outgoing\), (allow|deny|reject|disabled) \(routed\)$`)
-var ruleLine = regexp.MustCompile(`^(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)( IN| OUT| FWD)?\s{2,}(.+)$`)
+
+// UFW leaves one space after a destination that fills its display column.
+var ruleLine = regexp.MustCompile(`^(.+?)[ \t]+(ALLOW|DENY|REJECT|LIMIT)( IN| OUT| FWD)?\s{2,}(.+)$`)
 
 func boolRef(v bool) *bool { return &v }
 func firewall(ctx context.Context, run runner) UFW {

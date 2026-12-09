@@ -202,6 +202,7 @@ func (n cascadeNetwork) assigned(ip netip.Addr) bool {
 type firewallTask struct {
 	ID, Kind, Status string
 	Node             string `json:"node_id"`
+	ErrorMessage     string `json:"error_message"`
 	Result           json.RawMessage
 }
 
@@ -233,6 +234,15 @@ func (s *LocalReality) ufwTask(r *http.Request, read Reader, g cascadeGrant, kin
 			}
 			return nil
 		case "queued", "leased", "running", "pending", "sent", "dispatched", "in_progress", "assigned", "processing", "claimed":
+		case "failed":
+			// Only expose recognized diagnostics. Agent errors can contain command output.
+			switch t.ErrorMessage {
+			case "UFW status unavailable or incomplete":
+				return fmt.Errorf("%s: агент не смог прочитать полную таблицу UFW (%s)", g.Name, id)
+			case "UFW policy changed while reading", "inconsistent UFW rule list", "incomplete UFW rule list":
+				return fmt.Errorf("%s: списки правил UFW разошлись при проверке (%s)", g.Name, id)
+			}
+			fallthrough
 		default:
 			return fmt.Errorf("%s: задача %s завершилась со статусом %s (%s)", g.Name, kind, t.Status, id)
 		}

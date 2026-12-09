@@ -41,3 +41,36 @@ func TestNativeUFWRequiresMatchingNumberedRules(t *testing.T) {
 		t.Error(got, err)
 	}
 }
+
+func TestNativeUFWLongIPv6Destination(t *testing.T) {
+	// UFW 0.36 prints the destination in a 26-character, left-aligned
+	// column followed by a single space, even when it overflows that column.
+	const destination = "2a12:bec4:1460:468::2 2053/tcp"
+	const source = "2a04:bac0:2000:4a0::1"
+	const row = destination + " ALLOW IN    " + source
+	numbered := "[ 1] " + row
+	read := func(_ context.Context, _ string, args ...string) ([]byte, Status) {
+		switch strings.Join(args, " ") {
+		case "status verbose":
+			return []byte("Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\nTo  Action  From\n" + row), OK
+		case "status numbered":
+			return []byte("Status: active\n" + numbered), OK
+		case "app list":
+			return []byte("Available applications:"), OK
+		case "--version":
+			return []byte("ufw 0.36.2"), OK
+		case "show --no-pager --property=ActiveState,UnitFileState -- ufw.service":
+			return []byte("ActiveState=active\nUnitFileState=enabled"), OK
+		}
+		return nil, Failed
+	}
+	got, err := inspectNativeUFW(t.Context(), read)
+	want := Rule{To: destination, Action: "ALLOW IN", From: source}
+	if err != nil || !got.Enabled || len(got.Rules) != 1 || got.Rules[0].Rule != want || got.Rules[0].Number != "1" {
+		t.Fatalf("IPv6 rule not confirmed: %+v, %v", got.Rules, err)
+	}
+	numbered = strings.Replace(numbered, "ALLOW IN", "DENY IN", 1)
+	if _, err := inspectNativeUFW(t.Context(), read); err == nil {
+		t.Fatal("mismatched action accepted")
+	}
+}
