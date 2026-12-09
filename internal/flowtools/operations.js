@@ -478,6 +478,7 @@ function opsMount(parent,key,init,first=false) {
 }
 function opsControls(){
   const url=location.pathname;
+  mountNodeDirectory();
   if(!url.startsWith('/new'))return;
   connectFleetUpdate();
   mountRealityDefaults();
