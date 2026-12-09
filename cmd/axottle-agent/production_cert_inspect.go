@@ -18,6 +18,8 @@ import (
 )
 
 type certCheckRequest struct {
+	Domain   string `json:"domain,omitempty"`
+	DomainID string `json:"node_domain_id,omitempty"`
 	Path     string `json:"path"`
 	Key      string `json:"key_path"`
 	Expected string `json:"expected_server_name"`
@@ -52,6 +54,17 @@ func inspectNodeCert(ctx context.Context, p nativePolicy, raw json.RawMessage) (
 	}
 	if !p.nodeServices || (q.Path == "") == (q.Address == "") {
 		return nil, errors.New("укажите файл или адрес этой ноды")
+	}
+	if q.DomainID != "" && !nativeTaskID.MatchString(q.DomainID) {
+		return nil, errors.New("неверный идентификатор домена ноды")
+	}
+	if q.Domain != "" {
+		if !siteDomain(q.Domain) || q.Expected != "" && !strings.EqualFold(q.Domain, q.Expected) {
+			return nil, errors.New("ожидаемое имя сертификата отличается от домена ноды")
+		}
+		if q.Expected == "" {
+			q.Expected = q.Domain
+		}
 	}
 	name := q.Expected
 	if name == "" {
