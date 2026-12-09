@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/looksmm/axottle/internal/flowtools"
 )
 
 // The native header polls these two JSON reports in every open tab. Keep at
@@ -123,10 +125,7 @@ func (s *Server) serveHealthPoll(w http.ResponseWriter, r *http.Request) {
 	if entry.header != nil {
 		// Check the current native session again so logout and role changes take
 		// effect before another request can use this administrator snapshot.
-		var account struct {
-			Admin bool `json:"is_admin"`
-		}
-		if s.engine.ReadJSON(r, "/api/v1/auth/me", &account) == 200 && account.Admin {
+		if flowtools.IsBootstrap(r, s.engine.ReadJSON) {
 			polls.mu.Lock()
 			valid := polls.entries[key] == entry && time.Now().Before(entry.until)
 			polls.mu.Unlock()

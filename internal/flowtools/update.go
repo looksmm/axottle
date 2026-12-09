@@ -11,6 +11,11 @@ type session struct {
 	Permissions []string
 }
 
+// IsBootstrap verifies the current Engine session for administrator-only reads.
+func IsBootstrap(r *http.Request, read Reader) bool {
+	return authorize(r, read, "") == http.StatusOK
+}
+
 func authorize(r *http.Request, read Reader, permission string) int {
 	var u session
 	if status := read(r, "/api/v1/auth/me", &u); status != 200 {
