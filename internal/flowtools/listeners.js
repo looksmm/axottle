@@ -267,9 +267,46 @@ async function beforeApply(a,fetcher){
     }
   }catch{}
 }
+// Keep only the reviewed rule summary. Native compile/recheck can complete
+// after the dialog mounts, so update the same element on each compile response.
+let cascadeReview=null,cascadeCompileSequence=0;
+function showCascadeReview(box,plan,flow,workspace){
+  if(!box?.isConnected||project()!==workspace)return;
+  const old=box.querySelector('[data-cascade-review]');
+  if(!plan||plan.bundle_id!==flow||plan.project_id!==workspace||plan.status!=='compiled'||!Array.isArray(plan.cascade_firewall_review?.rules)){
+    old?.remove();return;
+  }
+  const {token,rules}=plan.cascade_firewall_review;
+  if(!/^[a-f0-9]{64}$/.test(token)||!rules.length)return;
+  if(old?.dataset.cascadeReview===token)return;
+  const note=element('div','','grid gap-1');note.dataset.cascadeReview=token;
+  Object.assign(note.dataset,{plan:plan.id,revision:plan.revision,flow,workspace});
+  opsText(note,'При подтверждении агент проверит и при необходимости добавит адресные правила UFW.');
+  for(const row of rules)opsText(note,row);
+  if(old)old.replaceWith(note);else box.prepend(note);
+}
 function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
+    const req=input instanceof Request?input:null,url=new URL(req?.url||input,location.href);
+    const compileFlow=url.origin===location.origin&&url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/compile$/)?.[1];
+    if(compileFlow&&(init?.method||req?.method||'GET').toUpperCase()==='POST'){
+      const sequence=++cascadeCompileSequence,workspace=project();
+      cascadeReview=null;
+      const panelBox=()=>document.querySelector('[role=dialog] [data-ops-kind=listener]');
+      showCascadeReview(panelBox(),null,compileFlow,workspace);
+      return original.call(this,input,init).then(async response=>{
+        if(response.ok)try{
+          const plan=await response.clone().json();
+          if(sequence===cascadeCompileSequence&&plan.bundle_id===compileFlow&&plan.project_id===workspace){
+            const {bundle_id,project_id,status,id,revision,cascade_firewall_review}=plan;
+            cascadeReview={bundle_id,project_id,status,id,revision,cascade_firewall_review};
+            if(location.pathname.match(flowPath)?.[1]===compileFlow)showCascadeReview(panelBox(),cascadeReview,compileFlow,workspace);
+          }
+        }catch{}
+        return response;
+      });
+    }
     let site;
     try{site=nativeSiteInstall(input,init);}catch{}
     if(site)return handleSiteInstall(site,input,init,original.bind(this));
@@ -278,6 +315,8 @@ function watchNativeRequests(){
     if(attempt)return beforeApply(attempt,original.bind(this)).then(async()=>{
       const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
       headers.set('X-Axottle-Apply-Receipt','2');
+      const note=attempt.dialog.querySelector('[data-cascade-review]')?.dataset;
+      if(note&&note.plan===attempt.id&&note.revision===attempt.revision&&note.workspace===attempt.workspace&&note.flow===attempt.flow)headers.set('X-Axottle-Cascade-Review',note.cascadeReview);
       const response=await original.call(this,input,{...init,headers});
       if((response.ok||response.status===409) && response.headers.get('X-Axottle-Apply-Receipt')==='verified'){
         let data;
@@ -581,6 +620,11 @@ function mountTransitListeners(flow) {
       choose.onchange=async()=>{if(saving||stale)return;for(const child of [...out.children])if(!initial.includes(child))child.remove();await display(rows[Number(choose.value)]);};
       await display(rows[Number(choose.value)]);
     }
+    const workspace=project(),sequenceAtOpen=cascadeCompileSequence;
+    if(cascadeReview?.bundle_id===flow&&cascadeReview.project_id===workspace)showCascadeReview(box,cascadeReview,flow,workspace);
+    else void readPlan().then(plan=>{
+      live();if(cascadeCompileSequence===sequenceAtOpen&&!cascadeReview)showCascadeReview(box,plan,flow,workspace);
+    }).catch(()=>{});
     opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
   });
   const box=root.querySelector('[data-ops-kind=listener]');

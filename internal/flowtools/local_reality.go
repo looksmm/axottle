@@ -39,7 +39,7 @@ type realityPlan struct {
 		}
 	}
 	DNS      struct{ Status string } `json:"dns_preflight"`
-	Firewall struct{ Status string } `json:"firewall_preflight"`
+	Firewall cascadeFirewallPlan     `json:"firewall_preflight"`
 	Reality  struct {
 		Status  string
 		Targets []struct {
@@ -50,9 +50,21 @@ type realityPlan struct {
 		}
 	} `json:"reality_preflight"`
 	Profiles []struct {
-		Block map[string]string   `json:"inbound_block_ids"`
-		Nodes map[string][]string `json:"inbound_node_ids"`
-		Body  struct {
+		SourceNodes    []string            `json:"node_ids"`
+		OutboundBlocks map[string]string   `json:"outbound_block_ids"`
+		DestNodes      map[string][]string `json:"outbound_node_ids"`
+		Block          map[string]string   `json:"inbound_block_ids"`
+		Nodes          map[string][]string `json:"inbound_node_ids"`
+		Body           struct {
+			Outbounds []struct {
+				Tag, SendThrough string
+				Settings         struct {
+					VNext []struct {
+						Port    int
+						Address string
+					}
+				}
+			}
 			Inbounds []struct {
 				Tag, Listen, Protocol string
 				Port                  int
@@ -220,6 +232,7 @@ type localJob struct {
 	expires                                             time.Time
 }
 type LocalReality struct {
+	PostTask func(*http.Request, string, any, any) int
 	mu       sync.Mutex
 	jobs     map[string]*localJob
 	previews map[planKey]*preflightRun
@@ -511,7 +524,13 @@ func (j *localJob) matches(p realityPlan, t localSelection) bool {
 
 // A review or apply requires a fresh proof for every failing block.
 func (s *LocalReality) proofs(ids string, p realityPlan, targets []localSelection) ([]localJob, bool) {
-	if p.Firewall.Status != "ready" || len(ids) > 32*33 {
+	if p.Firewall.Status != "ready" {
+		return nil, false
+	}
+	return s.nodeProofs(ids, p, targets)
+}
+func (s *LocalReality) nodeProofs(ids string, p realityPlan, targets []localSelection) ([]localJob, bool) {
+	if len(ids) > 32*33 {
 		return nil, false
 	}
 	parts := strings.Split(ids, ",")
@@ -541,7 +560,19 @@ func (s *LocalReality) proofs(ids string, p realityPlan, targets []localSelectio
 // Preserve the operator's native options and the normal Engine receipt.
 const LocalProofHeader = "X-Axottle-Local-Reality-Proof"
 
+type localApplyInput struct {
+	Plan         string `json:"expected_compile_plan_id"`
+	Revision     string `json:"expected_compile_revision"`
+	Force        bool   `json:"force_apply"`
+	Subscription bool   `json:"enable_remnawave_serve_json_at_base_subscription,omitempty"`
+	Recreate     bool   `json:"force_recreate_remnawave_resources,omitempty"`
+	ConfirmDNS   bool   `json:"confirm_unresolved_dns,omitempty"`
+}
+
 func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler) {
+	s.applyPrepared(w, r, read, apply, nil)
+}
+func (s *LocalReality) applyPrepared(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler, prepared []cascadeGrant) {
 	w.Header().Set("Cache-Control", "no-store")
 	flow := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/connection-units/"), "/apply")
 	if !identifier.MatchString(flow) || r.Method != "POST" || r.URL.Path != "/api/v1/connection-units/"+flow+"/apply" || !sameSite(r) {
@@ -552,14 +583,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(c)
 		return
 	}
-	var input struct {
-		Plan         string `json:"expected_compile_plan_id"`
-		Revision     string `json:"expected_compile_revision"`
-		Force        bool   `json:"force_apply"`
-		Subscription bool   `json:"enable_remnawave_serve_json_at_base_subscription,omitempty"`
-		Recreate     bool   `json:"force_recreate_remnawave_resources,omitempty"`
-		ConfirmDNS   bool   `json:"confirm_unresolved_dns,omitempty"`
-	}
+	var input localApplyInput
 	if !readOnlyJSON(r, w, &input) {
 		w.WriteHeader(400)
 		return
@@ -573,7 +597,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(409)
 		return
 	}
-	if p.Firewall.Status != "ready" {
+	if p.Firewall.Status != "ready" && !p.samePendingGrants(prepared) {
 		response(w, 409, map[string]string{"message": "Для каскада требуется подтверждение правил сетевого экрана."})
 		return
 	}
@@ -584,7 +608,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 	s.mu.Lock()
 	now := time.Now()
 	s.expire(now)
-	if _, ok := s.proofs(r.Header.Get(LocalProofHeader), p, targets); !ok {
+	if _, ok := s.nodeProofs(r.Header.Get(LocalProofHeader), p, targets); !ok {
 		s.mu.Unlock()
 		http.Error(w, "Проверка устарела или план уже отправлен. Откройте актуальный план.", 409)
 		return
@@ -602,6 +626,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 	payload, _ := json.Marshal(input)
 	next := r.Clone(r.Context())
 	next.Header.Del(LocalProofHeader)
+	next.Header.Del(cascadeReviewHeader)
 	next.Body = io.NopCloser(bytes.NewReader(payload))
 	next.ContentLength = int64(len(payload))
 	next.Header.Set("Content-Type", "application/json")
