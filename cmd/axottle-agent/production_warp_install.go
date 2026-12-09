@@ -18,6 +18,8 @@ import (
 )
 
 type warpInstallRequest struct {
+	InspectOnly bool   `json:"inspect_only,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 	Backend     string `json:"backend"`
 	Interface   string `json:"interface"`
 	Port        uint16 `json:"port"`
@@ -57,6 +59,9 @@ func decodeWarpInstall(raw []byte, c *warpControl) (warpInstallRequest, error) {
 	dec.DisallowUnknownFields()
 	if !json.Valid(raw) || dec.Decode(&a) != nil {
 		return a, errors.New("invalid WARP installation parameters")
+	}
+	if a.InspectOnly {
+		a.CheckOnly = true
 	}
 	if a.Backend == "" || a.Backend == "auto" {
 		a.Backend = c.Backend

@@ -78,6 +78,25 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
+	case "cert.inspect":
+		result.Result, err = inspectNodeCert(ctx, policy, t.Payload)
+	case "cert.issue":
+		result.Result, err = issueNodeCert(ctx, policy, t.Payload)
+	case "conntrack.snapshot":
+		result.Result, err = nativeConntrack(ctx, t.Payload)
+	case "remnanode.update":
+		result.Result, err = updateRemnaNode(ctx, policy, t)
+		releaseDetail = result.Result
+	case "remnanode.install":
+		result.Result, err = installRemnaNode(ctx, policy, t)
+	case "performance.check":
+		result.Result, err = nativePerformanceCheck(ctx, t.Payload)
+	case "performance.plan", "performance.apply", "performance.rollback":
+		result.Result, err = kernelTuning().run(ctx, policy, t)
+	case "security.apply":
+		result.Result, err = nativeSecurityProfile(ctx, policy, t)
+	case "security.check":
+		result.Result, err = nativeSecurityCheck(ctx, t.Payload)
 	case "webserver.config":
 		result.Result, err = inspectWebConfig(ctx, policy, t.Payload)
 	case "security_services.install":
@@ -109,6 +128,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		}
 	case "geo.sync", "geo.verify":
 		result.Result, err = nativeGeo(ctx, t, policy.Geo, geoHTTPClient())
+	case "qos.apply", "qos.revoke":
+		result.Result, err = nativeQoSAction(ctx, policy, t)
 	case "qos.status":
 		var args struct {
 			Reason string `json:"reason"`
@@ -116,6 +137,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		if err = strictTask(t.Payload, &args); err == nil {
 			result.Result, err = networkstatus.InspectNativeQoS(ctx)
 		}
+	case "haproxy.install", "haproxy.inspect", "haproxy.apply", "haproxy.commit", "haproxy.rollback", "haproxy.drain", "haproxy.resume":
+		result.Result, err = nativeHAControl(ctx, policy, t)
 	case "haproxy.status":
 		result.Result, err = inspectHAProxy(ctx, t.Payload)
 	case "systemd.inspect":
@@ -152,8 +175,14 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.Result, err = controlNativeWarp(ctx, policy.WarpControl, t)
 	case "warp.status":
 		result.Result, err = productionWarp(ctx, t.Payload)
+	case "fail2ban.preview", "fail2ban.ban_ip", "fail2ban.unban_ip", "fail2ban.set_jail_param", "fail2ban.service_action", "crowdsec.preview", "crowdsec.service_action", "ufw.delete_rule", "ufw.set_policy", "ufw.service_action":
+		result.Result, err = nodeSecurityAction(ctx, policy, t)
 	case "ufw.preview", "ufw.apply_rule":
-		result.Result, err = nativeCascadeRule(ctx, t, policy)
+		if policy.nodeServices && !policy.CascadeFirewall.matches(t.Payload) {
+			result.Result, err = nodeSecurityAction(ctx, policy, t)
+		} else {
+			result.Result, err = nativeCascadeRule(ctx, t, policy)
+		}
 	case "ufw.status":
 		var p struct{ Reason string }
 		dec := json.NewDecoder(bytes.NewReader(t.Payload))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -26,13 +28,14 @@ type webConfigResult struct {
 }
 
 func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMessage) (webConfigResult, error) {
-	var q struct{ Service, Action, Path string }
+	var q struct{ Service, Action, Path, Content, Revision string }
 	var r webConfigResult
-	if !policy.manageNodePackages || strictTask(raw, &q) != nil {
+	if !(policy.nodeServices || policy.manageNodePackages) || strictTask(raw, &q) != nil {
 		return r, errors.New("web server inspection requires a registered node and valid parameters")
 	}
-	if q.Action != "read" && q.Action != "inspect" {
-		return r, errors.New("supported web server operations: read and inspect")
+	edit := q.Action == "validate" || q.Action == "apply"
+	if q.Action != "read" && q.Action != "inspect" && !edit {
+		return r, errors.New("unknown web server configuration operation")
 	}
 	var cmd string
 	var args []string
@@ -53,14 +56,27 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 		return r, errors.New("select the service's main configuration file")
 	}
 	if err := trustedSiteDir(filepath.Dir(r.Path)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !edit && errors.Is(err, os.ErrNotExist) {
 			r.Output = "Конфигурация отсутствует на ноде."
 			return r, nil
 		}
 		return r, err
 	}
+	if edit {
+		if !policy.nodeServices || policy.ReceiptDir == "" {
+			return r, errors.New("для редактирования нужна регистрация администратора ноды")
+		}
+		if len(q.Content) == 0 || len(q.Content) > 256<<10 || !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
+			return r, errors.New("неверный размер или кодировка конфигурации")
+		}
+		lock, e := lockServiceChanges(policy.ReceiptDir)
+		if e != nil {
+			return r, e
+		}
+		defer lock.Close()
+	}
 	f, err := os.OpenFile(r.Path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) {
+	if !edit && errors.Is(err, os.ErrNotExist) {
 		r.Output = "Конфигурация отсутствует на ноде."
 		return r, nil
 	}
@@ -84,6 +100,71 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 	r.Content = string(data)
 	r.Files = []string{r.Path}
 	r.Revision = fmt.Sprintf("%x", sha256.Sum256(data))
+	if edit {
+		if q.Revision == "" {
+			return r, errors.New("перед изменением загрузите текущую версию")
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(q.Content)))
+		if q.Revision != r.Revision && !(q.Action == "apply" && digest == r.Revision) {
+			return r, errors.New("конфигурация изменилась: обновите редактор")
+		}
+		if !bytes.Equal(webStructure(q.Service, r.Content), webStructure(q.Service, q.Content)) {
+			return r, errors.New("этот редактор поддерживает изменение лимитов, тайм-аутов и рабочих процессов; остальные директивы требуют настройки на ноде")
+		}
+		stage, e := os.CreateTemp(filepath.Dir(r.Path), ".axottle-config-*")
+		if e != nil {
+			return r, e
+		}
+		defer os.Remove(stage.Name())
+		_, e = stage.WriteString(q.Content)
+		e = errors.Join(e, stage.Close())
+		if e != nil {
+			return r, e
+		}
+		if q.Service == "nginx.service" {
+			args = []string{"-t", "-c", stage.Name()}
+		} else {
+			args = []string{"validate", "--config", stage.Name(), "--adapter", "caddyfile"}
+		}
+		_, r.Valid = nodeStatusCommand(ctx, cmd, args...)
+		if !r.Valid {
+			r.Content = q.Content
+			r.Output = "Проверка синтаксиса завершилась ошибкой"
+			if q.Action == "apply" {
+				return r, errors.New(r.Output)
+			}
+			return r, nil
+		}
+		r.Output = "Синтаксис корректен."
+		if q.Action == "validate" {
+			r.Content = q.Content
+			return r, nil
+		}
+		if r.Revision != digest {
+			if owner.Gid != 0 {
+				return r, errors.New("конфигурация использует отдельную группу владельца")
+			}
+			latest, e := readBoundedRegularFile(r.Path, maximum)
+			if e != nil || !bytes.Equal(latest, data) {
+				return r, errors.New("файл изменён параллельно")
+			}
+			if e = replaceNodeFile(r.Path, []byte(q.Content), info.Mode().Perm()); e != nil {
+				return r, e
+			}
+			if _, e = runSystemctl(ctx, "reload", "--", q.Service); e != nil {
+				restore := replaceNodeFile(r.Path, data, info.Mode().Perm())
+				if restore == nil {
+					_, restore = runSystemctl(ctx, "reload", "--", q.Service)
+				}
+				return r, errors.Join(e, restore)
+			}
+		}
+		r.Applied = true
+		r.Content = q.Content
+		r.Revision = digest
+		r.Output = "Сохранено"
+		return r, nil
+	}
 	if q.Action == "inspect" {
 		_, r.Valid = nodeStatusCommand(ctx, cmd, args...)
 		if r.Valid {
@@ -95,4 +176,17 @@ func inspectWebConfig(ctx context.Context, policy nativePolicy, raw json.RawMess
 		}
 	}
 	return r, nil
+}
+
+// Erase only values of individually understood directives. All other bytes,
+// including block structure, referenced files and executable modules, must match.
+var nginxScalar = regexp.MustCompile(`(?m)^([ \t]*(?:worker_processes|worker_connections|keepalive_timeout|keepalive_requests|client_max_body_size|client_body_timeout|client_header_timeout|send_timeout|proxy_read_timeout|proxy_send_timeout|proxy_connect_timeout)[ \t]+)(?:auto|[0-9]{1,9}[smhdkKMG]?)([ \t]*;[ \t]*)$`)
+var caddyScalar = regexp.MustCompile(`(?m)^([ \t]*(?:read_timeout|write_timeout|idle_timeout|dial_timeout|response_header_timeout|read_header|read_body|write|idle)[ \t]+)[0-9]{1,8}(?:ms|s|m|h)([ \t]*)$`)
+
+func webStructure(service, content string) []byte {
+	re := nginxScalar
+	if service == "caddy.service" {
+		re = caddyScalar
+	}
+	return re.ReplaceAll([]byte(content), []byte("${1}<value>${2}"))
 }

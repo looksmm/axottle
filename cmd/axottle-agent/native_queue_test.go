@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -121,5 +122,27 @@ func TestNativeTaskMustMatchAddressedRegistration(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("executed %d jobs", calls)
+	}
+}
+
+func TestClosedTaskReleasesQueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	var polls int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent/v1/tasks/poll":
+			polls++
+			fmt.Fprintf(w, `{"id":"job%d","kind":"placeholder","payload":{}}`, polls)
+		case "/agent/v1/tasks/job1/result":
+			w.WriteHeader(http.StatusGone)
+		case "/agent/v1/tasks/job2/result":
+			w.WriteHeader(204)
+			cancel()
+		}
+	}))
+	defer s.Close()
+	if e := serveNativeQueue(ctx, s.Client(), s.URL, "fixture", nativePolicy{}); e != nil || polls != 2 {
+		t.Fatal(e, polls)
 	}
 }
