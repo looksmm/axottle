@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func grantFixture(t *testing.T) string {
@@ -53,13 +54,32 @@ func TestIPv6GrantScope(t *testing.T) {
 }
 
 func TestScopedFirewallNativeApply(t *testing.T) {
-	for _, scenario := range []string{"missing rule", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body"} {
+	for _, scenario := range []string{"missing rule", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body", "timeout recovers", "timeout persists", "slow firewall", "edited canvas", "native ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			db := testPreflight{raw: grantFixture(t)}
 			var s LocalReality
-			var calls, writes, native int
+			var calls, writes, native, nativePlans int
+			var lastError string
 			installed := scenario == "existing rule"
 			read := func(r *http.Request, path string, out any) int {
+				if strings.HasSuffix(path, "/compile-plan") {
+					nativePlans++
+					if scenario == "timeout persists" || scenario == "timeout recovers" && nativePlans == 1 {
+						blocked := strings.NewReplacer(`"status":"changes_required"`, `"status":"blocked"`, `"status":"will_open"`, `"status":"check_failed","message":"Agent: context deadline exceeded"`).Replace(db.raw)
+						*out.(*json.RawMessage) = []byte(blocked)
+						return 200
+					}
+					if scenario == "native ready" {
+						*out.(*json.RawMessage) = []byte(strings.NewReplacer("changes_required", "ready", "will_open", "ready").Replace(db.raw))
+						return 200
+					}
+				}
+				if strings.HasSuffix(path, "/graph") && scenario == "edited canvas" && calls > 0 {
+					if json.Unmarshal([]byte(`{"id":"graph","bundle_id":"flow","version_id":"draft","updated_at":"new-stamp"}`), out) != nil {
+						t.Fatal("invalid graph")
+					}
+					return 200
+				}
 				if !strings.HasSuffix(path, "/network") {
 					return db.read(r, path, out)
 				}
@@ -83,7 +103,7 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 			}
 			s.PostTask = func(_ *http.Request, path string, body, out any) int {
 				calls++
-				if path != "/api/v1/nodes/node/agent/tasks/sync" {
+				if path != "/api/v1/nodes/node/agent/tasks" {
 					t.Fatal(path)
 				}
 				b := body.(map[string]any)
@@ -112,12 +132,19 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 							t.Fatal("unconfirmed")
 						}
 						installed = scenario != "readback missing"
+						if scenario == "slow firewall" {
+							s.mu.Lock()
+							for _, job := range s.jobs {
+								job.expires = time.Now().Add(-time.Second)
+							}
+							s.mu.Unlock()
+						}
 						result = map[string]bool{"applied": true}
 					}
 				default:
 					t.Fatal(b["kind"])
 				}
-				raw, _ := json.Marshal(map[string]any{"ok": true, "result": result})
+				raw, _ := json.Marshal(map[string]any{"id": "task", "kind": b["kind"], "node_id": "node", "status": "succeeded", "result": result})
 				if json.Unmarshal(raw, out) != nil {
 					t.Fatal("invalid agent response")
 				}
@@ -155,20 +182,44 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 				if !s.ApplyPreview(w, r, read, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { native++; w.WriteHeader(200) })) {
 					t.Fatal("not handled")
 				}
+				lastError = w.Body.String()
 				return w.Code
 			}
-			code := apply()
+			var code int
+			if scenario == "slow firewall" {
+				done := make(chan int, 1)
+				go func() { done <- apply() }()
+				answerNode(t, &s, "node", "ready")
+				code = <-done
+			} else {
+				code = apply()
+			}
 			switch scenario {
-			case "missing rule", "existing rule":
+			case "missing rule", "existing rule", "slow firewall", "timeout recovers", "native ready":
 				wantWrites := 0
-				if scenario == "missing rule" {
+				if scenario != "existing rule" {
 					wantWrites = 1
 				}
 				if code != 200 || native != 1 || writes != wantWrites {
 					t.Fatal(code, native, writes)
 				}
+				wantPlans := 1
+				if scenario == "timeout recovers" {
+					wantPlans = 2
+				}
+				if nativePlans != wantPlans {
+					t.Fatalf("expensive preflight count %d want %d", nativePlans, wantPlans)
+				}
 				if apply() == 200 || native != 1 {
 					t.Fatal("duplicate dispatch")
+				}
+			case "timeout persists":
+				if nativePlans != 2 || code != 422 || native != 0 || calls != 0 || !strings.Contains(lastError, "deadline exceeded") || !strings.Contains(lastError, "NE") {
+					t.Fatal(code, nativePlans, lastError)
+				}
+			case "edited canvas":
+				if code != 409 || writes != 0 || native != 0 || !strings.Contains(lastError, "холст") {
+					t.Fatal(code, writes, native, lastError)
 				}
 			case "readback missing":
 				if code != 409 || native != 0 || writes != 1 {
@@ -218,13 +269,70 @@ func TestAllFirewallPreviewsPrecedeWrites(t *testing.T) {
 			writes++
 			return 403
 		}
+		value = strings.Replace(value, `"ok":true`, fmt.Sprintf(`"id":"job","node_id":%q,"status":"succeeded","kind":%q`, strings.Split(path, "/")[4], body.(map[string]any)["kind"]), 1)
 		if json.Unmarshal([]byte(value), out) != nil {
 			t.Fatal("bad result")
 		}
 		return 200
 	}
-	err := s.prepareGrants(httptest.NewRequest("POST", "/", nil), read, gs, func() bool { return true })
+	err := s.prepareGrants(httptest.NewRequest("POST", "/", nil), read, gs, func() error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "GE") || previews != 2 || writes != 0 {
 		t.Fatal(err, previews, writes)
+	}
+}
+
+func TestQueuedFirewallTaskUsesOneID(t *testing.T) {
+	var s LocalReality
+	var posts, reads int
+	s.PostTask = func(r *http.Request, path string, body, out any) int {
+		posts++
+		if path != "/api/v1/nodes/dest/agent/tasks" {
+			t.Fatal(path)
+		}
+		*out.(*firewallTask) = firewallTask{ID: "one", Node: "dest", Kind: "ufw.status", Status: "leased"}
+		return 201
+	}
+	read := func(r *http.Request, path string, out any) int {
+		reads++
+		if path != "/api/v1/nodes/dest/agent/tasks/one" {
+			t.Fatal(path)
+		}
+		if reads == 1 {
+			return 503
+		}
+		*out.(*firewallTask) = firewallTask{ID: "one", Node: "dest", Kind: "ufw.status", Status: "succeeded", Result: json.RawMessage(`{"enabled":true}`)}
+		return 200
+	}
+	var result struct{ Enabled bool }
+	err := s.ufwTask(httptest.NewRequest("POST", "/", nil), read, cascadeGrant{Node: "dest"}, "status", struct{}{}, &result)
+	if posts != 1 || reads != 2 || err != nil || !result.Enabled {
+		t.Fatal(posts, reads, err)
+	}
+}
+
+func TestPoolEditInvalidatesFirewallApproval(t *testing.T) {
+	rev := "first"
+	read := func(_ *http.Request, path string, out any) int {
+		raw := `{"id":"graph","version_id":"draft","bundle_id":"flow","updated_at":"same","blocks":[{"data":{"node_group_id":"pool"}}]}`
+		if path == "/api/v1/node-groups/pool" {
+			raw = fmt.Sprintf(`{"id":"pool","revision":%q}`, rev)
+		}
+		if json.Unmarshal([]byte(raw), out) != nil {
+			t.Fatal("invalid fixture")
+		}
+		return 200
+	}
+	req := httptest.NewRequest("POST", "/", nil)
+	scope, err := readGraphScope(req, read, "flow", "draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := planKey{flow: "flow", draft: "draft"}
+	if err = scope.check(req, read, key); err != nil {
+		t.Fatal(err)
+	}
+	rev = "second"
+	if err = scope.check(req, read, key); err == nil || !strings.Contains(err.Error(), "пул") {
+		t.Fatal("stale pool", err)
 	}
 }

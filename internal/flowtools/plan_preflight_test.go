@@ -53,6 +53,8 @@ func (db *testPreflight) read(_ *http.Request, path string, out any) int {
 		value = `{"permissions":["nodes.operate","connection_units.apply"]}`
 	case "/api/v1/connection-units/flow/compile-plan":
 		value = db.raw
+	case "/api/v1/connection-units/flow/graph":
+		value = `{"id":"graph","bundle_id":"flow","version_id":"draft","updated_at":"stamp","blocks":[]}`
 	case "/api/v1/connection-units/flow":
 		value = `{"draft_version_id":"draft","state":{"applied":{"transition":"idle"},"desired":{"has_unapplied_changes":true}}}`
 	default:

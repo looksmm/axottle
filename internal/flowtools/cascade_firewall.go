@@ -1,6 +1,7 @@
 package flowtools
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/looksmm/axottle/internal/networkstatus"
 )
@@ -16,18 +18,18 @@ import (
 type cascadeFirewallPlan struct {
 	Status string
 	Rules  []struct {
-		Status, Protocol string
-		Port             int
-		Enabled          bool     `json:"ufw_enabled"`
-		Type             string   `json:"block_type"`
-		Blocks           []string `json:"block_ids"`
-		Node             string   `json:"node_id"`
-		Name             string   `json:"node_name"`
-		Target           string   `json:"target_address"`
-		Mode             string   `json:"source_mode"`
-		Upstream         string   `json:"source_node_id"`
-		SourceName       string   `json:"source_name"`
-		NativeSource     string   `json:"source_address"`
+		Status, Protocol, Message string
+		Port                      int
+		Enabled                   bool     `json:"ufw_enabled"`
+		Type                      string   `json:"block_type"`
+		Blocks                    []string `json:"block_ids"`
+		Node                      string   `json:"node_id"`
+		Name                      string   `json:"node_name"`
+		Target                    string   `json:"target_address"`
+		Mode                      string   `json:"source_mode"`
+		Upstream                  string   `json:"source_node_id"`
+		SourceName                string   `json:"source_name"`
+		NativeSource              string   `json:"source_address"`
 	}
 }
 
@@ -138,11 +140,42 @@ func (p *realityPlan) firewallGrants() ([]cascadeGrant, bool) {
 			grants = append(grants, g)
 		}
 	}
+	slices.SortFunc(grants, func(a, b cascadeGrant) int {
+		if c := strings.Compare(a.Node, b.Node); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Upstream, b.Upstream); c != 0 {
+			return c
+		}
+		if c := a.Source.Compare(b.Source); c != 0 {
+			return c
+		}
+		if c := a.Destination.Compare(b.Destination); c != 0 {
+			return c
+		}
+		return a.Port - b.Port
+	})
 	return grants, len(grants) > 0 && len(grants) <= 32
 }
-func (p *realityPlan) samePendingGrants(grants []cascadeGrant) bool {
-	actual, ok := p.firewallGrants()
-	return ok && len(grants) > 0 && slices.Equal(actual, grants)
+
+// A rule may already have been installed while the operator was reviewing
+// the plan. Reconstruct the approved tuple even for that ready row, because
+// a native IPv4 rule alone does not establish that the IPv6 rule is present.
+func (p realityPlan) acceptsGrants(reviewed []cascadeGrant) bool {
+	if p.Firewall.Status != "ready" && p.Firewall.Status != "changes_required" {
+		return false
+	}
+	if len(reviewed) > 0 {
+		p.Firewall.Rules = slices.Clone(p.Firewall.Rules)
+		for i, r := range p.Firewall.Rules {
+			if r.Status == "ready" && slices.ContainsFunc(reviewed, func(g cascadeGrant) bool { return r.Node == g.Node && r.Upstream == g.Upstream && r.Port == g.Port }) {
+				p.Firewall.Rules[i].Status = "will_open"
+			}
+		}
+		p.Firewall.Status = "changes_required"
+	}
+	grants, ok := p.firewallGrants()
+	return ok && slices.Equal(grants, reviewed)
 }
 
 type cascadeNetwork struct {
@@ -165,18 +198,59 @@ func (n cascadeNetwork) assigned(ip netip.Addr) bool {
 	}
 	return false
 }
-func (s *LocalReality) ufwTask(r *http.Request, g cascadeGrant, kind string, payload any, result any) error {
+
+type firewallTask struct {
+	ID, Kind, Status string
+	Node             string `json:"node_id"`
+	Result           json.RawMessage
+}
+
+// Each native task has a durable ID. A busy agent may lease it after the
+// /tasks/sync wait has timed out. Poll the same job; never resubmit a write.
+func (s *LocalReality) ufwTask(r *http.Request, read Reader, g cascadeGrant, kind string, payload, result any) error {
 	if s.PostTask == nil {
 		return fmt.Errorf("%s: проверка UFW недоступна", g.Name)
 	}
-	reply := struct {
-		OK     bool
-		Result any
-	}{Result: result}
-	if c := s.PostTask(r, "/api/v1/nodes/"+g.Node+"/agent/tasks/sync", map[string]any{"kind": "ufw." + kind, "payload": payload}, &reply); c != 200 || !reply.OK || reply.Result == nil {
-		return fmt.Errorf("%s: агент не подтвердил ufw.%s (HTTP %d). Подробности в журнале задач ноды", g.Name, kind, c)
+	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+	defer cancel()
+	req := r.WithContext(ctx)
+	path := "/api/v1/nodes/" + g.Node + "/agent/tasks"
+	kind = "ufw." + kind
+	var t firewallTask
+	code := s.PostTask(req, path, map[string]any{"kind": kind, "payload": payload}, &t)
+	if code < 200 || code >= 300 || !identifier.MatchString(t.ID) {
+		return fmt.Errorf("%s: не удалось подтвердить создание задачи %s (HTTP %d)", g.Name, kind, code)
 	}
-	return nil
+	id := t.ID
+	for {
+		if t.ID != id || t.Node != g.Node || t.Kind != kind {
+			return fmt.Errorf("%s: ответ агента не соответствует задаче %s", g.Name, id)
+		}
+		switch t.Status {
+		case "succeeded":
+			if len(t.Result) == 0 || string(t.Result) == "null" || result != nil && json.Unmarshal(t.Result, result) != nil {
+				return fmt.Errorf("%s: некорректный результат задачи %s", g.Name, id)
+			}
+			return nil
+		case "queued", "leased", "running", "pending", "sent", "dispatched", "in_progress", "assigned", "processing", "claimed":
+		default:
+			return fmt.Errorf("%s: задача %s завершилась со статусом %s (%s)", g.Name, kind, t.Status, id)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: агент не подтвердил %s за отведённое время (%s)", g.Name, kind, id)
+		case <-time.After(1500 * time.Millisecond):
+		}
+		var latest firewallTask
+		code = read(req, path+"/"+id, &latest)
+		if code == 502 || code == 503 || code == 504 {
+			continue
+		}
+		if code != 200 {
+			return fmt.Errorf("%s: не удалось получить результат %s (HTTP %d)", g.Name, id, code)
+		}
+		t = latest
+	}
 }
 func ufwHost(s string) netip.Addr {
 	if p, e := netip.ParsePrefix(s); e == nil && p.Bits() == p.Addr().BitLen() {
@@ -184,12 +258,12 @@ func ufwHost(s string) netip.Addr {
 	}
 	return publicHost(s)
 }
-func (s *LocalReality) hasGrant(r *http.Request, g cascadeGrant) (bool, error) {
+func (s *LocalReality) hasGrant(r *http.Request, read Reader, g cascadeGrant) (bool, error) {
 	var v struct {
 		Enabled bool
 		Rules   []networkstatus.Rule
 	}
-	if err := s.ufwTask(r, g, "status", struct{}{}, &v); err != nil {
+	if err := s.ufwTask(r, read, g, "status", struct{}{}, &v); err != nil {
 		return false, err
 	}
 	if !v.Enabled || v.Rules == nil {
@@ -209,7 +283,7 @@ func (g cascadeGrant) payload() map[string]any {
 
 // Validate every participant and agent preview before the first write. The
 // native Engine retains ownership of its own scoped will_open operations.
-func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []cascadeGrant, current func() bool) error {
+func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []cascadeGrant, current func() error) error {
 	nets := map[string]cascadeNetwork{}
 	var missing []cascadeGrant
 	for _, g := range grants {
@@ -226,7 +300,7 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 		if !nets[g.Upstream].assigned(g.Source) || !nets[g.Upstream].assigned(g.NativeSource) || !nets[g.Node].assigned(g.Destination) {
 			return fmt.Errorf("%s → %s: адрес в плане отсутствует на интерфейсе ноды", g.SourceName, g.Name)
 		}
-		found, err := s.hasGrant(r, g)
+		found, err := s.hasGrant(r, read, g)
 		if err != nil {
 			return err
 		}
@@ -238,7 +312,7 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 			Enhanced *bool `json:"requires_enhanced_confirmation"`
 			Commands []string
 		}
-		if err := s.ufwTask(r, g, "preview", g.payload(), &v); err != nil {
+		if err := s.ufwTask(r, read, g, "preview", g.payload(), &v); err != nil {
 			return err
 		}
 		want := fmt.Sprintf("ufw allow in from %s to %s port %d proto tcp", g.Source, g.Destination, g.Port)
@@ -250,10 +324,8 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 	var confirmed []string
 	for _, g := range missing {
 		var err error
-		if !current() {
-			err = fmt.Errorf("План изменился. Откройте свежий предварительный просмотр.")
-		} else {
-			err = s.installGrant(r, g)
+		if err = current(); err == nil {
+			err = s.installGrant(r, read, g)
 		}
 		if err != nil {
 			if len(confirmed) > 0 {
@@ -268,12 +340,12 @@ func (s *LocalReality) prepareGrants(r *http.Request, read Reader, grants []casc
 
 // An agent can lose the write response after committing the change. Inspect
 // the actual tuple once before deciding whether another attempt is needed.
-func (s *LocalReality) installGrant(r *http.Request, g cascadeGrant) error {
+func (s *LocalReality) installGrant(r *http.Request, read Reader, g cascadeGrant) error {
 	payload := g.payload()
 	payload["confirmed"] = true
 	payload["enhanced_confirmed"] = false
-	writeErr := s.ufwTask(r, g, "apply_rule", payload, nil)
-	found, checkErr := s.hasGrant(r, g)
+	writeErr := s.ufwTask(r, read, g, "apply_rule", payload, nil)
+	found, checkErr := s.hasGrant(r, read, g)
 	if found && checkErr == nil {
 		return nil
 	}

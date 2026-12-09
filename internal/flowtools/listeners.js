@@ -289,16 +289,18 @@ function watchNativeRequests(){
   const original=window.fetch;
   window.fetch=function(input,init){
     const req=input instanceof Request?input:null,url=new URL(req?.url||input,location.href);
-    const compileFlow=url.origin===location.origin&&url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/compile$/)?.[1];
-    if(compileFlow&&(init?.method||req?.method||'GET').toUpperCase()==='POST'){
-      const sequence=++cascadeCompileSequence,workspace=project();
-      cascadeReview=null;
+    const resource=url.origin===location.origin&&url.pathname.match(/^\/api\/v1\/connection-units\/([\w-]+)\/(compile|compile-plan)$/);
+    const method=(init?.method||req?.method||'GET').toUpperCase();
+    const writing=resource?.[2]==='compile'&&method==='POST';
+    if(resource&&(writing||resource[2]==='compile-plan'&&method==='GET')){
+      const compileFlow=resource[1],workspace=project();
+      const sequence=writing?++cascadeCompileSequence:cascadeCompileSequence;
       const panelBox=()=>document.querySelector('[role=dialog] [data-ops-kind=listener]');
-      showCascadeReview(panelBox(),null,compileFlow,workspace);
+      if(writing){cascadeReview=null;showCascadeReview(panelBox(),null,compileFlow,workspace);}
       return original.call(this,input,init).then(async response=>{
         if(response.ok)try{
           const plan=await response.clone().json();
-          if(sequence===cascadeCompileSequence&&plan.bundle_id===compileFlow&&plan.project_id===workspace){
+          if(sequence===cascadeCompileSequence&&(writing||!cascadeReview||cascadeReview.bundle_id!==compileFlow||cascadeReview.project_id!==workspace)&&plan.bundle_id===compileFlow&&plan.project_id===workspace){
             const {bundle_id,project_id,status,id,revision,cascade_firewall_review}=plan;
             cascadeReview={bundle_id,project_id,status,id,revision,cascade_firewall_review};
             if(location.pathname.match(flowPath)?.[1]===compileFlow)showCascadeReview(panelBox(),cascadeReview,compileFlow,workspace);
@@ -620,11 +622,8 @@ function mountTransitListeners(flow) {
       choose.onchange=async()=>{if(saving||stale)return;for(const child of [...out.children])if(!initial.includes(child))child.remove();await display(rows[Number(choose.value)]);};
       await display(rows[Number(choose.value)]);
     }
-    const workspace=project(),sequenceAtOpen=cascadeCompileSequence;
+    const workspace=project();
     if(cascadeReview?.bundle_id===flow&&cascadeReview.project_id===workspace)showCascadeReview(box,cascadeReview,flow,workspace);
-    else void readPlan().then(plan=>{
-      live();if(cascadeCompileSequence===sequenceAtOpen&&!cascadeReview)showCascadeReview(box,plan,flow,workspace);
-    }).catch(()=>{});
     opsButton(controls,'Проверить порты каскада',async()=>{if(!saving&&!stale)await check();});
   });
   const box=root.querySelector('[data-ops-kind=listener]');
