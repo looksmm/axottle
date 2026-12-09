@@ -23,6 +23,8 @@ type nodeResult struct {
 	largest    int
 }
 type preflightRun struct {
+	plan                realityPlan
+	targets             []localSelection
 	grants              []cascadeGrant
 	eligible, preparing bool
 	scope               graphScope
@@ -136,7 +138,9 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 			}
 			delete(s.previews, oldest)
 		}
-		run = &preflightRun{eligible: eligible, done: make(chan struct{}), created: now, grants: grants}
+		cachedPlan := p
+		cachedPlan.document = nil
+		run = &preflightRun{plan: cachedPlan, targets: slices.Clone(targets), eligible: eligible, done: make(chan struct{}), created: now, grants: grants}
 		if s.previews == nil {
 			s.previews = make(map[planKey]*preflightRun)
 		}
@@ -149,16 +153,14 @@ func (s *LocalReality) planResults(r *http.Request, read Reader, p realityPlan, 
 			var scope graphScope
 			var scopeErr error
 			var scopeWG sync.WaitGroup
-			if len(grants) > 0 {
-				scopeWG.Add(1)
-				go func() {
-					defer scopeWG.Done()
-					scope, scopeErr = readGraphScope(r.Clone(ctx), read, p.Flow, p.Draft)
-				}()
-			}
+			scopeWG.Add(1)
+			go func() {
+				defer scopeWG.Done()
+				scope, scopeErr = readGraphScope(r.Clone(ctx), read, p.Flow, p.Draft)
+			}()
 			results := s.probePlan(r.Clone(ctx), read, p, owned)
 			scopeWG.Wait()
-			if scopeErr != nil {
+			if scopeErr != nil && len(grants) > 0 {
 				results = resultStates(owned, "graph_unavailable")
 			}
 			s.mu.Lock()

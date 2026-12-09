@@ -34,6 +34,8 @@ func TestNativePlanPreflightThroughCore(t *testing.T) {
 			io.WriteString(w, plan)
 		case root:
 			io.WriteString(w, `{"draft_version_id":"draft","state":{"applied":{"transition":"idle"}}}`)
+		case root + "/graph":
+			io.WriteString(w, `{"id":"graph","bundle_id":"flow","version_id":"draft","updated_at":"stamp","blocks":[]}`)
 		case "/api/v1/auth/me":
 			io.WriteString(w, `{"permissions":["nodes.operate"]}`)
 		case "/api/v1/nodes/node":

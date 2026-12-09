@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -116,25 +117,61 @@ func (p realityPlan) readinessError(code int) string {
 }
 
 // Each step is pinned to the same draft, active version and agent identities.
-// A slow firewall task can outlive a TLS measurement; renew only the evidence,
-// without recompiling the Flow or repeating firewall changes.
+// Reuse the compiled plan cached in preflightRun instead of triggering another
+// expensive GET /compile-plan (which re-runs live node checks in Engine).
+// Fast metadata checks (graph/pool stamps, unit draft version, agent bindings)
+// ensure nothing changed since review, and Engine still validates
+// expected_compile_plan_id and expected_compile_revision atomically on apply.
 func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, read Reader, apply http.Handler, input localApplyInput, key planKey, run *preflightRun) {
 	fail := func(code int, msg string) { response(w, code, map[string]string{"message": msg}) }
-	p, targets, code := s.localPlan(r, read, key.flow, false)
-	if code == 422 && p.key() == key && p.firewallTimedOut() {
-		p, targets, code = s.localPlan(r, read, key.flow, false)
-	}
-	if code != 200 {
-		if code == 422 && p.Firewall.Status == "blocked" {
-			response(w, code, map[string]string{"code": "flow.firewall_preflight_failed", "message": p.readinessError(code)})
-			return
-		}
-		fail(code, p.readinessError(code))
-		return
-	}
-	if p.key() != key {
+	p := run.plan
+	if p.key() != key || len(run.targets) == 0 {
 		fail(409, "У текущего плана другая версия. Откройте актуальный черновик.")
 		return
+	}
+	next := r.Clone(r.Context())
+	next.Header.Set("X-Axottle-Action", "flow-tools")
+
+	targets := slices.Clone(run.targets)
+	var (
+		scopeErr    error
+		versionCode int
+		versionSlot = make([]localSelection, 1)
+		agentCodes  []int
+		wg          sync.WaitGroup
+	)
+	if run.scope.graph != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scopeErr = run.scope.check(next, read, key)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		versionCode = bindRealityVersion(next, read, &p, versionSlot)
+	}()
+	agentCodes = s.bindRealityAgents(next, read, targets, nil)
+	wg.Wait()
+
+	if scopeErr != nil {
+		fail(409, scopeErr.Error())
+		return
+	}
+	for _, code := range agentCodes {
+		if code != 200 {
+			fail(code, p.readinessError(code))
+			return
+		}
+	}
+	if versionCode != 200 {
+		fail(versionCode, p.readinessError(versionCode))
+		return
+	}
+	for i := range targets {
+		targets[i].Version = versionSlot[0].Version
+		targets[i].Changed = versionSlot[0].Changed
 	}
 	if !targets[0].Changed {
 		fail(409, "Эта конфигурация уже активна.")
@@ -166,8 +203,6 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 			return
 		}
 	}
-	next := r.Clone(r.Context())
-	next.Header.Set("X-Axottle-Action", "flow-tools")
 	fresh := func() error {
 		s.mu.Lock()
 		s.expire(time.Now())
@@ -204,14 +239,25 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 		return nil
 	}
 	guard := func() error {
-		if err := run.scope.check(next, read, key); err != nil {
-			return err
+		if run.scope.graph != "" {
+			if err := run.scope.check(next, read, key); err != nil {
+				return err
+			}
 		}
 		check := slices.Clone(targets)
-		if bindRealityVersion(next, read, &p, check) != 200 || !check[0].Changed || check[0].Version != targets[0].Version {
+		vSlot := make([]localSelection, 1)
+		var vCode int
+		var gWG sync.WaitGroup
+		gWG.Add(1)
+		go func() {
+			defer gWG.Done()
+			vCode = bindRealityVersion(next, read, &p, vSlot)
+		}()
+		codes := s.bindRealityAgents(next, read, check, nil)
+		gWG.Wait()
+		if vCode != 200 || !vSlot[0].Changed || vSlot[0].Version != targets[0].Version {
 			return fmt.Errorf("Изменилась активная версия Flow или уже идёт применение.")
 		}
-		codes := s.bindRealityAgents(next, read, check, nil)
 		for i := range check {
 			if codes[i] != 200 || check[i].Agent != targets[i].Agent {
 				return fmt.Errorf("%s · не удалось подтвердить привязку агента.", targets[i].Target.SNI)
@@ -219,20 +265,14 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 		}
 		return nil
 	}
-	if len(grants) > 0 {
-		// localPlan just verified the active version and agent bindings above.
-		// Keep the full guard immediately before each write and final dispatch.
-		if err := run.scope.check(next, read, key); err != nil {
-			fail(409, err.Error())
-			return
-		}
-	}
 	if err := fresh(); err != nil {
 		fail(409, err.Error())
 		return
 	}
 	if len(grants) > 0 {
+		wrote := false
 		beforeWrite := func() error {
+			wrote = true
 			if err := fresh(); err != nil {
 				return err
 			}
@@ -242,9 +282,11 @@ func (s *LocalReality) applyReviewed(w http.ResponseWriter, r *http.Request, rea
 			response(w, 409, map[string]string{"code": "flow.firewall_prepare_failed", "message": err.Error()})
 			return
 		}
-		if err := beforeWrite(); err != nil {
-			fail(409, err.Error())
-			return
+		if wrote {
+			if err := beforeWrite(); err != nil {
+				fail(409, err.Error())
+				return
+			}
 		}
 	}
 	s.dispatchChecked(w, next, apply, input, p, targets)

@@ -273,12 +273,20 @@ func TestPlanResultCannotAuthorizeAnotherDraftAfterCompile(t *testing.T) {
 	go func() { done <- db.compile(t, &s, "POST") }()
 	answerNode(t, &s, "node", "ready")
 	<-done
-	db.raw = strings.Replace(realityFixture, `"revision":"rev"`, `"revision":"edited"`, 1)
+	edited := func(r *http.Request, path string, out any) int {
+		if path == "/api/v1/connection-units/flow/graph" {
+			if json.Unmarshal([]byte(`{"id":"graph","bundle_id":"flow","version_id":"draft","updated_at":"edited-stamp","blocks":[]}`), out) != nil {
+				return 502
+			}
+			return 200
+		}
+		return db.read(r, path, out)
+	}
 	r := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/flow/apply", strings.NewReader(`{"expected_compile_plan_id":"plan","expected_compile_revision":"rev"}`))
 	r.Header.Set("X-Axottle-Project", "project")
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	if !s.ApplyPreview(w, r, db.read, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("dispatched stale plan") })) || w.Code != 409 {
+	if !s.ApplyPreview(w, r, edited, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("dispatched stale plan") })) || w.Code != 409 {
 		t.Fatal(w.Code)
 	}
 }

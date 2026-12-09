@@ -55,7 +55,7 @@ func TestIPv6GrantScope(t *testing.T) {
 }
 
 func TestScopedFirewallNativeApply(t *testing.T) {
-	for _, scenario := range []string{"missing rule", "single entry notice", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body", "timeout recovers", "timeout persists", "slow firewall", "edited canvas", "native ready"} {
+	for _, scenario := range []string{"missing rule", "single entry notice", "existing rule", "unreviewed", "changed plan", "denied", "unsafe preview", "readback missing", "bad body", "slow firewall", "edited canvas"} {
 		t.Run(scenario, func(t *testing.T) {
 			db := testPreflight{raw: grantFixture(t)}
 			if scenario == "single entry notice" {
@@ -68,17 +68,8 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 			read := func(r *http.Request, path string, out any) int {
 				if strings.HasSuffix(path, "/compile-plan") {
 					nativePlans++
-					if scenario == "timeout persists" || scenario == "timeout recovers" && nativePlans == 1 {
-						blocked := strings.NewReplacer(`"status":"changes_required"`, `"status":"blocked"`, `"status":"will_open"`, `"status":"check_failed","message":"Agent: context deadline exceeded"`).Replace(db.raw)
-						*out.(*json.RawMessage) = []byte(blocked)
-						return 200
-					}
-					if scenario == "native ready" {
-						*out.(*json.RawMessage) = []byte(strings.NewReplacer("changes_required", "ready", "will_open", "ready").Replace(db.raw))
-						return 200
-					}
 				}
-				if strings.HasSuffix(path, "/graph") && scenario == "edited canvas" && calls > 0 {
+				if strings.HasSuffix(path, "/graph") && (scenario == "edited canvas" && calls > 0 || scenario == "changed plan") {
 					if json.Unmarshal([]byte(`{"id":"graph","bundle_id":"flow","version_id":"draft","updated_at":"new-stamp"}`), out) != nil {
 						t.Fatal("invalid graph")
 					}
@@ -202,7 +193,7 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 				code = apply()
 			}
 			switch scenario {
-			case "missing rule", "single entry notice", "existing rule", "slow firewall", "timeout recovers", "native ready":
+			case "missing rule", "single entry notice", "existing rule", "slow firewall":
 				wantWrites := 0
 				if scenario != "existing rule" {
 					wantWrites = 1
@@ -210,19 +201,11 @@ func TestScopedFirewallNativeApply(t *testing.T) {
 				if code != 200 || native != 1 || writes != wantWrites {
 					t.Fatal(code, native, writes)
 				}
-				wantPlans := 1
-				if scenario == "timeout recovers" {
-					wantPlans = 2
-				}
-				if nativePlans != wantPlans {
-					t.Fatalf("expensive preflight count %d want %d", nativePlans, wantPlans)
+				if nativePlans != 0 {
+					t.Fatalf("unexpected redundant compile-plan calls: %d", nativePlans)
 				}
 				if apply() == 200 || native != 1 {
 					t.Fatal("duplicate dispatch")
-				}
-			case "timeout persists":
-				if nativePlans != 2 || code != 422 || native != 0 || calls != 0 || !strings.Contains(lastError, "deadline exceeded") || !strings.Contains(lastError, "NE") {
-					t.Fatal(code, nativePlans, lastError)
 				}
 			case "edited canvas":
 				if code != 409 || writes != 0 || native != 0 || !strings.Contains(lastError, "холст") {
