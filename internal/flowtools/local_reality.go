@@ -2,7 +2,9 @@ package flowtools
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -232,13 +234,14 @@ type localJob struct {
 	expires                                             time.Time
 }
 type LocalReality struct {
+	Database *sql.DB
 	PostTask func(*http.Request, string, any, any) int
 	mu       sync.Mutex
 	jobs     map[string]*localJob
 	previews map[planKey]*preflightRun
 }
 
-func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (realityPlan, []localSelection, int) {
+func (s *LocalReality) localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (realityPlan, []localSelection, int) {
 	var p realityPlan
 	var selected []localSelection
 	root := "/api/v1/connection-units/" + flow
@@ -259,7 +262,7 @@ func localPlan(r *http.Request, read Reader, flow string, diagnostic bool) (real
 	if len(selected) == 0 {
 		return p, nil, 422
 	}
-	for _, code := range bindRealityAgents(r, read, selected) {
+	for _, code := range s.bindRealityAgents(r, read, selected) {
 		if code != 200 {
 			return p, nil, code
 		}
@@ -293,7 +296,7 @@ func parallelNodeReads(count int, work func(int)) {
 	workers.Wait()
 }
 
-func bindRealityAgents(r *http.Request, read Reader, selected []localSelection) []int {
+func (s *LocalReality) bindRealityAgents(r *http.Request, read Reader, selected []localSelection) []int {
 	groups := make(map[string][]int)
 	var nodes []string
 	for i, t := range selected {
@@ -302,11 +305,15 @@ func bindRealityAgents(r *http.Request, read Reader, selected []localSelection) 
 		}
 		groups[t.Node] = append(groups[t.Node], i)
 	}
+	var names map[string]string
+	if len(nodes) > 1 {
+		names = s.operatorNodeNames(r, read)
+	}
 	codes := make([]int, len(selected))
 	parallelNodeReads(len(nodes), func(n int) {
 		indexes := groups[nodes[n]]
 		binding := localSelection{Node: nodes[n]}
-		code := bindRealityAgent(r, read, &binding)
+		code := bindRealityAgent(r, read, &binding, names)
 		for _, i := range indexes {
 			codes[i] = code
 			if code == 200 {
@@ -317,15 +324,43 @@ func bindRealityAgents(r *http.Request, read Reader, selected []localSelection) 
 	return codes
 }
 
-func bindRealityAgent(r *http.Request, read Reader, s *localSelection) int {
-	var n node
-	if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
-		return c
+// A privileged catalog read replaces the full monitoring and security document
+// for each node. A missing row or unavailable database falls back to native reads.
+func (s *LocalReality) operatorNodeNames(r *http.Request, read Reader) map[string]string {
+	project := r.Header.Get("X-Axottle-Project")
+	if s.Database == nil || !identifier.MatchString(project) {
+		return nil
 	}
-	if n.ID != s.Node {
-		return 409
+	var account session
+	if read(r, "/api/v1/auth/me", &account) != 200 || !account.Admin {
+		return nil
 	}
-	s.Name = n.Name
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	rows, err := directoryRows(ctx, s.Database, project)
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]string, len(rows))
+	for _, row := range rows {
+		names[row.ID] = row.Name
+	}
+	return names
+}
+
+func bindRealityAgent(r *http.Request, read Reader, s *localSelection, names map[string]string) int {
+	if name, ok := names[s.Node]; ok {
+		s.Name = name
+	} else {
+		var n node
+		if c := read(r, "/api/v1/nodes/"+s.Node, &n); c != 200 {
+			return c
+		}
+		if n.ID != s.Node {
+			return 409
+		}
+		s.Name = n.Name
+	}
 	var a struct {
 		Agent *struct {
 			ID   string
@@ -446,7 +481,7 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 		}
 		return
 	}
-	p, targets, c := localPlan(r, read, flow, op == "checks")
+	p, targets, c := s.localPlan(r, read, flow, op == "checks")
 	if c != 200 {
 		response(w, c, map[string]string{"error": "ineligible"})
 		return
@@ -634,7 +669,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 		w.WriteHeader(400)
 		return
 	}
-	p, targets, c := localPlan(r, read, flow, false)
+	p, targets, c := s.localPlan(r, read, flow, false)
 	if c != 200 {
 		w.WriteHeader(c)
 		return

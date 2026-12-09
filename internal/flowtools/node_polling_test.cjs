@@ -33,3 +33,14 @@ test('cancelled waiter leaves other readers alive; a hidden refresh wakes when v
   one.abort();await assert.rejects(a,{name:'AbortError'});await tick();assert.equal(calls.length,1);
   page.hidden=false;page.dispatchEvent(new Event('visibilitychange'));await b;assert.equal(calls.length,2);assert.equal(calls[1].aborted,false);
 });
+test('opening a directory link cancels only the outstanding full list',async()=>{
+  const page=tab();const controls=[];
+  const f=ctx.panelReads(async(u,o)=>new Promise((resolve,reject)=>{
+    controls.push({signal:o.signal,resolve});
+    o.signal.addEventListener('abort',()=>reject(o.signal.reason),{once:true});
+  }),page);
+  const a=f('/api/v1/nodes'),b=f('/api/v1/nodes/one');await tick();
+  page.dispatchEvent(new Event('axottle-directory-open'));
+  await assert.rejects(a,{name:'AbortError'});assert.equal(controls[1].signal.aborted,false);
+  controls[1].resolve(Response.json({}));await b;
+});

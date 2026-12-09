@@ -32,7 +32,9 @@ func TestBindingsOverlapAndPreserveEachTarget(t *testing.T) {
 		}
 		return 200
 	}
-	go func() { done <- bindRealityAgents(httptest.NewRequest("GET", "/", nil), reader, targets) }()
+	go func() {
+		done <- new(LocalReality).bindRealityAgents(httptest.NewRequest("GET", "/", nil), reader, targets)
+	}()
 	seen := map[string]bool{}
 	for range 2 {
 		select {
@@ -47,5 +49,24 @@ func TestBindingsOverlapAndPreserveEachTarget(t *testing.T) {
 	codes := <-done
 	if !seen["west"] || !seen["east"] || len(reached) != 0 || codes[0] != 200 || codes[1] != 403 || codes[2] != 200 || targets[0].Agent != "agent" || targets[1].Agent != "" || targets[2].Agent != "agent" || targets[2].Block != "third" {
 		t.Fatal(codes, targets, seen)
+	}
+}
+
+func TestDirectoryNameStillRequiresNativeAgentBinding(t *testing.T) {
+	next := localSelection{Node: "n"}
+	for _, code := range []int{403, 200} {
+		read := func(_ *http.Request, path string, out any) int {
+			if path != "/api/v1/nodes/n/agent" {
+				t.Fatal(path)
+			}
+			json.Unmarshal([]byte(`{"agent":{"id":"a","node_id":"n"}}`), out)
+			return code
+		}
+		if got := bindRealityAgent(httptest.NewRequest("GET", "/", nil), read, &next, map[string]string{"n": "Name"}); got != code {
+			t.Fatal(got)
+		}
+		if code == 403 && next.Agent != "" || code == 200 && (next.Agent != "a" || next.Name != "Name") {
+			t.Fatal(next)
+		}
 	}
 }

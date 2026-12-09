@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,4 +333,30 @@ func TestChangedSocketInvalidatesPositiveHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(503)
+}
+
+func TestHTMLWaitsForRestartingEngineSocket(t *testing.T) {
+	var calls atomic.Int32
+	target := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(200) }))
+	socket := filepath.Join(filepath.Dir(target), "warming")
+	s, err := New(Config{Version: "v1", EngineSocket: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err, _ := s.compatible(context.Background()); !transientIdentityError(err) {
+		t.Fatal(err)
+	}
+	ready := make(chan error, 1)
+	go func() { time.Sleep(50 * time.Millisecond); ready <- os.Symlink(target, socket) }()
+	req := httptest.NewRequest("GET", "/new/nodes", nil)
+	req.Header.Set("Accept", "text/html")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || calls.Load() != 1 {
+		t.Fatal(w.Code, calls.Load())
+	}
 }

@@ -531,4 +531,5 @@ function opsSchedule(){
 }
 new MutationObserver(opsSchedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['aria-selected']});
 window.addEventListener('hashchange',opsSchedule);
+document.addEventListener?.('visibilitychange',opsSchedule);
 opsControls();
