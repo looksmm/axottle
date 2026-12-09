@@ -155,6 +155,25 @@ export AXOTTLE_DB_URL="postgresql:///$newdb"
 
 Команды `warp.connect` и `warp.disconnect` разрешаются отдельно полем `warp_control` локальной политики. Укажите `backend` и существующий интерфейс для `native_wireguard` либо порт SOCKS для `cloudflare_proxy`. Для CLI флаг `accept_cli_terms` задаёт оператор конкретной ноды. Задача из панели не может включить этот флаг. Подключение подтверждается HTTPS-запросом через выбранный выход. Нативный режим допускает только защищённый конфиг с маркером управления и `Table = off`.
 
+#### Установка WARP из карточки ноды
+
+В режиме совместимости со стабильным Engine (`axottle-agent run`) установку системного пакета выполняет служба с правами root. Для кнопки установки Cloudflare Proxy включите `allow_install` в объекте `warp_control` локальной регистрации. Поле `accept_cli_terms` задаёт оператор при принятии условий Cloudflare для конкретной ноды. Например, на ноде с уже принятыми условиями регистрация может содержать такой объект.
+
+```json
+{
+  "warp_control": {
+    "backend": "cloudflare_proxy",
+    "proxy_port": 40000,
+    "allow_install": true,
+    "accept_cli_terms": true
+  }
+}
+```
+
+Кнопка **Установить и проверить** на чистом Debian 12/13 или Ubuntu 22.04/24.04/26.04 скачивает серверный пакет `cloudflare-mesh` из подписанного репозитория Cloudflare. Поддерживаются amd64 и arm64. Agent проверяет свободный локальный порт, регистрирует устройство, сверяет режим и порт через CLI и отправляет HTTPS-запрос через SOCKS. Успех подтверждает ответ Cloudflare `warp=on` или `warp=plus`. Для уже установленного `cloudflare-warp` используется его действующая регистрация. Проверка `check_only` доступна отдельно от разрешения на установку. [Пакеты Cloudflare для Linux](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/)
+
+Опция **С Psiphon** требует действующую локальную службу Psiphon и проверяет её HTTPS-выход перед установкой WARP. По умолчанию порт Psiphon равен 1080. Для другого порта укажите `psiphon_port` в политике регистрации и в задании. Для режима `native_wireguard` требуется заранее подготовленный защищённый конфиг WireGuard. При несовпадении режима или порта существующего WARP Agent возвращает причину в карточку ноды.
+
 ### Локальные копии PostgreSQL Remnawave
 
 Собственный Agent выполняет задания `remnawave.discover`, `remnawave.backup`, `remnawave.verify` и `remnawave.restore` из очереди Engine. Для служебного агента подключения укажите в локальной политике его `agent_id` и `remnawave_connection_id` из существующей регистрации с ролью `remnawave`. Для сервера с Remnawave и PostgreSQL в одном Compose-проекте добавьте в политику объект `remnawave` со следующими полями. Подставьте имена двух контейнеров из `docker ps`, базу и роль из подключения Remnawave. Пароль остаётся в контейнере.
