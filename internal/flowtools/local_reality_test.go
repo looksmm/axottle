@@ -12,6 +12,24 @@ import (
 
 const realityFixture = `{"id":"plan","revision":"rev","version_id":"draft","project_id":"project","bundle_id":"flow","status":"failed","issues":[{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"outer","params":{"probe_source":"panel","status":"tcp_failed","target":"[::1]:2053"}}],"dns_preflight":{"status":"ready"},"firewall_preflight":{"status":"ready"},"reality_preflight":{"status":"blocked","targets":[{"target":"[::1]:2053","server_name":"node.example","fingerprint":"firefox","status":"tcp_failed","block_ids":["outer"]},{"target":"node.example:443","server_name":"node.example","fingerprint":"firefox","status":"ready","server_record_limit_bytes":8192}]},"profiles":[{"inbound_block_ids":{"a":"outer","b":"inner"},"inbound_node_ids":{"a":["node"],"b":["node"]},"body":{"inbounds":[{"tag":"a","listen":"2001:db8::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"[::1]:2053","serverNames":["node.example"]}}},{"tag":"b","listen":"::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"node.example:443","serverNames":["node.example"]}}}]}}]}`
 
+func TestSingleEntryNoticeDoesNotExcuseOtherIssues(t *testing.T) {
+	const notice = `{"code":"balanced.single_entry","severity":"info"}`
+	for _, extra := range []string{
+		`{"code":"balanced.single_entry","severity":"error"}`,
+		`{"code":"balanced.single_entry"}`,
+		`{"code":"lint.critical","severity":"error"}`,
+		`{"code":"unknown","severity":"info"}`,
+	} {
+		var p realityPlan
+		if err := json.Unmarshal([]byte(strings.Replace(realityFixture, `"issues":[`, `"issues":[`+notice+","+extra+",", 1)), &p); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := p.selections(); ok {
+			t.Errorf("accepted unrelated issue %s", extra)
+		}
+	}
+}
+
 func TestLocalTargetRejectsUnrelatedFailures(t *testing.T) {
 	for _, c := range []struct {
 		from, to string

@@ -277,7 +277,7 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 		return raw, nil
 	}
 	original, ok := doc["issues"].([]any)
-	if !ok {
+	if !ok || len(original) != len(p.Issues) {
 		return raw, nil
 	}
 	byBlock := make(map[string]nodeResult, len(results))
@@ -326,7 +326,8 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 		resolved[block] = v
 	}
 	var issues []any
-	for _, entry := range original {
+	unresolved := false
+	for n, entry := range original {
 		i, ok := entry.(map[string]any)
 		if !ok {
 			return raw, nil
@@ -336,11 +337,13 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 		params, _ := i["params"].(map[string]any)
 		if !ok || i["code"] != "flow.reality_target_preflight_failed" || i["severity"] != "error" || i["field"] != "reality.dest" || params["probe_source"] != "panel" || params["target"] != v.target.Target.Address || params["status"] != "tcp_failed" {
 			issues = append(issues, i)
+			unresolved = unresolved || !p.Issues[n].singleEntryNotice()
 			continue
 		}
 		if v.passed() {
 			continue
 		}
+		unresolved = true
 		reason := nodeReasons[v.state]
 		if reason == "" {
 			reason = "Агент не подтвердил готовность цели."
@@ -384,7 +387,7 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 			issues = append(issues, map[string]any{"code": "flow.firewall_preflight_failed", "severity": "error", "field": "firewall_preflight", "message": message})
 		}
 	}
-	if _, strict := p.selections(); strict && len(issues) == 0 && eligible {
+	if _, strict := p.selections(); strict && !unresolved && eligible {
 		doc["status"] = "compiled"
 	}
 	if issues == nil {

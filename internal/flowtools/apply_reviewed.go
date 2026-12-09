@@ -83,7 +83,7 @@ func (p realityPlan) firewallTimedOut() bool {
 	}
 	timeout := false
 	for _, issue := range p.Issues {
-		if issue.Code != "flow.reality_target_preflight_failed" && issue.Code != "flow.firewall_preflight_failed" {
+		if !issue.singleEntryNotice() && issue.Code != "flow.reality_target_preflight_failed" && issue.Code != "flow.firewall_preflight_failed" {
 			return false
 		}
 	}
