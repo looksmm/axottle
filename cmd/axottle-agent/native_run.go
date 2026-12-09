@@ -94,13 +94,16 @@ func parseNativeRegistration(statePath, policyPath string) (nativeEnrollment, na
 		return s, p, errors.New("local policy does not match this native enrollment")
 	}
 	p.agentID = s.AgentID
-	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0 || len(p.SystemdActions) > 0 || p.Geo != nil) {
+	if s.Role == "remnawave" && (p.Remnawave == nil || p.ReportNodeHealth || p.WarpControl != nil || len(p.RestartServices) > 0 || len(p.SystemdActions) > 0 || p.Geo != nil || len(p.Sites) > 0) {
 		return s, p, errors.New("Remnawave registration requires a database policy scoped to this connection")
 	}
 	if e = p.WarpControl.validate(); e != nil {
 		return s, p, e
 	}
 	if e = p.Remnawave.Validate(); e != nil {
+		return s, p, e
+	}
+	if e = p.Sites.validate(); e != nil {
 		return s, p, e
 	}
 	if e = p.Geo.validate(); e != nil {

@@ -23,6 +23,7 @@ var nativeTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only capabilities explicitly assigned at registration can change local state.
 type nativePolicy struct {
+	Sites             sitePolicy `json:"sites,omitempty"`
 	Geo               *geoPolicy `json:"geodata,omitempty"`
 	agentID           string
 	Remnawave         *remnabackup.Policy `json:"remnawave,omitempty"`
@@ -61,6 +62,9 @@ func checkNativeQueue(ctx context.Context, input io.Reader, continuous bool) err
 		return err
 	}
 	if err := reg.Remnawave.Validate(); err != nil {
+		return err
+	}
+	if err := reg.Sites.validate(); err != nil {
 		return err
 	}
 	if err := reg.Geo.validate(); err != nil {
@@ -153,13 +157,9 @@ func pollNativeTask(ctx context.Context, c *http.Client, origin, key string) (*p
 	if res.StatusCode != 200 {
 		return nil, fmt.Errorf("native poll returned HTTP %d", res.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+	task, err := readTaskEnvelope(res.Body)
 	if err != nil {
 		return nil, err
-	}
-	var task productionTask
-	if len(raw) > 65536 || json.Unmarshal(raw, &task) != nil || !nativeTaskID.MatchString(task.ID) || len(task.Payload) == 0 {
-		return nil, errors.New("invalid native queue response")
 	}
 	return &task, nil
 }

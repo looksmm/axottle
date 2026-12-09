@@ -129,7 +129,7 @@ func (c haContribution) render(b *bytes.Buffer, flow, hash string, drained bool)
 	}
 	b.WriteByte('\n')
 }
-func haRead(path string, maxBytes int64) ([]byte, error) {
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 	f, e := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if e != nil {
 		return nil, e
@@ -137,11 +137,11 @@ func haRead(path string, maxBytes int64) ([]byte, error) {
 	defer f.Close()
 	st, e := f.Stat()
 	if e != nil || !st.Mode().IsRegular() || st.Size() > maxBytes {
-		return nil, errors.New("invalid or oversized HAProxy file")
+		return nil, errors.New("invalid or oversized regular file")
 	}
 	b, e := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if int64(len(b)) > maxBytes {
-		return nil, errors.New("oversized HAProxy file")
+		return nil, errors.New("oversized regular file")
 	}
 	return b, e
 }
@@ -160,7 +160,7 @@ func haConfiguration(dir string, status haStatus) (haStatus, error) {
 	if e = unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); e != nil {
 		return status, errors.New("HAProxy operation in progress; retry status")
 	}
-	raw, e := haRead(filepath.Join(dir, "state.json"), 1<<20)
+	raw, e := readBoundedRegularFile(filepath.Join(dir, "state.json"), 1<<20)
 	if errors.Is(e, os.ErrNotExist) {
 		return status, nil
 	}
@@ -178,7 +178,7 @@ func haConfiguration(dir string, status haStatus) (haStatus, error) {
 	if status.FlowCount == 0 {
 		return status, nil
 	}
-	cfg, e := haRead(filepath.Join(dir, "haproxy.cfg"), 4<<20)
+	cfg, e := readBoundedRegularFile(filepath.Join(dir, "haproxy.cfg"), 4<<20)
 	if e != nil {
 		status.State = "invalid"
 		status.Error = "HAProxy configuration could not be read"
@@ -219,7 +219,7 @@ func inspectHAProxy(ctx context.Context, raw json.RawMessage) (haStatus, error) 
 	if strictTask(raw, &args) != nil || args.Schema != 1 {
 		return r, errors.New("unsupported HAProxy task schema")
 	}
-	unit, e := haRead("/etc/systemd/system/"+haUnit, 1<<18)
+	unit, e := readBoundedRegularFile("/etc/systemd/system/"+haUnit, 1<<18)
 	if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return r, e
 	}

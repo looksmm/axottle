@@ -34,13 +34,9 @@ type productionResult struct {
 }
 
 func replayProductionTask(ctx context.Context, input io.Reader, out io.Writer) error {
-	raw, err := io.ReadAll(io.LimitReader(input, 65537))
-	if err != nil || len(raw) > 65536 {
-		return errors.New("task exceeds 64 KiB or could not be read")
-	}
-	var t productionTask
-	if json.Unmarshal(raw, &t) != nil || t.ID == "" || len(t.ID) > 128 || len(t.Payload) == 0 {
-		return errors.New("invalid production task envelope")
+	t, err := readTaskEnvelope(input)
+	if err != nil {
+		return err
 	}
 	return json.NewEncoder(out).Encode(executeProductionTask(ctx, t, nativePolicy{}))
 }
@@ -57,18 +53,22 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	// Native connection-scoped tasks carry a routing envelope key. Match it
 	// against the local enrollment before handing the typed payload to a worker.
-	var envelope map[string]json.RawMessage
-	if err = json.Unmarshal(data, &envelope); err == nil {
-		if value, ok := envelope["axottle_expected_agent_id"]; ok {
-			var expected string
-			if json.Unmarshal(value, &expected) != nil || expected == "" || policy.agentID != expected {
-				err = errors.New("task targets a different agent registration")
-			} else {
-				delete(envelope, "axottle_expected_agent_id")
-				t.Payload, err = json.Marshal(envelope)
+	var header struct {
+		Expected json.RawMessage `json:"axottle_expected_agent_id"`
+	}
+	if err = json.Unmarshal(data, &header); err == nil && header.Expected != nil {
+		var expected string
+		if json.Unmarshal(header.Expected, &expected) != nil || expected == "" || policy.agentID != expected {
+			err = errors.New("task targets a different agent registration")
+		} else {
+			var fields map[string]json.RawMessage
+			if err = json.Unmarshal(data, &fields); err == nil {
+				delete(fields, "axottle_expected_agent_id")
+				t.Payload, err = json.Marshal(fields)
 			}
 		}
 	}
+
 	if err != nil {
 		result.Status = "failed"
 		result.Error = err.Error()
@@ -77,12 +77,28 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
+	case "crowdsec.status":
+		var args struct {
+			Reason string `json:"reason"`
+		}
+		if err = strictTask(t.Payload, &args); err == nil {
+			result.Result, err = networkstatus.InspectCrowdSec(ctx)
+		}
 	case "fail2ban.status":
 		var args struct {
 			Reason string `json:"reason"`
 		}
 		if err = strictTask(t.Payload, &args); err == nil {
 			result.Result, err = networkstatus.InspectFail2Ban(ctx)
+		}
+	case "decoy.install":
+		result.Result, err = productionSiteRuntime().install(ctx, t, policy.Sites)
+	case "decoy.verify":
+		var v verifiedSite
+		v, err = productionSiteRuntime().verify(ctx, t.Payload, policy.Sites)
+		if v.Version != "" {
+			result.Result = v
+			releaseDetail = v
 		}
 	case "geo.sync", "geo.verify":
 		result.Result, err = nativeGeo(ctx, t, policy.Geo, geoHTTPClient())
