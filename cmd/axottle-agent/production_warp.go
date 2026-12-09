@@ -156,7 +156,8 @@ func inspectWarp(ctx context.Context, o warpOptions, env warpEnvironment) (warpR
 		return r, nil
 	}
 	if !r.Installed {
-		return r, errors.New("requested WARP backend is not installed")
+		r.Status, r.Human = "not_installed", "Не установлен"
+		return r, nil
 	}
 	if backend == "native_wireguard" && !env.link(o.Interface) {
 		r.Status, r.Human = "disconnected", "Disconnected"

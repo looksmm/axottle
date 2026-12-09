@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var restartTargets = []string{"nginx.service", "caddy.service", "warp-svc.service", "wg-quick@warp.service", "axottle-psiphon.service", "axottle-haproxy.service", "remnanode.service", "xray.service", "docker:remnanode", "docker:warp", "docker:nginx", "docker:caddy"}
+var restartTargets = []string{"fail2ban.service", "crowdsec.service", "nginx.service", "caddy.service", "warp-svc.service", "wg-quick@warp.service", "axottle-psiphon.service", "axottle-haproxy.service", "remnanode.service", "xray.service", "docker:remnanode", "docker:warp", "docker:nginx", "docker:caddy"}
 var systemdInvocation = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (p nativePolicy) validateRestarts() error {
