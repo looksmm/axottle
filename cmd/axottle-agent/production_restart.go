@@ -22,11 +22,14 @@ var restartTargets = []string{"nginx.service", "caddy.service", "warp-svc.servic
 var systemdInvocation = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (p nativePolicy) validateRestarts() error {
-	if len(p.RestartServices) == 0 && len(p.SystemdActions) == 0 && p.ReceiptDir == "" {
+	if err := p.CascadeFirewall.validate(); err != nil {
+		return err
+	}
+	if len(p.RestartServices) == 0 && len(p.SystemdActions) == 0 && p.CascadeFirewall == nil && p.ReceiptDir == "" {
 		return nil
 	}
-	if (len(p.RestartServices) == 0 && len(p.SystemdActions) == 0) || len(p.RestartServices) > len(restartTargets) || !filepath.IsAbs(p.ReceiptDir) {
-		return errors.New("invalid restart registration")
+	if (len(p.RestartServices) == 0 && len(p.SystemdActions) == 0 && p.CascadeFirewall == nil) || len(p.RestartServices) > len(restartTargets) || !filepath.IsAbs(p.ReceiptDir) {
+		return errors.New("a receipt directory and a registered service or firewall operation are required")
 	}
 	if err := validateActionPolicy(p.SystemdActions); err != nil {
 		return err

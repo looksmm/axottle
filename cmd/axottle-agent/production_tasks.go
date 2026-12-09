@@ -145,6 +145,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.Result, err = controlNativeWarp(ctx, policy.WarpControl, t)
 	case "warp.status":
 		result.Result, err = productionWarp(ctx, t.Payload)
+	case "ufw.preview", "ufw.apply_rule":
+		result.Result, err = nativeCascadeRule(ctx, t, policy)
 	case "ufw.status":
 		var p struct{ Reason string }
 		dec := json.NewDecoder(bytes.NewReader(t.Payload))

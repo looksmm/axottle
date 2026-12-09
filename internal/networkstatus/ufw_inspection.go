@@ -142,3 +142,12 @@ func inspectNativeUFW(ctx context.Context, run runner) (NativeUFW, error) {
 	}
 	return r, nil
 }
+
+// ReadActiveFirewall returns the kernel-facing UFW status used to verify a grant.
+func ReadActiveFirewall(ctx context.Context) (UFW, error) {
+	fw := firewall(ctx, command)
+	if fw.Status != OK || fw.Enabled == nil || !*fw.Enabled {
+		return fw, errors.New("cannot confirm an active and readable UFW firewall")
+	}
+	return fw, nil
+}
