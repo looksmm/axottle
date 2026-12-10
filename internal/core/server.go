@@ -38,6 +38,7 @@ type Config struct {
 	Version        string
 	EngineSocket   string
 	DatabaseURL    string
+	StaticUIDir    string
 	TrustedProxies []string
 	Application    http.Handler
 	Readiness      func(context.Context) error
@@ -64,6 +65,7 @@ type Server struct {
 	database          *sql.DB
 	agentPlane        *nativeengine.AgentPlane
 	apiPlane          *nativeengine.APIPlane
+	staticUI          *staticUIHandler
 	maintenanceCancel context.CancelFunc
 }
 
@@ -126,6 +128,9 @@ func New(cfg Config) (*Server, error) {
 			defer cancel()
 			flowtools.HealRecentCertStatuses(ctx, db)
 		}(s.database)
+	}
+	if cfg.StaticUIDir != "" {
+		s.staticUI = newStaticUIHandler(cfg.StaticUIDir)
 	}
 	return s, nil
 }
@@ -238,6 +243,9 @@ func (s *Server) readiness(ctx context.Context) (error, bool) {
 	if err == nil && s.config.Readiness != nil {
 		err = s.config.Readiness(ctx)
 		database = err != nil
+	} else if err == nil && s.engine == nil && s.database != nil {
+		err = s.database.PingContext(ctx)
+		database = err != nil
 	}
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
@@ -318,6 +326,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": status, "version": s.config.Version, "component": "axottle",
 			"engine_configured": s.engine != nil,
+			"native_engine":     s.apiPlane != nil,
 		})
 		return
 	}
@@ -442,14 +451,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/node-diagnostics/") {
-		if s.engine == nil {
+		if s.engine == nil && s.database == nil {
 			http.Error(w, "Diagnostics require a connected Engine", http.StatusServiceUnavailable)
 			return
 		}
-		if err, _ := s.compatible(r.Context()); err != nil {
-			w.Header().Set("X-Axottle-Gateway-Stage", "engine-identity")
-			http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
-			return
+		if s.engine != nil {
+			if err, _ := s.compatible(r.Context()); err != nil {
+				w.Header().Set("X-Axottle-Gateway-Stage", "engine-identity")
+				http.Error(w, "Axottle engine is unavailable or incompatible", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-publication"); ok {
 			nodediag.PublishSite(w, request, node, s.readJSON, s.postJSON)
@@ -462,7 +473,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !nodediag.Prepare(w, request) {
 			return
 		}
-		s.engine.ProjectedProxy(nodediag.Project).ServeHTTP(w, request)
+		if s.engine != nil {
+			s.engine.ProjectedProxy(nodediag.Project).ServeHTTP(w, request)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 	if s.engine == nil {
@@ -474,6 +489,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.localReality.SharedTransitApply(w, request, s.readJSON, http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 				http.Error(rw, "Unsupported Flow topology in standalone mode", http.StatusNotImplemented)
 			}))
+			return
+		}
+		if s.staticUI != nil && !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/agent/") {
+			s.staticUI.ServeHTTP(w, request)
 			return
 		}
 		if s.config.Application != nil {

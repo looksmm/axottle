@@ -1,0 +1,61 @@
+package core
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStaticUIHandlerRoutesAndFlowToolsInjection(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("index.html", "<html><head><title>Home</title></head><body>root</body></html>")
+	mustWrite("new/connection-units/_.html", "<html><head></head><body>flow-editor</body></html>")
+	mustWrite("new/nodes/_.html", "<html><head></head><body>node-view</body></html>")
+	mustWrite("_next/static/chunks/app.js", "console.log('ok');")
+	mustWrite("install/axottle-agent.sh", "#!/usr/bin/env bash\necho ok\n")
+
+	h := newStaticUIHandler(dir)
+	if h == nil {
+		t.Fatal("expected non-nil staticUIHandler")
+	}
+
+	// Dynamic flow route resolves to _.html and injects flow-tools.js
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/new/connection-units/6eec5da2535abf6bd5ed329bd5c6dd24", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "flow-editor") || !strings.Contains(rec.Body.String(), "/axottle-assets/flow-tools.js") {
+		t.Fatalf("unexpected dynamic flow response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Static chunk gets immutable cache control and is NOT wrapped with HTML
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_next/static/chunks/app.js", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") || strings.Contains(rec.Body.String(), "flow-tools.js") {
+		t.Fatalf("unexpected chunk response: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+
+	// Missing static chunk returns 404 (not index.html)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_next/static/chunks/missing.js", nil))
+	if rec.Code != 404 {
+		t.Fatalf("expected 404 for missing chunk, got %d", rec.Code)
+	}
+
+	// Installer script served with shell content-type
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/install/axottle-agent.sh", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "#!/usr/bin/env bash") {
+		t.Fatalf("unexpected installer response: code=%d", rec.Code)
+	}
+}

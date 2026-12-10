@@ -53,6 +53,41 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{"proxies": []any{}, "items": []any{}})
 		return true
+	case r.Method == http.MethodGet && p == "/api/v1/telepurte/inventory/status":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"installed": false, "status": "not_configured"})
+		return true
+	case r.Method == http.MethodGet && p == "/api/v1/onboarding":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"completed": true, "steps": []any{}})
+		return true
+	case r.Method == http.MethodPost && p == "/api/v1/auth/telegram-channel-invite/claim":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"claimed": true})
+		return true
+	case r.Method == http.MethodGet && (p == "/api/v1/security-profiles" || p == "/api/v1/geo-assets/profiles" || p == "/api/v1/transit-pool-policies" || p == "/api/v1/abuse/qos-overrides" || p == "/api/v1/abuse/incidents" || p == "/api/v1/connection-units/reality-target-scans" || p == "/api/v1/connection-units/reality-target-candidates"):
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "profiles": []any{}, "policies": []any{}, "incidents": []any{}, "overrides": []any{}, "scans": []any{}, "candidates": []any{}})
+		return true
+	case r.Method == http.MethodGet && (p == "/api/v1/integrations/cloudflare" || p == "/api/v1/health/settings" || p == "/api/v1/abuse/policy" || p == "/api/v1/agent/cloud-init-campaign" || p == "/api/v1/agent/fleet-enrollment"):
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "configured": false, "active": false, "campaign": nil, "enrollment": nil})
+		return true
 	}
 
 	if rest, ok := strings.CutPrefix(p, "/api/v1/nodes/"); ok && r.Method == http.MethodGet {
@@ -68,10 +103,20 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 		case len(parts) == 2 && parts[1] == "suppression":
 			a.handleGetNodeSuppression(w, r, nodeID)
 			return true
+		case len(parts) == 2 && parts[1] == "scanner-guard":
+			if _, ok := a.requireOperator(w, r); !ok {
+				return true
+			}
+			w.Header().Set("X-Axottle-Engine", "native-go")
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "state": "disabled", "ipv4": 0, "ipv6": 0})
+			return true
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "metrics":
 			a.handleGetNodeMetrics(w, r, nodeID)
 			return true
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "services":
+			a.handleGetNodeServices(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "systemd":
 			a.handleGetNodeServices(w, r, nodeID)
 			return true
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "host":

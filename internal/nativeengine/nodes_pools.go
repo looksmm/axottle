@@ -18,6 +18,9 @@ func (a *APIPlane) handleNodesAndPools(w http.ResponseWriter, r *http.Request) b
 	case r.Method == http.MethodGet && p == "/api/v1/nodes":
 		a.handleListNodes(w, r)
 		return true
+	case r.Method == http.MethodPost && p == "/api/v1/nodes":
+		a.handleCreateNode(w, r)
+		return true
 	case r.Method == http.MethodGet && p == "/api/v1/node-groups":
 		a.handleListNodeGroups(w, r)
 		return true
@@ -97,6 +100,9 @@ func (a *APIPlane) handleNodesAndPools(w http.ResponseWriter, r *http.Request) b
 			return true
 		case len(parts) == 2 && parts[1] == "suppression" && r.Method == http.MethodDelete:
 			a.handleDeleteNodeSuppression(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "agent" && (parts[2] == "enrollment-token" || parts[2] == "enroll-token") && r.Method == http.MethodPost:
+			a.handleCreateNodeEnrollmentToken(w, r, nodeID)
 			return true
 		}
 	}
@@ -1153,6 +1159,114 @@ func (a *APIPlane) syncPoolMembersFromGraph(ctx context.Context, gid string, gra
 			_, _ = a.db.ExecContext(ctx, `DELETE FROM node_group_members WHERE group_id = $1 AND node_id = $2`, gid, nid)
 		}
 	}
+}
+
+func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.create") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed || pid == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project required"})
+		return
+	}
+	var req struct {
+		Name        string `json:"name"`
+		DisplayName string `json:"display_name"`
+		IP          string `json:"ip"`
+		Domain      string `json:"domain"`
+		CountryCode string `json:"country_code"`
+		CountryName string `json:"country_name"`
+		City        string `json:"city"`
+		Notes       string `json:"notes"`
+		SSHPort     int    `json:"ssh_port"`
+		SSHUser     string `json:"ssh_user"`
+	}
+	if err := decodeJSONLimit(r, &req, 64<<10); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "node name is required"})
+		return
+	}
+	nodeID := randomHex(16)
+	sshPort := req.SSHPort
+	if sshPort <= 0 {
+		sshPort = 22
+	}
+	sshUser := strings.TrimSpace(req.SSHUser)
+	if sshUser == "" {
+		sshUser = "root"
+	}
+	display := strings.TrimSpace(req.DisplayName)
+	if display == "" {
+		display = strings.TrimSpace(req.Name)
+	}
+	_, err := a.db.ExecContext(r.Context(), `
+		INSERT INTO nodes (
+			id, name, display_name, ip, domain, country_code, country_name, city, notes,
+			ssh_port, ssh_user, status, agent_status, health_status, project_id, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 'not_installed', 'unknown', $12, now(), now())`,
+		nodeID, strings.TrimSpace(req.Name), display, strings.TrimSpace(req.IP), strings.TrimSpace(req.Domain),
+		strings.TrimSpace(req.CountryCode), strings.TrimSpace(req.CountryName), strings.TrimSpace(req.City),
+		req.Notes, sshPort, sshUser, pid,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create node"})
+		return
+	}
+	a.handleGetNode(w, r, nodeID)
+}
+
+func (a *APIPlane) handleCreateNodeEnrollmentToken(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.operate") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	projID, code := a.verifyNodeAccess(r.Context(), op, r, nodeID)
+	if code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	rawTok := "axe_" + randomHex(24)
+	sum := sha256.Sum256([]byte(rawTok))
+	tokHash := hex.EncodeToString(sum[:])
+	tokID := "ae_" + randomHex(12)
+	expires := time.Now().UTC().Add(24 * time.Hour)
+	_, err := a.db.ExecContext(r.Context(), `
+		INSERT INTO agent_enrollment_tokens (id, node_id, token_hash, token_prefix, expires_at, created_by, role, token_kind, project_id, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, 'node', 'single', NULLIF($7,''), now())`,
+		tokID, nodeID, tokHash, rawTok[:12], expires, op.Username, projID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue enrollment token"})
+		return
+	}
+	scheme := "https"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "http"
+	}
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = r.Host
+	}
+	panelURL := scheme + "://" + host
+	cmd := "curl -fsSL " + panelURL + "/install/axottle-agent.sh | AXE_URL=" + panelURL + " AXE_TOKEN=" + rawTok + " AXE_ROLE=node bash"
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":              tokID,
+		"node_id":         nodeID,
+		"token":           rawTok,
+		"enrollment_token": rawTok,
+		"expires_at":      expires,
+		"install_command": cmd,
+	})
 }
 
 func hasKey(m map[string]any, key string) bool {
