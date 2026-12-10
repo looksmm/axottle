@@ -2646,14 +2646,24 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 	}
 
 	// Collect inbounds for this node from the compiled transit profile.
-	addedTags := map[string]bool{}
+	// Assign each new exit inbound a globally unique, readable tag
+	// (exit-<NODE>-<PORT>-<role>) so Remnawave never rejects it with HTTP 409 A113
+	// when a legacy axottle-cu-*-transit profile still exists in Remnawave.
+	addedTagMap := map[string]string{} // old plan tag -> new exit tag
+	usedExitTags := map[string]bool{}
+	for _, ex := range finalInbounds {
+		if t := stringVal(ex["tag"]); t != "" {
+			usedExitTags[t] = true
+		}
+	}
+	nodeSlug := sanitizeProfileSuffix(nm.Name, nodeID)
 	for _, item := range sliceAny(transitProfile.Body["inbounds"]) {
 		m := cloneMap(item)
 		if m == nil {
 			continue
 		}
-		tag := stringVal(m["tag"])
-		if !slices.Contains(transitProfile.InboundNodeIDs[tag], nodeID) {
+		oldTag := stringVal(m["tag"])
+		if !slices.Contains(transitProfile.InboundNodeIDs[oldTag], nodeID) {
 			continue
 		}
 		port := intVal(m["port"])
@@ -2661,7 +2671,7 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			port = 2053
 			m["port"] = 2053
 		}
-		wantWarp := inboundUsesWarp(tag, planRules)
+		wantWarp := inboundUsesWarp(oldTag, planRules)
 		sids := inboundShortIDs(m)
 		if len(sids) > 0 {
 			if _, ok := existingByPortShort[fmt.Sprintf("%d|%s", port, sids[0])]; ok {
@@ -2672,6 +2682,17 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			continue
 		}
 
+		roleSlug := "direct"
+		if wantWarp {
+			roleSlug = "warp"
+		}
+		newTag := fmt.Sprintf("exit-%s-%d-%s", nodeSlug, port, roleSlug)
+		for idx := 2; usedExitTags[newTag]; idx++ {
+			newTag = fmt.Sprintf("exit-%s-%d-%s-%d", nodeSlug, port, roleSlug, idx)
+		}
+		usedExitTags[newTag] = true
+		m["tag"] = newTag
+
 		// Preserve existing live credentials (from legacy axottle-cu-*-transit) if matching.
 		wantSID := ""
 		if len(sids) > 0 {
@@ -2681,7 +2702,7 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		ensureTransitInboundCredentials(m, matchedLive, transitClientUUID, nm.Domain)
 
 		finalInbounds = append(finalInbounds, m)
-		addedTags[tag] = true
+		addedTagMap[oldTag] = newTag
 		if len(inboundShortIDs(m)) > 0 {
 			existingByPortShort[fmt.Sprintf("%d|%s", port, inboundShortIDs(m)[0])] = m
 		}
@@ -2745,13 +2766,20 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		}
 	}
 	for _, r := range planRules {
+		var rewrittenTags []any
+		matched := false
 		for _, it := range sliceStrings(r["inboundTag"]) {
-			if addedTags[it] {
-				finalRules = append(finalRules, r)
-				if ot := stringVal(r["outboundTag"]); strings.HasPrefix(ot, "warp-") {
-					neededWarpPrefixes[warpPrefix(ot)] = true
-				}
-				break
+			if newTag, ok := addedTagMap[it]; ok {
+				rewrittenTags = append(rewrittenTags, newTag)
+				matched = true
+			}
+		}
+		if matched {
+			rc := cloneMap(r)
+			rc["inboundTag"] = rewrittenTags
+			finalRules = append(finalRules, rc)
+			if ot := stringVal(rc["outboundTag"]); strings.HasPrefix(ot, "warp-") {
+				neededWarpPrefixes[warpPrefix(ot)] = true
 			}
 		}
 	}

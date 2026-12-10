@@ -535,8 +535,8 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		t.Fatalf("placeholder leaked in GE-4 config: %v", err)
 	}
 	geIn := geCfg["inbounds"].([]any)[0].(map[string]any)
-	if geIn["listen"] != "::" {
-		t.Fatalf("expected GE-4 listen promoted to '::', got %v", geIn["listen"])
+	if geIn["listen"] != "::" || geIn["tag"] != "exit-GE-4-2053-direct" {
+		t.Fatalf("expected GE-4 listen='::' tag='exit-GE-4-2053-direct', got listen=%v tag=%v", geIn["listen"], geIn["tag"])
 	}
 	if len(geLive) != 1 || geLive[0].PublicKey != pub1 || geLive[0].ClientUUID != "21b88467-4093-4dc4-a9e7-79557ee86c7b" {
 		t.Fatalf("GE-4 live credentials mismatch: %+v", geLive)
