@@ -387,3 +387,38 @@ func TestFlowGraphWaitsForWarmSocketWithoutRetryingNativeResponse(t *testing.T) 
 		}
 	}
 }
+
+func TestBackupRoutesUseEngineResult(t *testing.T) {
+	socket := engineFixture(t, "v1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/backups/runs":
+			w.WriteHeader(201)
+			io.WriteString(w, `{"id":"run1"}`)
+		case "/api/v1/backups/runs/run1":
+			w.WriteHeader(502)
+			io.WriteString(w, `{"status":"failed"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	for _, tc := range []struct {
+		socket, method, path string
+		status               int
+		value                string
+	}{
+		{socket, "POST", "/api/v1/backups/runs", 201, "run1"},
+		{socket, "GET", "/api/v1/backups/runs/run1", 502, "failed"},
+		{"", "GET", "/api/v1/backups/restore-status", 503, "unavailable"},
+	} {
+		s, err := New(Config{Version: "v1", EngineSocket: tc.socket, DatabaseURL: "postgres://localhost/unused"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		s.Close()
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.value) {
+			t.Fatalf("backup response: %d %s", w.Code, w.Body)
+		}
+	}
+}

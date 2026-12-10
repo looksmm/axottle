@@ -348,16 +348,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 
 	// --- Security, Backups, Onboarding, Abuse, Optional Subsystems ---
 	switch {
-	case strings.HasPrefix(p, "/api/v1/backups/") || p == "/api/v1/backup-restore/status":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"restoring": false, "active": false, "status": "idle",
-			"profiles": []any{}, "runs": []any{}, "items": []any{},
-		})
-		return true
 	case strings.HasPrefix(p, "/api/v1/onboarding"):
 		if _, ok := a.requireOperator(w, r); !ok {
 			return true

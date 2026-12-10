@@ -387,6 +387,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.engine == nil && (r.URL.Path == "/api/v1/backup-restore/status" || strings.HasPrefix(r.URL.Path, "/api/v1/backups/")) {
+		w.Header().Set("Content-Type","application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error":"backup service unavailable"})
+		return
+	}
 	if s.config.Application != nil && commonAPIRoute(r.URL.Path) {
 		s.serveApplication(w, request)
 		return
