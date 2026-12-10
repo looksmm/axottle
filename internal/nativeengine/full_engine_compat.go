@@ -39,6 +39,10 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	case strings.HasPrefix(p, "/api/v1/auth/accounts/"):
 		id := strings.TrimPrefix(p, "/api/v1/auth/accounts/")
 		if !strings.Contains(id, "/") && agentIDPattern.MatchString(id) {
+			if r.Method == http.MethodGet {
+				a.handleGetAccount(w, r, id)
+				return true
+			}
 			if r.Method == http.MethodPatch {
 				a.handleUpdateAccount(w, r, id)
 				return true
@@ -556,6 +560,46 @@ func (a *APIPlane) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "username": strings.TrimSpace(req.Username), "role": role})
+}
+
+func (a *APIPlane) handleGetAccount(w http.ResponseWriter, r *http.Request, id string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("accounts.manage") && op.ID != id {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	var user, disp, role, st, permsRaw string
+	var super, global bool
+	var created time.Time
+	var lastLogin sql.NullTime
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT username, coalesce(display_name,''), coalesce(role,'operator'), coalesce(status,'active'),
+		       coalesce(is_bootstrap_superuser,false), coalesce(global_projects,false),
+		       coalesce(permissions::text,'[]'), created_at, last_login_at
+		FROM admins WHERE id = $1`, id,
+	).Scan(&user, &disp, &role, &st, &super, &global, &permsRaw, &created, &lastLogin)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "account not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "account lookup failed"})
+		return
+	}
+	perms := []string{}
+	_ = json.Unmarshal([]byte(permsRaw), &perms)
+	item := map[string]any{
+		"id": id, "username": user, "display_name": disp, "role": role, "status": st,
+		"is_bootstrap_superuser": super, "global_projects": global, "permissions": perms, "created_at": created,
+	}
+	if lastLogin.Valid {
+		item["last_login_at"] = lastLogin.Time
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, item)
 }
 
 func (a *APIPlane) handleUpdateAccount(w http.ResponseWriter, r *http.Request, id string) {

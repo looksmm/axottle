@@ -142,6 +142,7 @@ func fetchRemnawaveJSON(ctx context.Context, apiURL, token, endpoint string) (ma
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", "Axottle/2.0")
 	req.Header.Set("Accept", "application/json")
 	resp, err := rwHTTP.Do(req)
 	if err != nil {
