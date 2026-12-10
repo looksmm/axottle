@@ -26,18 +26,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	case r.Method == http.MethodPost && p == "/api/v1/auth/change-password":
 		a.handleChangePassword(w, r)
 		return true
-	case strings.HasPrefix(p, "/api/v1/auth/totp"):
-		op, ok := a.requireOperator(w, r)
-		if !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		if r.Method == http.MethodGet {
-			writeJSON(w, http.StatusOK, map[string]any{"enabled": op.TOTPEnabled})
-			return true
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "enabled": op.TOTPEnabled, "error": "TOTP setup is not enabled in standalone fork mode"})
-		return true
 	case r.Method == http.MethodGet && p == "/api/v1/auth/providers":
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{

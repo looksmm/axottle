@@ -1,11 +1,17 @@
 package coreapi
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/looksmm/axottle/internal/core"
 )
@@ -116,4 +122,44 @@ func TestNativeProjectListStandaloneAndInventoryDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1)
+}
+
+func TestNativeTOTPLoginDB(t *testing.T) {
+	p := openNativePanel(t)
+	password := "panel-test-password"
+	w := call(p.http, "POST", "/api/v1/auth/totp/setup", `{"password":"panel-test-password"}`, p.owner, "")
+	var setup struct{ Secret string }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &setup) != nil || setup.Secret == "" {
+		t.Fatal("TOTP setup failed", w.Code)
+	}
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(setup.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := func(counter int64) string {
+		h := hmac.New(sha1.New, key)
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(counter)))
+		v := h.Sum(nil)
+		index := v[len(v)-1] & 15
+		return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(v[index:])&0x7fffffff)%1000000)
+	}
+	counter := time.Now().Unix() / 30
+	w = call(p.http, "POST", "/api/v1/auth/totp/confirm", fmt.Sprintf(`{"password":%q,"code":%q}`, password, code(counter-1)), p.owner, "")
+	if w.Code != 200 {
+		t.Fatal("TOTP confirmation failed", w.Code)
+	}
+	var before, after int
+	if err := p.app.db.QueryRow("SELECT count(*) FROM sessions").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	for _, otp := range []string{"", "invalid"} {
+		w = call(p.http, "POST", "/api/v1/auth/login", fmt.Sprintf(`{"username":"owner","password":%q,"totp_code":%q}`, password, otp), "", "")
+		if w.Code != 401 {
+			t.Fatalf("challenge status %d", w.Code)
+		}
+	}
+	if err := p.app.db.QueryRow("SELECT count(*) FROM sessions").Scan(&after); err != nil || after != before {
+		t.Fatal("unexpected session after failed challenge")
+	}
+	panelLogin(t, p.http, fmt.Sprintf(`{"username":"owner","password":%q,"totp_code":%q}`, password, code(counter)))
 }

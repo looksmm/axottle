@@ -2,24 +2,18 @@ package nativeengine
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 func (a *APIPlane) handleAuthHealthRemnawave(w http.ResponseWriter, r *http.Request) bool {
 	p := r.URL.Path
 	switch {
-	case r.Method == http.MethodPost && p == "/api/v1/auth/login":
-		return a.handleLogin(w, r)
 	case r.Method == http.MethodGet && p == "/api/v1/auth/permissions":
 		a.handleAuthPermissions(w, r)
 		return true
@@ -78,102 +72,6 @@ func (a *APIPlane) handleAuthHealthRemnawave(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	return false
-}
-
-func (a *APIPlane) handleLogin(w http.ResponseWriter, r *http.Request) bool {
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		TOTPCode string `json:"totp_code"`
-	}
-	if err := decodeJSONLimit(r, &req, 16<<10); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return true
-	}
-	username := strings.TrimSpace(req.Username)
-	if username == "" || req.Password == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password are required"})
-		return true
-	}
-
-	ctx := r.Context()
-	var adminID, passwordHash, status string
-	var totpEnabled bool
-	err := a.db.QueryRowContext(ctx, `
-		SELECT a.id, coalesce(a.password_hash,''), coalesce(a.status,'active'),
-		       EXISTS(SELECT 1 FROM admin_totp t WHERE t.admin_id = a.id AND t.confirmed_at IS NOT NULL)
-		FROM admins a WHERE lower(a.username) = lower($1) LIMIT 1`, username,
-	).Scan(&adminID, &passwordHash, &status, &totpEnabled)
-	if errors.Is(err, sql.ErrNoRows) || passwordHash == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
-		return true
-	}
-	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
-		return true
-	}
-	if status != "" && status != "active" {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "account is disabled"})
-		return true
-	}
-	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)) != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
-		return true
-	}
-	if totpEnabled {
-		// If TOTP is active and no code was supplied, return standard TOTP_REQUIRED;
-		// if a code was supplied, return false so legacy/secretstore verifier handles it while present.
-		if strings.TrimSpace(req.TOTPCode) == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"error": "two-factor authentication required",
-				"code":  "TOTP_REQUIRED",
-			})
-			return true
-		}
-		return false
-	}
-
-	rawToken := "axs_" + randomHex(32)
-	sum := sha256.Sum256([]byte(rawToken))
-	tokHash := hex.EncodeToString(sum[:])
-	sessID := "sess_" + randomHex(12)
-	expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
-
-	if _, err := a.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, admin_id, token_hash, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, now())`,
-		sessID, adminID, tokHash, expiresAt,
-	); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create session"})
-		return true
-	}
-	_, _ = a.db.ExecContext(ctx, `UPDATE admins SET last_login_at = now() WHERE id = $1`, adminID)
-
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    rawToken,
-		Path:     "/",
-		Expires:  expiresAt,
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     authFlagCookieName,
-		Value:    "1",
-		Path:     "/",
-		Expires:  expiresAt,
-		HttpOnly: false,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"expires_at": expiresAt,
-	})
-	return true
 }
 
 func (a *APIPlane) handleAuthPermissions(w http.ResponseWriter, r *http.Request) {

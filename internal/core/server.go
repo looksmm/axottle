@@ -311,6 +311,7 @@ func (s *Server) serveApplication(w http.ResponseWriter, request *http.Request) 
 
 func commonAPIRoute(path string) bool {
 	return path == "/api/v1/setup/admin" || path == "/api/v1/setup/status" ||
+		path == "/api/v1/auth/login" || path == "/api/v1/auth/totp" || strings.HasPrefix(path, "/api/v1/auth/totp/") ||
 		path == "/api/v1/auth/accounts" || strings.HasPrefix(path, "/api/v1/auth/accounts/")
 }
 

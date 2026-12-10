@@ -200,7 +200,7 @@ func TestAPIPlaneHandlesTargetRoutesOnly(t *testing.T) {
 		{http.MethodPost, "/api/v1/health/recheck", true},
 		{http.MethodGet, "/api/v1/health/actions", true},
 		{http.MethodGet, "/api/v1/backups/restore-status", true},
-		{http.MethodGet, "/api/v1/auth/totp", true},
+		{http.MethodGet, "/api/v1/auth/totp", false},
 		{http.MethodGet, "/api/v1/auth/telegram", true},
 		{http.MethodGet, "/api/v1/auth/accounts", false},
 		{http.MethodGet, "/api/v1/search", true},
