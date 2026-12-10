@@ -1459,12 +1459,9 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 }
 
 func applyBundleBalancerStrategy(balancers []any, cfg bundleBalancerSettings) []any {
-	if len(cfg.Strategy) == 0 {
-		return balancers
-	}
-	stType := stringVal(cfg.Strategy["type"])
-	if stType == "" {
-		return balancers
+	stType := ""
+	if len(cfg.Strategy) > 0 {
+		stType = stringVal(cfg.Strategy["type"])
 	}
 	out := make([]any, 0, len(balancers))
 	for _, b := range balancers {
@@ -1472,7 +1469,19 @@ func applyBundleBalancerStrategy(balancers []any, cfg bundleBalancerSettings) []
 		if bm == nil {
 			continue
 		}
-		bm["strategy"] = cloneMap(cfg.Strategy)
+		if stType != "" {
+			bm["strategy"] = cloneMap(cfg.Strategy)
+		}
+		// Prevent a single-member pool (e.g. 1-node AI WARP+Psiphon pool) from
+		// blackholing all traffic to AXOTTLE_FAIL_CLOSED when leastLoad's strict
+		// 1s RTT baseline spikes momentarily.
+		sels := sliceStrings(bm["selector"])
+		if len(sels) == 1 && stringVal(bm["fallbackTag"]) == "AXOTTLE_FAIL_CLOSED" {
+			if st, ok := bm["strategy"].(map[string]any); ok && stringVal(st["type"]) == "leastLoad" {
+				bm["strategy"] = map[string]any{"type": "leastPing"}
+			}
+			bm["fallbackTag"] = sels[0]
+		}
 		out = append(out, bm)
 	}
 	return out

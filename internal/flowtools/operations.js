@@ -507,7 +507,12 @@ function opsControls(){
   const flow=url.match(flowPath)?.[1];
   if(flow){
     mountPoolGeoTab(flow);
-    if(!isTransitPoolView()){mountTransitListeners(flow);mountConfiguratorMode(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow);}
+    if(isTransitPoolView()){
+      document.querySelector('[data-ops-kind=configurator]')?.remove();
+      document.querySelector('[data-ops-kind=xrayjson]')?.remove();
+    }else{
+      mountTransitListeners(flow);mountConfiguratorMode(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow);
+    }
   }else{
     mountPoolGeoTab('');
   }

@@ -1,6 +1,6 @@
-// Adds a native "Гео" tab (Холст | Настройки | Гео) to Transit Pool pages
-// (/new/connection-units/<poolID>?kind=transit_pool) so operators can inspect
-// and test direct / WARP / Psiphon regions & Gemini eligibility for every node in the pool.
+// Adds a non-invasive "Гео" tab next to "Холст | Настройки" on Transit Pool pages
+// (/new/connection-units/<poolID>?kind=transit_pool) without mutating React's
+// tablist children, URL search params, or sibling inline styles.
 const geminiRestrictedCodes=new Set(['RU','SU','BY','CN','HK','IR','KP','SY','CU','VE','AF']);
 
 function geminiStatusForRow(row){
@@ -42,13 +42,13 @@ function poolEgressModes(group){
 function poolMemberList(group){
   const map=new Map();
   for(const m of group?.members||[]){
-    if(m?.node_id)map.set(m.node_id,{id:m.node_id,enabled:m.enabled!==false,drained:Boolean(m.drained)});
+    if(m?.node_id)map.set(m.node_id,{id:m.node_id,name:m.node_name||'',enabled:m.enabled!==false,drained:Boolean(m.drained)});
   }
   for(const b of group?.graph?.blocks||[]){
     if(!['transit_node','entry_node'].includes(b.type))continue;
     const ids=b.data?.assigned_node_ids?.length?b.data.assigned_node_ids:[b.data?.assigned_node_id].filter(Boolean);
     for(const id of ids){
-      if(id&&!map.has(id))map.set(id,{id,enabled:true,drained:false});
+      if(id&&!map.has(id))map.set(id,{id,name:'',enabled:true,drained:false});
     }
   }
   return [...map.values()];
@@ -61,7 +61,7 @@ function isTransitPoolView(){
 
 function findPoolTablist(){
   for(const list of document.querySelectorAll('main [role="tablist"]')){
-    const tabs=[...list.querySelectorAll(':scope > [role="tab"], [role="tab"]')];
+    const tabs=[...list.querySelectorAll('[role="tab"]')];
     const hasCanvas=tabs.some(t=>['Холст','Canvas'].includes(t.textContent.trim()));
     const hasSettings=tabs.some(t=>['Настройки','Settings'].includes(t.textContent.trim()));
     if(hasCanvas&&hasSettings)return {list,tabs};
@@ -69,111 +69,137 @@ function findPoolTablist(){
   return null;
 }
 
-function mountPoolGeoTab(poolID){
-  if(!poolID||!isTransitPoolView()){
-    document.querySelector('[data-axo-pool-geo-tab]')?.remove();
-    document.querySelector('[data-ops-kind="poolgeo"]')?.remove();
-    document.querySelector('[data-axo-geo-open]')?.removeAttribute('data-axo-geo-open');
-    return;
-  }
-  const found=findPoolTablist();
-  if(!found)return;
-  const {list,tabs}=found;
-  const scope=[project(),poolID].join('/');
-  let geoTab=list.querySelector('[data-axo-pool-geo-tab]');
-  const refTab=tabs.find(t=>!t.dataset.axoPoolGeoTab&&t.getAttribute('aria-selected')==='false')||tabs.find(t=>!t.dataset.axoPoolGeoTab);
+let poolGeoState={open:false,poolID:'',bound:false};
 
-  if(!geoTab){
-    geoTab=document.createElement('button');
-    geoTab.type='button';
-    geoTab.setAttribute('role','tab');
-    geoTab.textContent='Гео';
-    geoTab.dataset.axoPoolGeoTab='1';
-    geoTab.dataset.axoPoolScope=scope;
-    geoTab.className=(refTab?.className?refTab.className+' ':'')+'axo-pool-geo-tab';
-    geoTab.setAttribute('aria-selected','false');
-    list.append(geoTab);
-  }
-  if(geoTab.dataset.axoPoolScope!==scope){
-    geoTab.dataset.axoPoolScope=scope;
-    geoTab.setAttribute('aria-selected','false');
-  }
+function closePoolGeo(){
+  poolGeoState.open=false;
+  document.querySelector('[data-axo-pool-geo-overlay]')?.remove();
+  const btn=document.querySelector('[data-axo-pool-geo-tab]');
+  if(btn)delete btn.dataset.axoGeoSelected;
+  document.querySelector('[data-axo-geo-open]')?.removeAttribute('data-axo-geo-open');
+}
 
-  // Locate the main content wrapper containing the tablist and tab content panels.
-  const host=list.closest('main')||list.parentElement?.parentElement||list.parentElement;
-  if(!host)return;
-
-  const toggleNativePanels=hide=>{
-    // Find direct content container after the tablist header bar.
-    let anchor=list;
-    while(anchor.parentElement && anchor.parentElement!==host && anchor.parentElement.querySelectorAll('[role="tablist"]').length===1 && !anchor.nextElementSibling){
-      anchor=anchor.parentElement;
-    }
-    const parent=anchor.parentElement||host;
-    let sib=anchor.nextElementSibling;
-    while(sib){
-      if(sib.dataset?.opsKind!=='poolgeo'){
-        if(hide){
-          if(sib.dataset.axoPrevDisplay===undefined)sib.dataset.axoPrevDisplay=sib.style.display||'';
-          sib.style.display='none';
-        }else if(sib.dataset.axoPrevDisplay!==undefined){
-          sib.style.display=sib.dataset.axoPrevDisplay;
-          delete sib.dataset.axoPrevDisplay;
-        }
-      }
-      sib=sib.nextElementSibling;
-    }
-    return {parent,anchor};
-  };
-
-  function openGeo(){
-    const {parent,anchor}=toggleNativePanels(true);
-    list.dataset.axoGeoOpen='true';
-    geoTab.setAttribute('aria-selected','true');
-    opsMount(parent,'poolgeo:'+poolID,box=>{
-      anchor.after(box);
-      box.className='xj-card axo-pool-geo';
-      void poolGeoPanel(box,poolID);
-    });
-    const box=parent.querySelector('[data-ops-kind="poolgeo"]');
-    if(box)box.hidden=false;
-    try{
-      const u=new URL(location.href);
-      if(u.searchParams.get('tab')!=='geo'){u.searchParams.set('tab','geo');history.replaceState(null,'',u.pathname+u.search+u.hash);}
-    }catch{}
-  }
-
-  function closeGeo(){
-    if(list.dataset.axoGeoOpen!=='true')return;
-    delete list.dataset.axoGeoOpen;
-    geoTab.setAttribute('aria-selected','false');
-    toggleNativePanels(false);
-    const box=document.querySelector('[data-ops-kind="poolgeo"]');
-    if(box)box.hidden=true;
-  }
-
-  geoTab.onclick=e=>{e.preventDefault();e.stopPropagation();openGeo();};
-  for(const t of tabs){
-    if(t===geoTab||t.dataset.axoGeoBound)continue;
-    t.dataset.axoGeoBound='1';
-    t.addEventListener('click',()=>closeGeo(),true);
-  }
-  if(new URLSearchParams(location.search).get('tab')==='geo'&&list.dataset.axoGeoOpen!=='true'){
-    openGeo();
+function bindPoolGeoGlobalClose(){
+  if(poolGeoState.bound||typeof document==='undefined')return;
+  poolGeoState.bound=true;
+  document.addEventListener('click',e=>{
+    if(!poolGeoState.open)return;
+    const tab=e.target?.closest?.('main [role="tab"]');
+    if(tab&&!tab.dataset.axoPoolGeoTab)closePoolGeo();
+  },true);
+  document.addEventListener('keydown',e=>{
+    if(poolGeoState.open&&e.key==='Escape')closePoolGeo();
+  });
+  if(typeof window!=='undefined'&&window.addEventListener){
+    window.addEventListener('popstate',closePoolGeo);
   }
 }
 
+function mountPoolGeoTab(poolID){
+  bindPoolGeoGlobalClose();
+  if(!poolID||!isTransitPoolView()){
+    closePoolGeo();
+    poolGeoState.poolID='';
+    document.querySelector('[data-axo-pool-geo-tab]')?.remove();
+    return;
+  }
+  if(poolGeoState.poolID&&poolGeoState.poolID!==poolID){
+    closePoolGeo();
+  }
+  poolGeoState.poolID=poolID;
+
+  const found=findPoolTablist();
+  if(!found)return;
+  const {list}=found;
+  const scope=[project(),poolID].join('/');
+
+  // Place our button as a sibling right AFTER React's [role="tablist"] so React's
+  // own tablist children are never mutated during reconciliation.
+  let geoBtn=list.parentElement?.querySelector(':scope > [data-axo-pool-geo-tab]');
+  if(!geoBtn){
+    document.querySelector('[data-axo-pool-geo-tab]')?.remove();
+    geoBtn=document.createElement('button');
+    geoBtn.type='button';
+    geoBtn.textContent='Гео';
+    geoBtn.dataset.axoPoolGeoTab='1';
+    geoBtn.className='axo-pool-geo-tab axo-focus-ring';
+    list.after(geoBtn);
+  }
+  geoBtn.dataset.axoPoolScope=scope;
+  if(poolGeoState.open){
+    geoBtn.dataset.axoGeoSelected='true';
+    list.dataset.axoGeoOpen='true';
+  }else{
+    delete geoBtn.dataset.axoGeoSelected;
+    delete list.dataset.axoGeoOpen;
+  }
+
+  geoBtn.onclick=e=>{
+    e.preventDefault();
+    e.stopPropagation();
+    if(poolGeoState.open){
+      closePoolGeo();
+      return;
+    }
+    openPoolGeo(poolID,list,geoBtn);
+  };
+}
+
+function openPoolGeo(poolID,list,geoBtn){
+  const main=list.closest('main')||document.querySelector('main');
+  if(!main)return;
+  poolGeoState.open=true;
+  poolGeoState.poolID=poolID;
+  geoBtn.dataset.axoGeoSelected='true';
+  list.dataset.axoGeoOpen='true';
+
+  document.querySelector('[data-axo-pool-geo-overlay]')?.remove();
+  const overlay=document.createElement('div');
+  overlay.dataset.axoPoolGeoOverlay=poolID;
+  overlay.className='axo-pool-geo-overlay';
+
+  // Position cleanly right below the tab bar inside <main> without touching any React nodes.
+  const mainRect=main.getBoundingClientRect();
+  const listRect=list.getBoundingClientRect();
+  const offsetTop=Math.max(48,Math.round(listRect.bottom-mainRect.top+main.scrollTop+10));
+  overlay.style.top=offsetTop+'px';
+
+  const card=element('section','','xj-card axo-pool-geo');
+  overlay.append(card);
+  main.append(overlay);
+  void poolGeoPanel(card,poolID);
+}
+
+async function poolGeoFetchJSON(path,method='GET',body=undefined){
+  const headers={'X-Axottle-Project':project()};
+  const opt={method,headers,cache:'no-store'};
+  if(typeof AbortSignal!=='undefined'&&typeof AbortSignal.timeout==='function'){
+    opt.signal=AbortSignal.timeout(12000);
+  }
+  if(body!==undefined){
+    headers['Content-Type']='application/json';
+    headers['X-Axottle-Action']='flow-tools';
+    opt.body=JSON.stringify(body);
+  }
+  const r=await fetch('/api/v1/'+path,opt);
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(d.error||({401:'Войдите в панель заново.',403:'Недостаточно прав.',404:'Пул или нода не найдены.'})[r.status]||'Панель вернула HTTP '+r.status+'.');
+  return d;
+}
+
 async function poolGeoPanel(box,poolID){
-  const live=opsScope(box);
+  const live=()=>box.isConnected&&poolGeoState.open&&poolGeoState.poolID===poolID;
   const head=element('div','','xj-top');
   const titleBox=element('div','','xj-title');
   const heading=element('h3','Гео и доступность нод пула');
   const subtitle=element('p','Загружаем ноды пула…','xj-muted');
   titleBox.append(heading,subtitle);
   const actions=element('div','','xj-tools');
-  const checkAllBtn=element('button','Проверить все ноды','xj-btn xj-primary');checkAllBtn.type='button';
+  const checkAllBtn=element('button','Проверить все ноды','xj-btn xj-primary');checkAllBtn.type='button';checkAllBtn.disabled=true;
   const refreshBtn=element('button','Обновить список','xj-btn');refreshBtn.type='button';
-  actions.append(checkAllBtn,refreshBtn);
+  const closeBtn=element('button','Закрыть','xj-btn');closeBtn.type='button';
+  closeBtn.onclick=()=>closePoolGeo();
+  actions.append(checkAllBtn,refreshBtn,closeBtn);
   head.append(titleBox,actions);
 
   const status=element('p','','xj-feedback');status.setAttribute('role','status');
@@ -183,28 +209,23 @@ async function poolGeoPanel(box,poolID){
   const nodeControllers=new Map();
   let loading=false;
 
-  function renderNodeRow(member,nodeInfo,egress){
+  function renderNodeRow(member,nodeName,egress){
     const card=element('div','','axo-pool-geo-node');
     const top=element('div','','axo-pool-geo-node-head');
     const meta=element('div','','axo-pool-geo-meta');
-    const nameLink=element('a',nodeInfo?.name||member.id,'axo-pool-geo-name');
+    const nameLink=element('a',nodeName||member.id,'axo-pool-geo-name');
     nameLink.href='/new/nodes/'+encodeURIComponent(member.id);
     meta.append(nameLink);
-    if(nodeInfo?.domain||nodeInfo?.ip){
-      meta.append(element('span',[nodeInfo.domain,nodeInfo.ip].filter(Boolean).join(' · '),'xj-muted'));
-    }
     const pills=element('div','','axo-pool-geo-pills');
     const stateLabel=member.drained?'Drained':(member.enabled?'В пуле':'Отключена');
-    const statePill=element('span',stateLabel,'axo-geo-pill '+(member.enabled&&!member.drained?'axo-geo-pill-ok':'axo-geo-pill-muted'));
-    pills.append(statePill);
-    const egressPill=element('span',egress||'Напрямую','axo-geo-pill '+(egress?'axo-geo-pill-accent':'axo-geo-pill-muted'));
-    pills.append(egressPill);
+    pills.append(element('span',stateLabel,'axo-geo-pill '+(member.enabled&&!member.drained?'axo-geo-pill-ok':'axo-geo-pill-muted')));
+    pills.append(element('span',egress||'Напрямую','axo-geo-pill '+(egress?'axo-geo-pill-accent':'axo-geo-pill-muted')));
     meta.append(pills);
 
     const btn=element('button','Проверить регион','xj-btn');btn.type='button';
     top.append(meta,btn);
 
-    const note=element('p','','xj-muted axo-pool-geo-note');note.setAttribute('role','status');
+    const note=element('p','Загружаем последний замер…','xj-muted axo-pool-geo-note');note.setAttribute('role','status');
     const resWrap=element('div','','axo-region-results');
     card.append(top,note,resWrap);
 
@@ -217,7 +238,7 @@ async function poolGeoPanel(box,poolID){
       btn.disabled=true;
       if(start)note.textContent='Запускаем проверку региона на ноде…';
       try{
-        const job=start?await opsWrite(path,'POST',{}):await opsGet(path);
+        const job=start?await poolGeoFetchJSON(path,'POST',{}):await poolGeoFetchJSON(path,'GET');
         if(!live()||mySeq!==seq)return;
         resWrap.replaceChildren();
         btn.disabled=job.state==='pending'||job.state==='no_agent';
@@ -245,7 +266,7 @@ async function poolGeoPanel(box,poolID){
           }
           resWrap.append(table);
         }else{
-          note.textContent='Проверка ещё не запускалась.';
+          note.textContent='Проверка ещё не запускалась. Нажмите «Проверить регион».';
         }
       }catch(e){
         if(live()&&mySeq===seq){btn.disabled=false;note.textContent=e.message;}
@@ -261,14 +282,15 @@ async function poolGeoPanel(box,poolID){
   async function loadPool(){
     if(loading)return;
     loading=true;refreshBtn.disabled=true;checkAllBtn.disabled=true;
-    status.textContent='';
+    status.textContent='';status.dataset.error='false';
     try{
-      const [group,nodesResp]=await Promise.all([
-        opsGet('node-groups/'+encodeURIComponent(poolID)),
-        opsGet('nodes').catch(()=>({nodes:[]}))
+      const [group,names]=await Promise.all([
+        poolGeoFetchJSON('node-groups/'+encodeURIComponent(poolID),'GET'),
+        poolGeoFetchJSON('flow-tools/node-directory','GET')
+          .then(d=>new Map((d?.rows||[]).map(r=>[r.node_id,r.name])))
+          .catch(()=>new Map())
       ]);
       if(!live())return;
-      const nodeMap=new Map((nodesResp?.nodes||[]).map(n=>[n.id,n]));
       const members=poolMemberList(group);
       const egressMap=poolEgressModes(group);
       listEl.replaceChildren();
@@ -278,12 +300,16 @@ async function poolGeoPanel(box,poolID){
         listEl.append(element('p','В этом пуле пока нет подключённых нод. Добавьте ноды на холсте или в настройках пула.','xj-muted'));
       }else{
         for(const m of members){
-          renderNodeRow(m,nodeMap.get(m.id),egressMap.get(m.id));
+          renderNodeRow(m,names.get(m.id)||m.name||m.id,egressMap.get(m.id));
         }
       }
       checkAllBtn.disabled=!members.length;
     }catch(e){
-      if(live()){status.textContent=e.message;status.dataset.error='true';}
+      if(live()){
+        subtitle.textContent='Не удалось загрузить ноды пула.';
+        status.textContent=e.message;
+        status.dataset.error='true';
+      }
     }finally{
       loading=false;
       if(live()){refreshBtn.disabled=false;checkAllBtn.disabled=!nodeControllers.size;}
@@ -298,7 +324,6 @@ async function poolGeoPanel(box,poolID){
     status.dataset.error='false';
     status.textContent='Запускаем проверку региона на '+list.length+' нод(ах)…';
     try{
-      // Stagger starts in batches of 3 to respect the server's 4-worker concurrency cap.
       for(let i=0;i<list.length;i+=3){
         if(!live())return;
         await Promise.all(list.slice(i,i+3).map(c=>c.runCheck(true)));

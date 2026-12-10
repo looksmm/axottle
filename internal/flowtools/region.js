@@ -13,9 +13,9 @@ function googleRegionCode(name) {
       const format=new Intl.DisplayNames(['en'],{type:'region',style,fallback:'none'});
       for(let a=65;a<=90;a++)for(let b=65;b<=90;b++){
         const code=String.fromCharCode(a,b);
-        if(code==='ZZ'||code==='XX')continue;
+        if(code==='ZZ'||code==='XX'||code==='SU')continue;
         const label=format.of(code);
-        if(label)labels.set(key(label),code);
+        if(label&&!labels.has(key(label)))labels.set(key(label),code);
       }
     }
     googleRegionNames=labels;

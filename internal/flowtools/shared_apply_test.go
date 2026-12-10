@@ -988,3 +988,47 @@ func TestBuildPerExitNodeConfigOrdersWarpPsiphonDispatchRulesCorrectly(t *testin
 		t.Fatalf("expected psiphon dispatch rule to include domain:gemini.google.com, got %v", psiphonDoms)
 	}
 }
+
+func TestApplyBundleBalancerStrategyProtectsSingleMemberPoolFromFailClosed(t *testing.T) {
+	balancers := []any{
+		map[string]any{
+			"tag":         "bal-ai-single",
+			"selector":    []any{"transit-ne1-ai"},
+			"fallbackTag": "AXOTTLE_FAIL_CLOSED",
+			"strategy":    map[string]any{"type": "leastLoad"},
+		},
+		map[string]any{
+			"tag":         "bal-eu-multi",
+			"selector":    []any{"transit-ge4", "transit-ne1", "transit-po1"},
+			"fallbackTag": "AXOTTLE_FAIL_CLOSED",
+			"strategy":    map[string]any{"type": "leastPing"},
+		},
+	}
+	cfg := bundleBalancerSettings{
+		Strategy: map[string]any{
+			"type": "leastLoad",
+			"settings": map[string]any{
+				"expected": 1,
+				"maxRTT":   "1s",
+			},
+		},
+	}
+	got := applyBundleBalancerStrategy(balancers, cfg)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 balancers, got %d", len(got))
+	}
+	single := got[0].(map[string]any)
+	if st := single["strategy"].(map[string]any); st["type"] != "leastPing" {
+		t.Fatalf("single-member balancer should fall back to leastPing, got %+v", st)
+	}
+	if single["fallbackTag"] != "transit-ne1-ai" {
+		t.Fatalf("single-member balancer should use sole outbound as fallbackTag, got %v", single["fallbackTag"])
+	}
+	multi := got[1].(map[string]any)
+	if st := multi["strategy"].(map[string]any); st["type"] != "leastLoad" {
+		t.Fatalf("multi-member balancer should keep configured leastLoad, got %+v", st)
+	}
+	if multi["fallbackTag"] != "AXOTTLE_FAIL_CLOSED" {
+		t.Fatalf("multi-member balancer should keep AXOTTLE_FAIL_CLOSED, got %v", multi["fallbackTag"])
+	}
+}
