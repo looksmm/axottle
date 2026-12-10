@@ -502,6 +502,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			if err != nil {
 				return true, fmt.Errorf("merge shared entry config on %s: %w", nm.Name, err)
 			}
+			if err := validateNoPlaceholders(merged); err != nil {
+				return true, fmt.Errorf("конфиг для %s содержит незаполненный плейсхолдер: %w", nm.Name, err)
+			}
 			updatedProf, err := rw.patchConfigProfile(ctx, profileUUID, merged)
 			if err != nil {
 				return true, fmt.Errorf("remnawave patch profile %s: %w", profileName, err)
@@ -534,6 +537,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			profileName = "axottle-cu-" + shortIDPrefix(flow) + "-entry"
 			if entryPort == 443 {
 				fixSelfLoopTarget(rawInbound, nm.Domain)
+			}
+			if err := validateNoPlaceholders(nodeFragment); err != nil {
+				return true, fmt.Errorf("конфиг для %s содержит незаполненный плейсхолдер: %w", nm.Name, err)
 			}
 			existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
 			var profResp remnaConfigProfile
@@ -836,8 +842,11 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 			stream["realitySettings"] = rs
 		}
 		rs["publicKey"] = chosen.PublicKey
+		rs["password"] = chosen.PublicKey
 		if chosen.ShortID != "" {
 			rs["shortId"] = chosen.ShortID
+		} else if curSID, _ := rs["shortId"].(string); strings.HasPrefix(curSID, "<") {
+			rs["shortId"] = ""
 		}
 		if chosen.ServerName != "" {
 			rs["serverName"] = chosen.ServerName
@@ -1244,17 +1253,23 @@ func ensureEntryInboundCredentials(in map[string]any, prev *[2]string) {
 		return
 	}
 	priv, _ := rs["privateKey"].(string)
-	shortIDs := sliceStrings(rs["shortIds"])
-	if prev != nil && prev[0] != "" && (priv == "" || strings.HasPrefix(priv, "<secret:")) {
+	rawShortIDs := sliceStrings(rs["shortIds"])
+	var shortIDs []string
+	for _, sid := range rawShortIDs {
+		if sid != "" && !strings.HasPrefix(sid, "<") {
+			shortIDs = append(shortIDs, sid)
+		}
+	}
+	if prev != nil && prev[0] != "" && (priv == "" || strings.HasPrefix(priv, "<")) {
 		priv = prev[0]
 	}
 	if prev != nil && prev[1] != "" && len(shortIDs) == 0 {
 		shortIDs = []string{prev[1]}
 	}
-	if priv == "" || strings.HasPrefix(priv, "<secret:") || len(shortIDs) == 0 {
+	if priv == "" || strings.HasPrefix(priv, "<") || len(shortIDs) == 0 {
 		genPriv, genSID, err := generateRealityCredentials()
 		if err == nil {
-			if priv == "" || strings.HasPrefix(priv, "<secret:") {
+			if priv == "" || strings.HasPrefix(priv, "<") {
 				priv = genPriv
 			}
 			if len(shortIDs) == 0 {
@@ -1263,11 +1278,37 @@ func ensureEntryInboundCredentials(in map[string]any, prev *[2]string) {
 		}
 	}
 	rs["privateKey"] = priv
+	if pw, _ := rs["password"].(string); strings.HasPrefix(pw, "<") {
+		delete(rs, "password")
+	}
 	sidsAny := make([]any, len(shortIDs))
 	for i, s := range shortIDs {
 		sidsAny[i] = s
 	}
 	rs["shortIds"] = sidsAny
+}
+
+func validateNoPlaceholders(v any) error {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if err := validateNoPlaceholders(val); err != nil {
+				return fmt.Errorf("%s.%w", k, err)
+			}
+		}
+	case []any:
+		for i, val := range x {
+			if err := validateNoPlaceholders(val); err != nil {
+				return fmt.Errorf("[%d].%w", i, err)
+			}
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if (strings.HasPrefix(s, "<secret:") || s == "<auto>") && strings.HasSuffix(s, ">") {
+			return fmt.Errorf("placeholder %q", s)
+		}
+	}
+	return nil
 }
 
 func pickEntryInbound(entryProfile *compiledProfile, nodeID string) (map[string]any, string, error) {

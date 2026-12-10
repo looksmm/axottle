@@ -75,6 +75,7 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 							"serverName": "ne1.hidenet.xyz",
 							"shortId":    "2d6a74b813f8fc8e",
 							"publicKey":  "<auto>",
+							"password":   "<secret:reality_public_key>",
 						},
 					},
 				},
@@ -136,8 +137,14 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 	if u0["id"] != "21b88467-4093-4dc4-a9e7-79557ee86c7b" || u0["flow"] != "xtls-rprx-vision" {
 		t.Fatalf("wrong client credentials: %+v", u0)
 	}
-	if rs["publicKey"] != wantPub || rs["shortId"] != "2d6a74b813f8fc8e" {
+	if rs["publicKey"] != wantPub || rs["password"] != wantPub || rs["shortId"] != "2d6a74b813f8fc8e" {
 		t.Fatalf("wrong reality credentials: %+v", rs)
+	}
+	if err := validateNoPlaceholders(outs); err != nil {
+		t.Fatalf("unexpected placeholder left in outbounds: %v", err)
+	}
+	if err := validateNoPlaceholders(map[string]any{"x": "<secret:reality_public_key>"}); err == nil {
+		t.Fatal("expected validateNoPlaceholders to reject <secret:...>")
 	}
 }
 
