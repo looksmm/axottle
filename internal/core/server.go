@@ -92,36 +92,40 @@ func New(cfg Config) (*Server, error) {
 		}
 		s.engine, s.proxy = client, client.Proxy()
 		s.localReality.PostTask = client.PostJSON
-		if !cfg.SourceEngine && cfg.DatabaseURL != "" {
-			s.database, err = sql.Open("pgx", cfg.DatabaseURL)
-			if err != nil {
-				client.Close()
-				return nil, err
+	}
+	if !cfg.SourceEngine && cfg.DatabaseURL != "" {
+		s.database, err = sql.Open("pgx", cfg.DatabaseURL)
+		if err != nil {
+			if s.engine != nil {
+				s.engine.Close()
 			}
-			s.database.SetMaxOpenConns(12)
-			s.database.SetMaxIdleConns(3)
-			s.database.SetConnMaxIdleTime(2 * time.Minute)
-			s.localReality.Database = s.database
-			s.pointJSON = pointjson.New(s.database)
-			s.agentPlane = nativeengine.NewAgentPlane(s.database, func(ctx context.Context, taskID, kind, status string) {
-				if status == "succeeded" && kind == "cert.issue" {
-					flowtools.SyncCertStatusForTask(ctx, s.database, taskID)
-				}
-			})
-			mCtx, mCancel := context.WithCancel(context.Background())
-			s.maintenanceCancel = mCancel
-			s.agentPlane.StartMaintenance(mCtx)
-			s.apiPlane = nativeengine.NewAPIPlane(s.database, s.agentPlane)
-			s.localReality.PostTask = s.postJSON
-			client.ApplyReceipt = applyreceipt.Store(s.database)
-			client.ApplyFailure = applyreceipt.FailureStore(s.database)
-			client.ActiveVersion = applyreceipt.ActiveVersionStore(s.database)
-			go func(db *sql.DB) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				flowtools.HealRecentCertStatuses(ctx, db)
-			}(s.database)
+			return nil, err
 		}
+		s.database.SetMaxOpenConns(12)
+		s.database.SetMaxIdleConns(3)
+		s.database.SetConnMaxIdleTime(2 * time.Minute)
+		s.localReality.Database = s.database
+		s.pointJSON = pointjson.New(s.database)
+		s.agentPlane = nativeengine.NewAgentPlane(s.database, func(ctx context.Context, taskID, kind, status string) {
+			if status == "succeeded" && kind == "cert.issue" {
+				flowtools.SyncCertStatusForTask(ctx, s.database, taskID)
+			}
+		})
+		mCtx, mCancel := context.WithCancel(context.Background())
+		s.maintenanceCancel = mCancel
+		s.agentPlane.StartMaintenance(mCtx)
+		s.apiPlane = nativeengine.NewAPIPlane(s.database, s.agentPlane)
+		s.localReality.PostTask = s.postJSON
+		if s.engine != nil {
+			s.engine.ApplyReceipt = applyreceipt.Store(s.database)
+			s.engine.ApplyFailure = applyreceipt.FailureStore(s.database)
+			s.engine.ActiveVersion = applyreceipt.ActiveVersionStore(s.database)
+		}
+		go func(db *sql.DB) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			flowtools.HealRecentCertStatuses(ctx, db)
+		}(s.database)
 	}
 	return s, nil
 }
@@ -367,40 +371,47 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/listener-worker/") {
+	hasBackend := s.engine != nil || s.database != nil
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/listener-worker/") {
 		s.listenerWorkers.Serve(w, request, s.listenerWorkerIdentity)
 		return
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/local-reality/") {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/local-reality/") {
 		s.localReality.Agent(w, request, flowtools.RegionVerifier(s.database))
 		return
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/local-reality/") {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/local-reality/") {
 		s.localReality.Panel(w, request, s.readJSON)
 		return
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
 		s.regionChecks.Agent(w, request, flowtools.RegionVerifier(s.database))
 		return
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/region/") {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/region/") {
 		s.regionChecks.Panel(w, request, s.readJSON)
 		return
 	}
-	if s.engine != nil && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {
+	if hasBackend && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {
 		s.agentPolicies.Serve(w, request, s.readJSON)
 		return
 	}
-	if s.engine != nil && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
+	if hasBackend && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
 		return
 	}
-	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
 		if r.URL.Path == "/api/v1/flow-tools/node-directory" {
 			flowtools.NodeDirectory(w, request, s.readJSON, s.database)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/apply-outcome/") {
-			flowtools.ApplyOutcome(w, request, s.readJSON, s.engine.ApplyReceipt)
+			var receipt applyreceipt.Reader
+			if s.engine != nil {
+				receipt = s.engine.ApplyReceipt
+			} else if s.database != nil {
+				receipt = applyreceipt.Store(s.database)
+			}
+			flowtools.ApplyOutcome(w, request, s.readJSON, receipt)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/xray-json/") {
@@ -455,6 +466,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine == nil {
+		if flowtools.CompileResource(request) != "" && s.localReality.DirectCompile(w, request, s.readJSON) {
+			return
+		}
+		if enginebridge.IsFlowApply(request) && s.database != nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(9 * time.Minute))
+			s.localReality.SharedTransitApply(w, request, s.readJSON, http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+				http.Error(rw, "Unsupported Flow topology in standalone mode", http.StatusNotImplemented)
+			}))
+			return
+		}
 		if s.config.Application != nil {
 			request := s.proxyRequest(r)
 			// The local API must see only forwarding data verified against the

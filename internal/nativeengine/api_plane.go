@@ -183,42 +183,50 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 
 	if rest, ok := strings.CutPrefix(p, "/api/v1/nodes/"); ok {
 		parts := strings.Split(rest, "/")
-		if len(parts) < 2 || !agentIDPattern.MatchString(parts[0]) {
-			return false
-		}
-		nodeID := parts[0]
-		switch {
-		case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "agent":
-			a.handleGetNodeAgent(w, r, nodeID)
-			return true
-		case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "services":
-			a.handleGetNodeServices(w, r, nodeID)
-			return true
-		case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "metrics":
-			a.handleGetNodeMetrics(w, r, nodeID)
-			return true
-		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "tasks":
-			if r.Method == http.MethodGet {
-				a.handleListNodeTasks(w, r, nodeID)
+		if len(parts) >= 2 && agentIDPattern.MatchString(parts[0]) {
+			nodeID := parts[0]
+			switch {
+			case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "agent":
+				a.handleGetNodeAgent(w, r, nodeID)
 				return true
-			}
-			if r.Method == http.MethodPost {
-				a.handleCreateNodeTask(w, r, nodeID, false)
+			case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "services":
+				a.handleGetNodeServices(w, r, nodeID)
 				return true
-			}
-		case len(parts) == 4 && parts[1] == "agent" && parts[2] == "tasks":
-			if r.Method == http.MethodPost && parts[3] == "sync" {
-				a.handleCreateNodeTask(w, r, nodeID, true)
+			case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "metrics":
+				a.handleGetNodeMetrics(w, r, nodeID)
 				return true
-			}
-			if r.Method == http.MethodGet && agentIDPattern.MatchString(parts[3]) {
-				a.handleGetNodeTask(w, r, nodeID, parts[3])
-				return true
+			case len(parts) == 3 && parts[1] == "agent" && parts[2] == "tasks":
+				if r.Method == http.MethodGet {
+					a.handleListNodeTasks(w, r, nodeID)
+					return true
+				}
+				if r.Method == http.MethodPost {
+					a.handleCreateNodeTask(w, r, nodeID, false)
+					return true
+				}
+			case len(parts) == 4 && parts[1] == "agent" && parts[2] == "tasks":
+				if r.Method == http.MethodPost && parts[3] == "sync" {
+					a.handleCreateNodeTask(w, r, nodeID, true)
+					return true
+				}
+				if r.Method == http.MethodGet && agentIDPattern.MatchString(parts[3]) {
+					a.handleGetNodeTask(w, r, nodeID, parts[3])
+					return true
+				}
 			}
 		}
 	}
 
 	if a.handleExtraReads(w, r) {
+		return true
+	}
+	if a.handleAuthHealthRemnawave(w, r) {
+		return true
+	}
+	if a.handleNodesAndPools(w, r) {
+		return true
+	}
+	if a.handleFlows(w, r) {
 		return true
 	}
 	return false

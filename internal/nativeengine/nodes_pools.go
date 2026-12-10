@@ -1,0 +1,1161 @@
+package nativeengine
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (a *APIPlane) handleNodesAndPools(w http.ResponseWriter, r *http.Request) bool {
+	p := r.URL.Path
+	switch {
+	case r.Method == http.MethodGet && p == "/api/v1/nodes":
+		a.handleListNodes(w, r)
+		return true
+	case r.Method == http.MethodGet && p == "/api/v1/node-groups":
+		a.handleListNodeGroups(w, r)
+		return true
+	case r.Method == http.MethodPost && p == "/api/v1/node-groups":
+		a.handleCreateNodeGroup(w, r)
+		return true
+	case r.Method == http.MethodGet && p == "/api/v1/decoy/deployments":
+		a.handleListDecoyDeployments(w, r)
+		return true
+	case r.Method == http.MethodGet && p == "/api/v1/decoy/templates":
+		a.handleListDecoyTemplates(w, r)
+		return true
+	}
+
+	if rest, ok := strings.CutPrefix(p, "/api/v1/node-groups/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) == 0 || !agentIDPattern.MatchString(parts[0]) {
+			return false
+		}
+		gid := parts[0]
+		switch {
+		case len(parts) == 1 && r.Method == http.MethodGet:
+			a.handleGetNodeGroup(w, r, gid)
+			return true
+		case len(parts) == 1 && (r.Method == http.MethodPatch || r.Method == http.MethodPut):
+			a.handleUpdateNodeGroup(w, r, gid)
+			return true
+		case len(parts) == 1 && r.Method == http.MethodDelete:
+			a.handleDeleteNodeGroup(w, r, gid)
+			return true
+		case len(parts) == 2 && parts[1] == "graph" && r.Method == http.MethodPut:
+			a.handleUpdateNodeGroupGraph(w, r, gid)
+			return true
+		}
+		return false
+	}
+
+	if rest, ok := strings.CutPrefix(p, "/api/v1/nodes/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) == 0 || !agentIDPattern.MatchString(parts[0]) {
+			return false
+		}
+		nodeID := parts[0]
+		switch {
+		case len(parts) == 1 && r.Method == http.MethodGet:
+			a.handleGetNode(w, r, nodeID)
+			return true
+		case len(parts) == 1 && r.Method == http.MethodPatch:
+			a.handlePatchNode(w, r, nodeID)
+			return true
+		case len(parts) == 1 && r.Method == http.MethodDelete:
+			a.handleDeleteNode(w, r, nodeID)
+			return true
+		case len(parts) == 2 && parts[1] == "network" && r.Method == http.MethodGet:
+			a.handleGetNodeNetwork(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "network" && r.Method == http.MethodGet:
+			a.handleGetNodeNetwork(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "network" && parts[2] == "refresh" && r.Method == http.MethodPost:
+			a.handleRefreshNodeNetwork(w, r, nodeID)
+			return true
+		case len(parts) == 2 && parts[1] == "domains" && r.Method == http.MethodGet:
+			a.handleGetNodeDomains(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "recipes" && parts[2] == "latest" && r.Method == http.MethodGet:
+			a.handleGetNodeLatestRecipe(w, r, nodeID)
+			return true
+		case len(parts) == 2 && parts[1] == "selfsteal" && r.Method == http.MethodGet:
+			a.handleGetNodeSelfsteal(w, r, nodeID)
+			return true
+		case len(parts) == 3 && parts[1] == "selfsteal" && parts[2] == "existing" && r.Method == http.MethodGet:
+			a.handleGetNodeExistingSelfsteal(w, r, nodeID)
+			return true
+		case len(parts) == 2 && parts[1] == "suppression" && r.Method == http.MethodPost:
+			a.handleSetNodeSuppression(w, r, nodeID)
+			return true
+		case len(parts) == 2 && parts[1] == "suppression" && r.Method == http.MethodDelete:
+			a.handleDeleteNodeSuppression(w, r, nodeID)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.view") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
+		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
+		       coalesce(n.node_type,''), coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.notes,''), coalesce(n.tags_json::text,'[]'), coalesce(n.pools_json::text,'[]'),
+		       coalesce(n.cert_issuer,''), n.cert_not_after, coalesce(n.cert_days_left, 0), coalesce(n.cert_source,''),
+		       coalesce(n.project_id,''), n.created_at, n.updated_at,
+		       coalesce(a.status, ncs.agent_status, 'not_installed') AS ag_status,
+		       coalesce(a.agent_version, '') AS ag_version,
+		       coalesce(a.os_distro, n.os_distro, '') AS os_distro,
+		       coalesce(a.arch, n.arch, '') AS arch,
+		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
+		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
+		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
+		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at)
+		FROM nodes n
+		LEFT JOIN agents a ON a.node_id = n.id
+		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
+		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)
+		ORDER BY n.name ASC`, pid)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "nodes unavailable"})
+		return
+	}
+	defer rows.Close()
+	list := make([]map[string]any, 0)
+	for rows.Next() {
+		if item, err := scanNodeSummaryRow(rows); err == nil {
+			list = append(list, item)
+		}
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": list, "items": list})
+}
+
+func (a *APIPlane) handleGetNode(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.view") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	row := a.db.QueryRowContext(r.Context(), `
+		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
+		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
+		       coalesce(n.node_type,''), coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.notes,''), coalesce(n.tags_json::text,'[]'), coalesce(n.pools_json::text,'[]'),
+		       coalesce(n.cert_issuer,''), n.cert_not_after, coalesce(n.cert_days_left, 0), coalesce(n.cert_source,''),
+		       coalesce(n.project_id,''), n.created_at, n.updated_at,
+		       coalesce(a.status, ncs.agent_status, 'not_installed') AS ag_status,
+		       coalesce(a.agent_version, '') AS ag_version,
+		       coalesce(a.os_distro, n.os_distro, '') AS os_distro,
+		       coalesce(a.arch, n.arch, '') AS arch,
+		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
+		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
+		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
+		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at)
+		FROM nodes n
+		LEFT JOIN agents a ON a.node_id = n.id
+		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
+		WHERE n.id = $1 AND n.status <> 'removed'`, nodeID)
+	item, err := scanNodeSummaryRow(row)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "node not found"})
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, item)
+}
+
+func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
+	var id, name, displayName, ip, domain, rwID, connID, status, nodeType, cc, cn, city, notes string
+	var tagsRaw, poolsRaw, certIssuer, certSource, projID, agStatus, agVer, osDistro, arch, healthSt string
+	var certDays int
+	var certNotAfter, lastHB sql.NullTime
+	var createdAt, updatedAt time.Time
+	var cpu, mem, disk, l1 float64
+	var up int64
+	err := s.Scan(
+		&id, &name, &displayName, &ip, &domain, &rwID, &connID, &status, &nodeType,
+		&cc, &cn, &city, &notes, &tagsRaw, &poolsRaw, &certIssuer, &certNotAfter,
+		&certDays, &certSource, &projID, &createdAt, &updatedAt,
+		&agStatus, &agVer, &osDistro, &arch, &healthSt,
+		&cpu, &mem, &disk, &l1, &up, &lastHB,
+	)
+	if err != nil {
+		return nil, err
+	}
+	tags := []any{}
+	pools := []any{}
+	_ = json.Unmarshal([]byte(tagsRaw), &tags)
+	_ = json.Unmarshal([]byte(poolsRaw), &pools)
+	item := map[string]any{
+		"id":                id,
+		"name":              name,
+		"display_name":      displayName,
+		"ip":                ip,
+		"domain":            domain,
+		"remnawave_node_id": rwID,
+		"connection_id":     connID,
+		"status":            status,
+		"node_type":         nodeType,
+		"country_code":      cc,
+		"country_name":      cn,
+		"city":              city,
+		"notes":             notes,
+		"tags":              tags,
+		"pools":             pools,
+		"cert_issuer":       certIssuer,
+		"cert_days_left":    certDays,
+		"cert_source":       certSource,
+		"project_id":        projID,
+		"agent_status":      agStatus,
+		"agent_version":     agVer,
+		"os_distro":         osDistro,
+		"arch":              arch,
+		"health_status":     healthSt,
+		"cpu_percent":       cpu,
+		"mem_percent":       mem,
+		"disk_percent":      disk,
+		"load_avg_1":        l1,
+		"uptime_seconds":    up,
+		"created_at":        createdAt,
+		"updated_at":        updatedAt,
+	}
+	if certNotAfter.Valid {
+		item["cert_not_after"] = certNotAfter.Time
+	}
+	if lastHB.Valid {
+		item["last_heartbeat_at"] = lastHB.Time
+		item["last_seen_at"] = lastHB.Time
+	}
+	return item, nil
+}
+
+func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.operate") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	var body map[string]any
+	if err := decodeJSONLimit(r, &body, 64<<10); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	_, err := a.db.ExecContext(r.Context(), `
+		UPDATE nodes
+		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
+		    display_name = CASE WHEN $3 THEN $4 ELSE display_name END,
+		    notes = CASE WHEN $5 THEN $6 ELSE notes END,
+		    domain = CASE WHEN $7 THEN $8 ELSE domain END,
+		    country_code = CASE WHEN $9 THEN $10 ELSE country_code END,
+		    country_name = CASE WHEN $11 THEN $12 ELSE country_name END,
+		    city = CASE WHEN $13 THEN $14 ELSE city END,
+		    updated_at = now()
+		WHERE id = $1`,
+		nodeID,
+		strField(body, "name"),
+		hasKey(body, "display_name"), strField(body, "display_name"),
+		hasKey(body, "notes"), strField(body, "notes"),
+		hasKey(body, "domain"), strField(body, "domain"),
+		hasKey(body, "country_code"), strField(body, "country_code"),
+		hasKey(body, "country_name"), strField(body, "country_name"),
+		hasKey(body, "city"), strField(body, "city"),
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
+		return
+	}
+	a.handleGetNode(w, r, nodeID)
+}
+
+func (a *APIPlane) handleDeleteNode(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.delete") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	_, err := a.db.ExecContext(r.Context(), `UPDATE nodes SET status = 'removed', updated_at = now() WHERE id = $1`, nodeID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": nodeID})
+}
+
+func (a *APIPlane) handleGetNodeNetwork(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.view") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	out := a.buildNodeNetworkDoc(r.Context(), nodeID)
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *APIPlane) buildNodeNetworkDoc(ctx context.Context, nodeID string) map[string]any {
+	var primaryIP string
+	_ = a.db.QueryRowContext(ctx, `SELECT coalesce(ip,'') FROM nodes WHERE id = $1`, nodeID).Scan(&primaryIP)
+
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT ip, prefix_len, family, coalesce(iface,''), coalesce(gateway,''),
+		       coalesce(source,'observed'), managed, coalesce(role,'none'),
+		       present, is_primary, standby, last_seen_at
+		FROM node_ips WHERE node_id = $1
+		ORDER BY is_primary DESC, family ASC, ip ASC`, nodeID)
+	addrs := make([]map[string]any, 0)
+	latest := time.Now().UTC()
+	if err == nil {
+		for rows.Next() {
+			var ip, fam, iface, gw, src, role string
+			var pref int
+			var managed, present, isPrimary, standby bool
+			var seen sql.NullTime
+			if rows.Scan(&ip, &pref, &fam, &iface, &gw, &src, &managed, &role, &present, &isPrimary, &standby, &seen) == nil {
+				if seen.Valid && seen.Time.After(latest) {
+					latest = seen.Time
+				}
+				addrs = append(addrs, map[string]any{
+					"ip":         ip,
+					"prefix_len": pref,
+					"family":     fam,
+					"iface":      iface,
+					"interface":  iface,
+					"gateway":    gw,
+					"source":     src,
+					"managed":    managed,
+					"role":       role,
+					"present":    present,
+					"is_primary": isPrimary,
+					"standby":    standby,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+	return map[string]any{
+		"node_id":      nodeID,
+		"availability": "ready",
+		"status":       "ok",
+		"primary_ip":   primaryIP,
+		"checked_at":   latest,
+		"addresses":    addrs,
+	}
+}
+
+func (a *APIPlane) handleRefreshNodeNetwork(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.operate") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	taskID := "tk_" + randomHex(12)
+	var doneCh chan struct{}
+	var unsub func()
+	if a.agents != nil {
+		doneCh, unsub = a.agents.SubscribeTaskDone(taskID)
+		defer unsub()
+	}
+	_, _ = a.db.ExecContext(r.Context(), `
+		INSERT INTO agent_tasks (id, node_id, kind, payload_json, status, created_by, created_at, updated_at)
+		VALUES ($1, $2, 'netaddr.inventory', '{"reason":"network_refresh"}'::jsonb, 'pending', $3, now(), now())`,
+		taskID, nodeID, op.Username,
+	)
+	if a.agents != nil {
+		a.agents.NotifyTarget(nodeID)
+	}
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-doneCh:
+		time.Sleep(150 * time.Millisecond)
+	case <-timer.C:
+	case <-r.Context().Done():
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
+}
+
+func (a *APIPlane) handleGetNodeDomains(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT id, domain, managed, coalesce(dns_mode,''), coalesce(cert_mode,''),
+		       coalesce(cert_issuer,''), cert_not_after, cert_checked_at, coalesce(cert_last_error,''),
+		       dns_ready, coalesce(dns_addresses::text,'[]'), coalesce(dns_last_error,''), created_at, updated_at
+		FROM node_domains WHERE node_id = $1 ORDER BY created_at ASC`, nodeID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "domains unavailable"})
+		return
+	}
+	defer rows.Close()
+	list := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, dom, dnsMode, certMode, issuer, certErr, dnsAddrsRaw, dnsErr string
+		var managed, dnsReady bool
+		var certAfter, certChecked sql.NullTime
+		var created, updated time.Time
+		if rows.Scan(&id, &dom, &managed, &dnsMode, &certMode, &issuer, &certAfter, &certChecked, &certErr, &dnsReady, &dnsAddrsRaw, &dnsErr, &created, &updated) == nil {
+			addrs := []any{}
+			_ = json.Unmarshal([]byte(dnsAddrsRaw), &addrs)
+			item := map[string]any{
+				"id":              id,
+				"node_id":         nodeID,
+				"domain":          dom,
+				"managed":         managed,
+				"dns_mode":        dnsMode,
+				"cert_mode":       certMode,
+				"cert_issuer":     issuer,
+				"cert_last_error": certErr,
+				"dns_ready":       dnsReady,
+				"dns_addresses":   addrs,
+				"dns_last_error":  dnsErr,
+				"created_at":      created,
+				"updated_at":      updated,
+			}
+			if certAfter.Valid {
+				item["cert_not_after"] = certAfter.Time
+			}
+			if certChecked.Valid {
+				item["cert_checked_at"] = certChecked.Time
+			}
+			list = append(list, item)
+		}
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"domains": list, "items": list})
+}
+
+func (a *APIPlane) handleGetNodeLatestRecipe(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	var id, mode, status, createdBy, errStr string
+	var created, updated time.Time
+	var finished sql.NullTime
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT id, coalesce(mode,''), coalesce(status,''), coalesce(created_by,''), coalesce(error,''), created_at, updated_at, finished_at
+		FROM node_install_recipes WHERE node_id = $1 ORDER BY created_at DESC LIMIT 1`, nodeID,
+	).Scan(&id, &mode, &status, &createdBy, &errStr, &created, &updated, &finished)
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusOK, map[string]any{"recipe": nil, "steps": []any{}})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "recipe lookup failed"})
+		return
+	}
+	steps := make([]map[string]any, 0)
+	sRows, err := a.db.QueryContext(r.Context(), `
+		SELECT id, step_order, coalesce(type,''), coalesce(title,''), coalesce(description,''),
+		       status, coalesce(result::text,'{}'), coalesce(error,''), started_at, finished_at
+		FROM node_install_steps WHERE recipe_id = $1 ORDER BY step_order ASC`, id)
+	if err == nil {
+		for sRows.Next() {
+			var sid, stype, title, desc, sst, resRaw, serr string
+			var sorder int
+			var stAt, finAt sql.NullTime
+			if sRows.Scan(&sid, &sorder, &stype, &title, &desc, &sst, &resRaw, &serr, &stAt, &finAt) == nil {
+				resObj := map[string]any{}
+				_ = json.Unmarshal([]byte(resRaw), &resObj)
+				st := map[string]any{
+					"id":          sid,
+					"step_order":  sorder,
+					"step_number": sorder,
+					"type":        stype,
+					"title":       title,
+					"name":        title,
+					"description": desc,
+					"status":      sst,
+					"result":      resObj,
+					"error":       serr,
+				}
+				if stAt.Valid {
+					st["started_at"] = stAt.Time
+				}
+				if finAt.Valid {
+					st["finished_at"] = finAt.Time
+				}
+				steps = append(steps, st)
+			}
+		}
+		_ = sRows.Close()
+	}
+	rec := map[string]any{
+		"id":         id,
+		"node_id":    nodeID,
+		"mode":       mode,
+		"status":     status,
+		"created_by": createdBy,
+		"error":      errStr,
+		"created_at": created,
+		"updated_at": updated,
+		"steps":      steps,
+	}
+	if finished.Valid {
+		rec["finished_at"] = finished.Time
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipe": rec, "steps": steps})
+}
+
+func (a *APIPlane) handleGetNodeSelfsteal(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT id, coalesce(template_id,''), coalesce(domain,''), enabled, coalesce(deploy_status,''),
+		       coalesce(deployed_path,''), coalesce(service_type,''), coalesce(web_server,''),
+		       last_deployed_at, last_checked_at, coalesce(metadata_json::text,'{}'), created_at, updated_at
+		FROM decoy_site_deployments WHERE node_id = $1 ORDER BY created_at DESC`, nodeID)
+	deps := make([]map[string]any, 0)
+	if err == nil {
+		for rows.Next() {
+			var id, tid, dom, st, path, stype, ws, metaRaw string
+			var enabled bool
+			var depAt, chkAt sql.NullTime
+			var cr, up time.Time
+			if rows.Scan(&id, &tid, &dom, &enabled, &st, &path, &stype, &ws, &depAt, &chkAt, &metaRaw, &cr, &up) == nil {
+				meta := map[string]any{}
+				_ = json.Unmarshal([]byte(metaRaw), &meta)
+				item := map[string]any{
+					"id":            id,
+					"node_id":       nodeID,
+					"template_id":   tid,
+					"domain":        dom,
+					"enabled":       enabled,
+					"deploy_status": st,
+					"deployed_path": path,
+					"service_type":  stype,
+					"web_server":    ws,
+					"metadata":      meta,
+					"created_at":    cr,
+					"updated_at":    up,
+				}
+				if depAt.Valid {
+					item["last_deployed_at"] = depAt.Time
+				}
+				if chkAt.Valid {
+					item["last_checked_at"] = chkAt.Time
+				}
+				deps = append(deps, item)
+			}
+		}
+		_ = rows.Close()
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"deployments": deps, "items": deps})
+}
+
+func (a *APIPlane) handleGetNodeExistingSelfsteal(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	var svc, path, label, rev, chkRev, chkErr string
+	var valid bool
+	var chkAt sql.NullTime
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT coalesce(service,''), coalesce(path,''), coalesce(label,''), coalesce(revision,''),
+		       coalesce(checked_revision,''), valid, coalesce(check_error,''), checked_at
+		FROM node_existing_selfsteal WHERE node_id = $1`, nodeID,
+	).Scan(&svc, &path, &label, &rev, &chkRev, &valid, &chkErr, &chkAt)
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusOK, map[string]any{"existing": nil})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "selfsteal lookup failed"})
+		return
+	}
+	obj := map[string]any{
+		"node_id":          nodeID,
+		"service":          svc,
+		"path":             path,
+		"label":            label,
+		"revision":         rev,
+		"checked_revision": chkRev,
+		"valid":            valid,
+		"check_error":      chkErr,
+	}
+	if chkAt.Valid {
+		obj["checked_at"] = chkAt.Time
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"existing": obj})
+}
+
+func (a *APIPlane) handleSetNodeSuppression(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.operate") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	var req struct {
+		SuppressHealth   bool       `json:"suppress_health"`
+		SuppressCU       bool       `json:"suppress_cu"`
+		SuppressAbuse    bool       `json:"suppress_abuse"`
+		SuppressTelegram bool       `json:"suppress_telegram"`
+		Reason           string     `json:"reason"`
+		ExpiresAt        *time.Time `json:"expires_at"`
+	}
+	if err := decodeJSONLimit(r, &req, 16<<10); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid suppression body"})
+		return
+	}
+	ctx := r.Context()
+	_, _ = a.db.ExecContext(ctx, `
+		UPDATE node_suppressions SET state = 'revoked', revoked_at = now(), revoked_by = $2, updated_at = now()
+		WHERE node_id = $1 AND state = 'active'`, nodeID, op.Username)
+	supID := "sup_" + randomHex(12)
+	_, err := a.db.ExecContext(ctx, `
+		INSERT INTO node_suppressions (id, node_id, suppress_health, suppress_cu, suppress_abuse, suppress_telegram, reason, expires_at, created_by, state, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', now(), now())`,
+		supID, nodeID, req.SuppressHealth, req.SuppressCU, req.SuppressAbuse, req.SuppressTelegram, req.Reason, req.ExpiresAt, op.Username,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "suppression save failed"})
+		return
+	}
+	a.handleGetNodeSuppression(w, r, nodeID)
+}
+
+func (a *APIPlane) handleDeleteNodeSuppression(w http.ResponseWriter, r *http.Request, nodeID string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.operate") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != http.StatusOK {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	_, _ = a.db.ExecContext(r.Context(), `
+		UPDATE node_suppressions SET state = 'revoked', revoked_at = now(), revoked_by = $2, updated_at = now()
+		WHERE node_id = $1 AND state = 'active'`, nodeID, op.Username)
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"suppressed": false, "active": false, "suppression": nil})
+}
+
+func (a *APIPlane) handleListDecoyDeployments(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT d.id, d.node_id, coalesce(d.template_id,''), coalesce(d.domain,''), d.enabled,
+		       coalesce(d.deploy_status,''), coalesce(d.deployed_path,''), coalesce(d.web_server,''),
+		       d.last_deployed_at, d.last_checked_at, d.created_at, d.updated_at
+		FROM decoy_site_deployments d
+		JOIN nodes n ON n.id = d.node_id
+		WHERE ($1 = '' OR n.project_id = $1)
+		ORDER BY d.created_at DESC`, pid)
+	list := make([]map[string]any, 0)
+	if err == nil {
+		for rows.Next() {
+			var id, nid, tid, dom, st, path, ws string
+			var enabled bool
+			var depAt, chkAt sql.NullTime
+			var cr, up time.Time
+			if rows.Scan(&id, &nid, &tid, &dom, &enabled, &st, &path, &ws, &depAt, &chkAt, &cr, &up) == nil {
+				item := map[string]any{
+					"id": id, "node_id": nid, "template_id": tid, "domain": dom, "enabled": enabled,
+					"deploy_status": st, "deployed_path": path, "web_server": ws, "created_at": cr, "updated_at": up,
+				}
+				if depAt.Valid {
+					item["last_deployed_at"] = depAt.Time
+				}
+				if chkAt.Valid {
+					item["last_checked_at"] = chkAt.Time
+				}
+				list = append(list, item)
+			}
+		}
+		_ = rows.Close()
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"deployments": list, "items": list})
+}
+
+func (a *APIPlane) handleListDecoyTemplates(w http.ResponseWriter, r *http.Request) {
+	if _, ok := a.requireOperator(w, r); !ok {
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT id, slug, name, coalesce(description,''), coalesce(category,''), coalesce(preview_image,''),
+		       coalesce(tags_json::text,'[]'), coalesce(status,'active'), sort_order
+		FROM decoy_site_templates ORDER BY sort_order ASC, name ASC`)
+	list := make([]map[string]any, 0)
+	if err == nil {
+		for rows.Next() {
+			var id, slug, name, desc, cat, img, tagsRaw, st string
+			var order int
+			if rows.Scan(&id, &slug, &name, &desc, &cat, &img, &tagsRaw, &st, &order) == nil {
+				tags := []any{}
+				_ = json.Unmarshal([]byte(tagsRaw), &tags)
+				list = append(list, map[string]any{
+					"id": id, "slug": slug, "name": name, "description": desc, "category": cat,
+					"preview_image": img, "tags": tags, "status": st, "sort_order": order,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"templates": list, "items": list})
+}
+
+// --- Node Groups (Transit Pools) ---
+
+func (a *APIPlane) loadNodeGroupDoc(ctx context.Context, gid string) (map[string]any, string, error) {
+	var name, desc, typ, polRaw, graphRaw, projID string
+	var created, updated time.Time
+	err := a.db.QueryRowContext(ctx, `
+		SELECT name, coalesce(description,''), coalesce(type,'logical'),
+		       coalesce(policy_json::text,'{}'), coalesce(graph_json::text,'{}'),
+		       coalesce(project_id,''), created_at, updated_at
+		FROM node_groups WHERE id = $1`, gid,
+	).Scan(&name, &desc, &typ, &polRaw, &graphRaw, &projID, &created, &updated)
+	if err != nil {
+		return nil, "", err
+	}
+	policy := map[string]any{}
+	_ = json.Unmarshal([]byte(polRaw), &policy)
+	graph := map[string]any{"blocks": []any{}, "edges": []any{}, "layout": map[string]any{}}
+	if graphRaw != "" && graphRaw != "{}" {
+		_ = json.Unmarshal([]byte(graphRaw), &graph)
+	}
+
+	members := make([]map[string]any, 0)
+	mRows, err := a.db.QueryContext(ctx, `
+		SELECT m.node_id, m.enabled, m.drained, m.priority, m.weight, coalesce(n.name,''), coalesce(n.ip,''), coalesce(n.domain,'')
+		FROM node_group_members m
+		LEFT JOIN nodes n ON n.id = m.node_id
+		WHERE m.group_id = $1
+		ORDER BY m.priority ASC, n.name ASC`, gid)
+	if err == nil {
+		for mRows.Next() {
+			var nid, nname, nip, ndom string
+			var enabled, drained bool
+			var prio, weight int
+			if mRows.Scan(&nid, &enabled, &drained, &prio, &weight, &nname, &nip, &ndom) == nil {
+				members = append(members, map[string]any{
+					"node_id":   nid,
+					"enabled":   enabled,
+					"drained":   drained,
+					"priority":  prio,
+					"weight":    weight,
+					"node_name": nname,
+					"ip":        nip,
+					"domain":    ndom,
+				})
+			}
+		}
+		_ = mRows.Close()
+	}
+
+	var usageCount int
+	_ = a.db.QueryRowContext(ctx, `
+		SELECT count(DISTINCT bundle_id) FROM flow_blocks WHERE data_json->>'node_group_id' = $1`, gid).Scan(&usageCount)
+
+	revSum := sha256.Sum256([]byte(gid + "|" + updated.UTC().Format(time.RFC3339Nano) + "|" + graphRaw + "|" + polRaw))
+	revision := hex.EncodeToString(revSum[:16])
+
+	return map[string]any{
+		"id":               gid,
+		"name":             name,
+		"description":      desc,
+		"type":             typ,
+		"project_id":       projID,
+		"policy":           policy,
+		"graph":            graph,
+		"members":          members,
+		"flow_usage_count": usageCount,
+		"revision":         revision,
+		"created_at":       created,
+		"updated_at":       updated,
+	}, projID, nil
+}
+
+func (a *APIPlane) handleListNodeGroups(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `
+		SELECT id FROM node_groups WHERE ($1 = '' OR project_id = $1 OR project_id IS NULL) ORDER BY name ASC`, pid)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pools unavailable"})
+		return
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	list := make([]map[string]any, 0, len(ids))
+	for _, gid := range ids {
+		if doc, _, err := a.loadNodeGroupDoc(r.Context(), gid); err == nil {
+			list = append(list, doc)
+		}
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"groups": list, "node_groups": list, "items": list})
+}
+
+func (a *APIPlane) handleGetNodeGroup(w http.ResponseWriter, r *http.Request, gid string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	doc, projID, err := a.loadNodeGroupDoc(r.Context(), gid)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pool lookup failed"})
+		return
+	}
+	if projID != "" && !op.CanAccessProject(projID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, doc)
+}
+
+func (a *APIPlane) handleCreateNodeGroup(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("connection_units.edit") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed || pid == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project required"})
+		return
+	}
+	var req struct {
+		Name        string         `json:"name"`
+		Description string         `json:"description"`
+		Type        string         `json:"type"`
+		Policy      map[string]any `json:"policy"`
+		Graph       map[string]any `json:"graph"`
+	}
+	if err := decodeJSONLimit(r, &req, 512<<10); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pool name is required"})
+		return
+	}
+	gid := randomHex(8)
+	typ := strings.TrimSpace(req.Type)
+	if typ == "" {
+		typ = "logical"
+	}
+	pol := req.Policy
+	if pol == nil {
+		pol = map[string]any{
+			"strategy":               "leastPing",
+			"probe_url":              "http://www.gstatic.com/generate_204",
+			"failure_mode":           "fail_closed",
+			"minimum_healthy":        1,
+			"probe_timeout_seconds":  3,
+			"probe_interval_seconds": 60,
+		}
+	}
+	graph := req.Graph
+	if graph == nil {
+		graph = map[string]any{
+			"blocks": []map[string]any{
+				{"id": "gateway", "type": "gateway_root", "status": "ok", "position_x": 80, "position_y": 284, "data": map[string]any{"label": "Gateway · hop 0"}},
+				{"id": "continue", "type": "pool_output", "status": "ok", "position_x": 790, "position_y": 180, "data": map[string]any{"label": "Продолжить flow"}},
+				{"id": "internet", "type": "internet", "status": "ok", "position_x": 790, "position_y": 430, "data": map[string]any{"label": "Internet"}},
+			},
+			"edges":  []any{},
+			"layout": map[string]any{},
+		}
+	}
+	polBytes, _ := json.Marshal(pol)
+	graphBytes, _ := json.Marshal(graph)
+
+	if _, err := a.db.ExecContext(r.Context(), `
+		INSERT INTO node_groups (id, name, description, type, policy_json, graph_json, project_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, now(), now())`,
+		gid, strings.TrimSpace(req.Name), req.Description, typ, string(polBytes), string(graphBytes), pid,
+	); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "failed to create pool"})
+		return
+	}
+	a.syncPoolMembersFromGraph(r.Context(), gid, graph)
+	doc, _, _ := a.loadNodeGroupDoc(r.Context(), gid)
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusCreated, doc)
+}
+
+func (a *APIPlane) handleUpdateNodeGroup(w http.ResponseWriter, r *http.Request, gid string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("connection_units.edit") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	_, projID, err := a.loadNodeGroupDoc(r.Context(), gid)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
+		return
+	}
+	if projID != "" && !op.CanAccessProject(projID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	var body map[string]any
+	if err := decodeJSONLimit(r, &body, 2<<20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pool payload"})
+		return
+	}
+	var polRaw, graphRaw string
+	if pol, ok := body["policy"].(map[string]any); ok {
+		b, _ := json.Marshal(pol)
+		polRaw = string(b)
+	}
+	var graphMap map[string]any
+	if g, ok := body["graph"].(map[string]any); ok {
+		b, _ := json.Marshal(g)
+		graphRaw = string(b)
+		graphMap = g
+	}
+	_, err = a.db.ExecContext(r.Context(), `
+		UPDATE node_groups
+		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
+		    description = CASE WHEN $3 THEN $4 ELSE description END,
+		    policy_json = CASE WHEN $5 <> '' THEN $5::jsonb ELSE policy_json END,
+		    graph_json = CASE WHEN $6 <> '' THEN $6::jsonb ELSE graph_json END,
+		    updated_at = now()
+		WHERE id = $1`,
+		gid, strField(body, "name"), hasKey(body, "description"), strField(body, "description"), polRaw, graphRaw,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update pool"})
+		return
+	}
+	if graphMap != nil {
+		a.syncPoolMembersFromGraph(r.Context(), gid, graphMap)
+	}
+	a.handleGetNodeGroup(w, r, gid)
+}
+
+func (a *APIPlane) handleUpdateNodeGroupGraph(w http.ResponseWriter, r *http.Request, gid string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("connection_units.edit") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	_, projID, err := a.loadNodeGroupDoc(r.Context(), gid)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
+		return
+	}
+	if projID != "" && !op.CanAccessProject(projID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	var body map[string]any
+	if err := decodeJSONLimit(r, &body, 2<<20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid graph body"})
+		return
+	}
+	graphMap := body
+	if nested, ok := body["graph"].(map[string]any); ok {
+		graphMap = nested
+	}
+	b, _ := json.Marshal(graphMap)
+	if _, err := a.db.ExecContext(r.Context(), `UPDATE node_groups SET graph_json = $2::jsonb, updated_at = now() WHERE id = $1`, gid, string(b)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save pool graph"})
+		return
+	}
+	a.syncPoolMembersFromGraph(r.Context(), gid, graphMap)
+	a.handleGetNodeGroup(w, r, gid)
+}
+
+func (a *APIPlane) handleDeleteNodeGroup(w http.ResponseWriter, r *http.Request, gid string) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("connection_units.edit") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	_, projID, err := a.loadNodeGroupDoc(r.Context(), gid)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
+		return
+	}
+	if projID != "" && !op.CanAccessProject(projID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM node_groups WHERE id = $1`, gid); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "pool is in use and cannot be deleted"})
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": gid})
+}
+
+func (a *APIPlane) syncPoolMembersFromGraph(ctx context.Context, gid string, graph map[string]any) {
+	blocks, _ := graph["blocks"].([]any)
+	wanted := map[string]bool{}
+	for _, raw := range blocks {
+		blk, _ := raw.(map[string]any)
+		if blk == nil || strField(blk, "type") != "transit_node" {
+			continue
+		}
+		data, _ := blk["data"].(map[string]any)
+		if data == nil {
+			continue
+		}
+		if list, ok := data["assigned_node_ids"].([]any); ok {
+			for _, v := range list {
+				if nid, ok := v.(string); ok && agentIDPattern.MatchString(nid) {
+					wanted[nid] = true
+				}
+			}
+		}
+	}
+	for nid := range wanted {
+		_, _ = a.db.ExecContext(ctx, `
+			INSERT INTO node_group_members (node_id, group_id, enabled, drained, priority, weight, created_at)
+			VALUES ($1, $2, true, false, 0, 100, now())
+			ON CONFLICT (node_id, group_id) DO NOTHING`, nid, gid)
+	}
+	// Remove stale members no longer referenced in graph blocks.
+	rows, err := a.db.QueryContext(ctx, `SELECT node_id FROM node_group_members WHERE group_id = $1`, gid)
+	if err == nil {
+		var toRemove []string
+		for rows.Next() {
+			var nid string
+			if rows.Scan(&nid) == nil && !wanted[nid] {
+				toRemove = append(toRemove, nid)
+			}
+		}
+		_ = rows.Close()
+		for _, nid := range toRemove {
+			_, _ = a.db.ExecContext(ctx, `DELETE FROM node_group_members WHERE group_id = $1 AND node_id = $2`, gid, nid)
+		}
+	}
+}
+
+func hasKey(m map[string]any, key string) bool {
+	_, ok := m[key]
+	return ok
+}
