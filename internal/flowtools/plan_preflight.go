@@ -63,11 +63,28 @@ func (s *LocalReality) CompileResponse(r *http.Request, resp *http.Response, rea
 	if err != nil {
 		return err
 	}
-	if len(raw) > limit || !bytes.Contains(raw, []byte(`"flow.reality_target_preflight_failed"`)) {
+	if len(raw) > limit {
+		return nil
+	}
+	project := r.Header.Get("X-Axottle-Project")
+	if identifier.MatchString(project) && (bytes.Contains(raw, []byte(`"flow.reality_target_preflight_failed"`)) || bytes.Contains(raw, []byte(`"will_open"`)) || bytes.Contains(raw, []byte(`"changes_required"`)) || bytes.Contains(raw, []byte(`"flow.firewall_preflight_failed"`))) {
+		if out, ok, rErr := s.SharedTransitCompileRewrite(r.Context(), raw, project, flow); rErr == nil && ok {
+			_ = body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(out))
+			resp.ContentLength = int64(len(out))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+			resp.Header.Set("Cache-Control", "private, no-store")
+			for _, k := range []string{"ETag", "Last-Modified", "Content-MD5", "Digest"} {
+				resp.Header.Del(k)
+			}
+			return nil
+		}
+	}
+	if !bytes.Contains(raw, []byte(`"flow.reality_target_preflight_failed"`)) {
 		return nil
 	}
 	var p realityPlan
-	if json.Unmarshal(raw, &p) != nil || p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.Project) || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) || !identifier.MatchString(p.Draft) {
+	if json.Unmarshal(raw, &p) != nil || p.Flow != flow || p.Project != project || !identifier.MatchString(p.Project) || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) || !identifier.MatchString(p.Draft) {
 		return nil
 	}
 	s.attachPeerInbounds(r.Context(), &p)
@@ -93,7 +110,13 @@ func (s *LocalReality) CompileResponse(r *http.Request, resp *http.Response, rea
 	ctx, cancel := context.WithTimeout(r.Context(), 43*time.Second)
 	defer cancel()
 	results := s.planResults(r.WithContext(ctx), read, p, targets, start)
-	out, err := renderNodeResults(raw, p, targets, results)
+	var ufwOpen func(nodeID string, port int, srcIP string) bool
+	if s.Database != nil {
+		ufwOpen = func(nodeID string, port int, srcIP string) bool {
+			return isPortOpenInUFW(ctx, s.Database, nodeID, port, []string{srcIP})
+		}
+	}
+	out, err := renderNodeResultsWithUFW(raw, p, targets, results, ufwOpen)
 	if err != nil {
 		return err
 	}
@@ -276,6 +299,10 @@ var nodeReasons = map[string]string{
 }
 
 func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, results []nodeResult) ([]byte, error) {
+	return renderNodeResultsWithUFW(raw, p, targets, results, nil)
+}
+
+func renderNodeResultsWithUFW(raw []byte, p realityPlan, targets []localSelection, results []nodeResult, ufwOpen func(nodeID string, port int, srcIP string) bool) ([]byte, error) {
 	var doc map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -391,14 +418,32 @@ func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, resu
 			var pending []string
 			for _, r := range p.Firewall.Rules {
 				if r.Status != "ready" {
+					if ufwOpen != nil && r.Status == "will_open" && ufwOpen(r.Node, r.Port, r.NativeSource) {
+						continue
+					}
 					pending = append(pending, r.SourceName+" → "+r.Name+" TCP/"+strconv.Itoa(r.Port)+" ("+r.Status+")")
 				}
 			}
-			message := "Engine не указал проверяемое адресное правило. Сверьте правила во вкладке UFW ноды и пересоберите план."
-			if len(pending) > 0 {
-				message = "Требуется ручная проверка UFW: " + strings.Join(pending, ", ") + ". Сверьте исходящий адрес каскада и порт назначения."
+			if len(pending) == 0 && ufwOpen != nil {
+				eligible = true
+				if fw, ok := doc["firewall_preflight"].(map[string]any); ok {
+					fw["status"] = "ready"
+					if fwRules, ok := fw["rules"].([]any); ok {
+						for _, fr := range fwRules {
+							if rm, ok := fr.(map[string]any); ok && stringVal(rm["status"]) == "will_open" {
+								rm["status"] = "ready"
+								rm["message"] = "Порт уже открыт в UFW."
+							}
+						}
+					}
+				}
+			} else {
+				message := "Engine не указал проверяемое адресное правило. Сверьте правила во вкладке UFW ноды и пересоберите план."
+				if len(pending) > 0 {
+					message = "Требуется ручная проверка UFW: " + strings.Join(pending, ", ") + ". Сверьте исходящий адрес каскада и порт назначения."
+				}
+				issues = append(issues, map[string]any{"code": "flow.firewall_preflight_failed", "severity": "error", "field": "firewall_preflight", "message": message})
 			}
-			issues = append(issues, map[string]any{"code": "flow.firewall_preflight_failed", "severity": "error", "field": "firewall_preflight", "message": message})
 		}
 	}
 	if _, strict := p.selections(); strict && !unresolved && eligible {

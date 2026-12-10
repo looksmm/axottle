@@ -457,17 +457,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if apply {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(9 * time.Minute))
-		applyTarget := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			s.localReality.SharedTransitApply(rw, req, s.engine.ReadJSON, s.proxy)
+		fallback := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.Header.Get(flowtools.LocalProofHeader) != "" {
+				s.localReality.Apply(rw, req, s.engine.ReadJSON, s.proxy)
+				return
+			}
+			if s.localReality.ApplyPreview(rw, req, s.engine.ReadJSON, s.proxy) {
+				return
+			}
+			s.proxy.ServeHTTP(rw, req)
 		})
-		if request.Header.Get(flowtools.LocalProofHeader) != "" {
-			s.localReality.Apply(w, request, s.engine.ReadJSON, applyTarget)
-			return
-		}
-		if s.localReality.ApplyPreview(w, request, s.engine.ReadJSON, applyTarget) {
-			return
-		}
-		applyTarget.ServeHTTP(w, request)
+		s.localReality.SharedTransitApply(w, request, s.engine.ReadJSON, fallback)
 		return
 	}
 	if flowtools.CompileResource(request) != "" {

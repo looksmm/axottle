@@ -4,6 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 )
 
@@ -280,5 +281,168 @@ func TestMergeSharedEntryConfigChainsPort443ForkIdempotently(t *testing.T) {
 	if v6Inbs[1].(map[string]any)["listen"] != "::1" || realityTargetOf(v6Inbs[0].(map[string]any)) != "[::1]:443" {
 		t.Fatalf("expected ::1 fallback when outer stays 0.0.0.0: in1_target=%v in2_listen=%v",
 			realityTargetOf(v6Inbs[0].(map[string]any)), v6Inbs[1].(map[string]any)["listen"])
+	}
+}
+
+func TestUFWRulesAllowPort(t *testing.T) {
+	rules := []ufwRuleRow{
+		{To: "2053/tcp", From: "Anywhere", Action: "ALLOW IN"},
+		{To: "2a12:bec4:1460:468::2 2053/tcp", From: "2a04:bac0:2000:4a0::1", Action: "ALLOW IN"},
+		{To: "2053/tcp (v6)", From: "Anywhere (v6)", Action: "ALLOW IN"},
+	}
+	if !ufwRulesAllowPort(rules, 2053, []string{"45.144.179.78"}) {
+		t.Fatal("expected IPv4 source to be allowed by Anywhere")
+	}
+	if !ufwRulesAllowPort(rules, 2053, []string{"2a04:bac0:2000:4a0::1"}) {
+		t.Fatal("expected IPv6 source to be allowed")
+	}
+	if ufwRulesAllowPort(rules, 8443, []string{"45.144.179.78"}) {
+		t.Fatal("unexpected allow on unopened port 8443")
+	}
+	strictRules := []ufwRuleRow{
+		{To: "2053/tcp", From: "45.144.179.78", Action: "ALLOW IN"},
+	}
+	if !ufwRulesAllowPort(strictRules, 2053, []string{"45.144.179.78"}) {
+		t.Fatal("expected exact IPv4 match")
+	}
+	if ufwRulesAllowPort(strictRules, 2053, []string{"1.2.3.4"}) {
+		t.Fatal("unexpected allow for unrelated IPv4")
+	}
+}
+
+func TestRewriteSharedTransitPlanJSONClearsLoopbackAndUFW(t *testing.T) {
+	rawDoc := map[string]any{
+		"id":         "plan1",
+		"revision":   "rev1",
+		"bundle_id":  "flow2",
+		"project_id": "proj1",
+		"status":     "failed",
+		"dns_preflight": map[string]any{
+			"status": "ready",
+		},
+		"reality_preflight": map[string]any{
+			"status": "blocked",
+			"targets": []any{
+				map[string]any{
+					"target":      "[::1]:2053",
+					"server_name": "ne1.hidenet.xyz",
+					"fingerprint": "chrome",
+					"status":      "tcp_failed",
+					"block_ids":   []any{"blk-ne1-outer"},
+				},
+			},
+		},
+		"firewall_preflight": map[string]any{
+			"status": "changes_required",
+			"rules": []any{
+				map[string]any{
+					"node_id":        "ge4",
+					"node_name":      "GE-4",
+					"source_name":    "RU-5",
+					"source_address": "45.144.179.78",
+					"port":           2053,
+					"status":         "will_open",
+				},
+			},
+		},
+		"issues": []any{
+			map[string]any{"code": "balanced.single_entry", "severity": "info"},
+			map[string]any{"code": "flow.reality_target_preflight_failed", "severity": "error", "block_id": "blk-ne1-outer"},
+			map[string]any{"code": "flow.firewall_preflight_failed", "severity": "error"},
+		},
+		"profiles": []any{
+			map[string]any{
+				"role":             "transit",
+				"inbound_node_ids": map[string]any{"tr-ne1": []any{"ne1"}, "tr-ge4": []any{"ge4"}},
+				"inbound_block_ids": map[string]any{
+					"tr-ne1": "blk-ne1-outer",
+					"tr-ge4": "blk-ge4",
+				},
+				"body": map[string]any{
+					"inbounds": []any{
+						map[string]any{"tag": "tr-ne1", "listen": "::1", "port": 2053},
+						map[string]any{"tag": "tr-ge4", "listen": "::1", "port": 2053},
+					},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(rawDoc)
+	var plan compiledPlanDoc
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		t.Fatal(err)
+	}
+	active := map[string][]activeTransitInbound{
+		"ne1": {{NodeID: "ne1", Listen: "::1", Port: 2053}},
+		"ge4": {{NodeID: "ge4", Listen: "::1", Port: 2053}},
+	}
+	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, active, func(nodeID string, port int, srcIP string) bool {
+		return nodeID == "ge4" && port == 2053
+	})
+	if err != nil || !changed {
+		t.Fatalf("expected rewrite, changed=%v err=%v", changed, err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["status"] != "compiled" {
+		t.Fatalf("expected status=compiled, got %v", got["status"])
+	}
+	if got["reality_preflight"].(map[string]any)["status"] != "ready" {
+		t.Fatalf("expected reality_preflight=ready, got %+v", got["reality_preflight"])
+	}
+	if got["firewall_preflight"].(map[string]any)["status"] != "ready" {
+		t.Fatalf("expected firewall_preflight=ready, got %+v", got["firewall_preflight"])
+	}
+	if len(got["issues"].([]any)) != 1 {
+		t.Fatalf("expected only balanced.single_entry info issue, got %+v", got["issues"])
+	}
+}
+
+func TestNodeTargetPrefersPlanInboundOverPeerDuplicate(t *testing.T) {
+	raw := []byte(`{
+		"status": "failed",
+		"dns_preflight": {"status": "ready"},
+		"firewall_preflight": {"status": "ready"},
+		"reality_preflight": {
+			"status": "blocked",
+			"targets": [
+				{"status": "tcp_failed", "target": "[::1]:2053", "server_name": "ne1.hidenet.xyz", "fingerprint": "chrome", "block_ids": ["blk-outer"], "server_record_limit_bytes": 4096},
+				{"status": "ready", "target": "ne1.hidenet.xyz:443", "server_name": "ne1.hidenet.xyz", "fingerprint": "chrome", "block_ids": ["blk-inner"], "server_record_limit_bytes": 4096}
+			]
+		},
+		"issues": [{
+			"code": "flow.reality_target_preflight_failed",
+			"severity": "error",
+			"field": "reality.dest",
+			"block_id": "blk-outer",
+			"params": {"probe_source": "panel", "status": "tcp_failed", "target": "[::1]:2053"}
+		}],
+		"profiles": [{
+			"inbound_block_ids": {"tr-outer": "blk-outer", "tr-inner": "blk-inner"},
+			"inbound_node_ids": {"tr-outer": ["ne1"], "tr-inner": ["ne1"]},
+			"body": {
+				"inbounds": [
+					{"tag": "tr-outer", "listen": "2a05:541:176:3a::1", "port": 2053, "protocol": "vless", "streamSettings": {"security": "reality", "network": "raw", "realitySettings": {"target": "[::1]:2053", "serverNames": ["ne1.hidenet.xyz"]}}},
+					{"tag": "tr-inner", "listen": "::1", "port": 2053, "protocol": "vless", "streamSettings": {"security": "reality", "network": "raw", "realitySettings": {"target": "ne1.hidenet.xyz:443", "serverNames": ["ne1.hidenet.xyz"]}}}
+				]
+			}
+		}]
+	}`)
+	var p realityPlan
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	// Attach duplicate active peer inbound on ::1:2053 (exactly what TEST1-1 has on NE-1).
+	p.peerInbounds = map[string][]peerInbound{
+		"ne1": {{
+			Listen: "::1", Port: 2053, Protocol: "vless", Network: "raw", Security: "reality",
+			Target: "ne1.hidenet.xyz:443", Names: []string{"ne1.hidenet.xyz"},
+		}},
+	}
+	sel, ok := p.nodeTarget()
+	if !ok || sel.Node != "ne1" || sel.Target.Address != "[::1]:2053" {
+		t.Fatalf("expected nodeTarget to resolve despite peer duplicate, ok=%v sel=%+v", ok, sel)
 	}
 }

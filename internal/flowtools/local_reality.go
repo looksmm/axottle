@@ -256,16 +256,18 @@ func (p *realityPlan) nodeTarget() (localSelection, bool) {
 				matches++
 			}
 		}
-		for _, pin := range p.peerInbounds[s.Node] {
-			if pin.Listen != cur.Addr().String() || pin.Port != int(cur.Port()) {
-				continue
+		if matches == 0 {
+			for _, pin := range p.peerInbounds[s.Node] {
+				if pin.Listen != cur.Addr().String() || pin.Port != int(cur.Port()) {
+					continue
+				}
+				if !supportedRealityNetwork(pin.Network) || pin.Protocol != "vless" || pin.Security != "reality" || !slices.Contains(pin.Names, s.Target.SNI) {
+					return s, false
+				}
+				nextTarget = pin.Target
+				hopPeer = true
+				matches++
 			}
-			if !supportedRealityNetwork(pin.Network) || pin.Protocol != "vless" || pin.Security != "reality" || !slices.Contains(pin.Names, s.Target.SNI) {
-				return s, false
-			}
-			nextTarget = pin.Target
-			hopPeer = true
-			matches++
 		}
 		if matches != 1 || nextTarget == "" {
 			return s, false

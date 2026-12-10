@@ -74,7 +74,7 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 		actor.Username = "admin"
 	}
 
-	handled, err := s.trySharedTransitApply(r.Context(), w, project, flow, reqInput.Plan, reqInput.Revision, actor.Username, r.Header.Get("X-Request-ID"))
+	handled, err := s.trySharedTransitApply(r, read, w, project, flow, reqInput.Plan, reqInput.Revision, actor.Username, r.Header.Get("X-Request-ID"))
 	if !handled {
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		next.ServeHTTP(w, r)
@@ -143,7 +143,207 @@ type bundleMeta struct {
 	ActiveVersionID   string
 }
 
-func (s *LocalReality) trySharedTransitApply(ctx context.Context, w http.ResponseWriter, project, flow, planID, revision, actor, requestID string) (bool, error) {
+// SharedTransitCompileRewrite detects when a compiled Flow plan reuses transit
+// nodes that already have live active transit inbounds from another Flow. It
+// clears panel-side loopback REALITY errors for those shared transit inbounds
+// and clears false UFW will_open blockers so the operator can apply immediately
+// via SharedTransitApply without waiting on redundant node probes.
+func (s *LocalReality) SharedTransitCompileRewrite(ctx context.Context, raw []byte, project, flow string) ([]byte, bool, error) {
+	if s == nil || s.Database == nil || project == "" || flow == "" {
+		return nil, false, nil
+	}
+	var plan compiledPlanDoc
+	if err := json.Unmarshal(raw, &plan); err != nil || plan.BundleID != flow || plan.Project != project {
+		return nil, false, nil
+	}
+	activeTransit, err := loadActiveTransitInbounds(ctx, s.Database, project, flow)
+	if err != nil || len(activeTransit) == 0 {
+		return nil, false, nil
+	}
+	if !hasSharedTransitCollision(plan, activeTransit) {
+		return nil, false, nil
+	}
+	ufwOpen := func(nodeID string, port int, srcIP string) bool {
+		return isPortOpenInUFW(ctx, s.Database, nodeID, port, []string{srcIP})
+	}
+	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, activeTransit, ufwOpen)
+	if err != nil || !changed {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, active map[string][]activeTransitInbound, ufwOpen func(nodeID string, port int, srcIP string) bool) ([]byte, bool, error) {
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		return nil, false, err
+	}
+
+	// Build set of transit blocks and transit nodes that map to live active transit inbounds.
+	sharedTransitBlocks := map[string]bool{}
+	sharedTransitNodes := map[string]bool{}
+	for _, p := range plan.Profiles {
+		if p.Role != "transit" {
+			continue
+		}
+		for tag, nids := range p.InboundNodeIDs {
+			blk := p.InboundBlockIDs[tag]
+			for _, nid := range nids {
+				if len(active[nid]) > 0 {
+					sharedTransitNodes[nid] = true
+					if blk != "" {
+						sharedTransitBlocks[blk] = true
+					}
+				}
+			}
+		}
+	}
+
+	changed := false
+	resolvedRealityBlocks := map[string]bool{}
+
+	// 1. Mark loopback / shared-transit REALITY preflight targets ready.
+	if pre, ok := doc["reality_preflight"].(map[string]any); ok {
+		if entries, ok := pre["targets"].([]any); ok {
+			allReady := true
+			for _, item := range entries {
+				rec, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if stringVal(rec["status"]) == "ready" {
+					continue
+				}
+				tgt := stringVal(rec["target"])
+				_, isLoop := parseLoopbackAddrPort(tgt)
+				blocks := sliceStrings(rec["block_ids"])
+				isSharedBlock := false
+				for _, b := range blocks {
+					if sharedTransitBlocks[b] {
+						isSharedBlock = true
+					}
+				}
+				if isLoop || isSharedBlock {
+					rec["status"] = "ready"
+					rec["probe_source"] = "shared_transit"
+					rec["message"] = "Используется активный транзитный вход на ноде."
+					for _, b := range blocks {
+						resolvedRealityBlocks[b] = true
+					}
+					changed = true
+					continue
+				}
+				allReady = false
+			}
+			if allReady && stringVal(pre["status"]) != "ready" {
+				pre["status"] = "ready"
+				changed = true
+			}
+		}
+	}
+
+	// 2. Resolve UFW preflight rules on shared transit nodes.
+	clearFirewallIssue := false
+	if fw, ok := doc["firewall_preflight"].(map[string]any); ok {
+		if rules, ok := fw["rules"].([]any); ok {
+			allReady := true
+			anyHardError := false
+			for _, item := range rules {
+				rm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				st := stringVal(rm["status"])
+				if st == "ready" {
+					continue
+				}
+				nodeID := stringVal(rm["node_id"])
+				port := intVal(rm["port"])
+				srcIP := stringVal(rm["source_address"])
+				if st == "will_open" && (sharedTransitNodes[nodeID] || (ufwOpen != nil && ufwOpen(nodeID, port, srcIP))) {
+					if ufwOpen != nil && ufwOpen(nodeID, port, srcIP) {
+						rm["status"] = "ready"
+						rm["message"] = "Порт уже открыт в UFW."
+						changed = true
+					} else {
+						rm["message"] = "Порт будет автоматически открыт при применении."
+						allReady = false
+						changed = true
+					}
+					continue
+				}
+				allReady = false
+				if st != "will_open" {
+					anyHardError = true
+				}
+			}
+			if !anyHardError {
+				clearFirewallIssue = true
+			}
+			if allReady && stringVal(fw["status"]) != "ready" {
+				fw["status"] = "ready"
+				changed = true
+			}
+		}
+	}
+
+	// 3. Strip resolved issues and recompute overall plan status.
+	hasBlockingError := false
+	if origIssues, ok := doc["issues"].([]any); ok {
+		kept := make([]any, 0, len(origIssues))
+		for _, item := range origIssues {
+			im, ok := item.(map[string]any)
+			if !ok {
+				kept = append(kept, item)
+				continue
+			}
+			code := stringVal(im["code"])
+			blk := stringVal(im["block_id"])
+			sev := stringVal(im["severity"])
+			if (code == "flow.reality_target_preflight_failed" || code == "flow.node_reality_check_failed") && resolvedRealityBlocks[blk] {
+				changed = true
+				continue
+			}
+			if code == "flow.firewall_preflight_failed" && clearFirewallIssue {
+				changed = true
+				continue
+			}
+			if sev == "error" {
+				hasBlockingError = true
+			}
+			kept = append(kept, im)
+		}
+		doc["issues"] = kept
+	}
+
+	dnsReady := true
+	if dns, ok := doc["dns_preflight"].(map[string]any); ok {
+		if st := stringVal(dns["status"]); st != "" && st != "ready" {
+			dnsReady = false
+		}
+	}
+	realityReady := true
+	if pre, ok := doc["reality_preflight"].(map[string]any); ok {
+		if st := stringVal(pre["status"]); st != "" && st != "ready" {
+			realityReady = false
+		}
+	}
+	if !hasBlockingError && dnsReady && realityReady && stringVal(doc["status"]) != "compiled" {
+		doc["status"] = "compiled"
+		changed = true
+	}
+
+	if !changed {
+		return nil, false, nil
+	}
+	out, err := json.Marshal(doc)
+	return out, true, err
+}
+
+func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w http.ResponseWriter, project, flow, planID, revision, actor, requestID string) (bool, error) {
+	ctx := r.Context()
 	started := time.Now()
 	plan, err := loadCompiledPlan(ctx, s.Database, project, flow, planID, revision)
 	if err != nil {
@@ -203,6 +403,11 @@ func (s *LocalReality) trySharedTransitApply(ctx context.Context, w http.Respons
 	// 1. Rebind all transit outbounds in entry profile to existing live transit inbounds.
 	entryOutbounds, entryRules, entryBalancers, entryObsSelectors, err := rebindTransitOutbounds(entryProfile, transitProfile, activeTransit, nodesByID)
 	if err != nil {
+		return true, err
+	}
+
+	// 1b. Ensure UFW on every referenced transit node allows traffic from every entry node.
+	if err := s.ensureSharedTransitUFW(r, read, entryProfile, entryOutbounds, nodesByID); err != nil {
 		return true, err
 	}
 
@@ -1832,4 +2037,192 @@ func findInboundUUID(inbounds []remnaInboundRef, tag string) string {
 		}
 	}
 	return ""
+}
+
+// ---------- UFW status inspection & auto-open ----------
+
+type ufwRuleRow struct {
+	To     string `json:"to"`
+	From   string `json:"from"`
+	Action string `json:"action"`
+}
+
+func isPortOpenInUFW(ctx context.Context, db *sql.DB, nodeID string, port int, sourceIPs []string) bool {
+	if db == nil || nodeID == "" || port <= 0 {
+		return false
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var raw string
+	err := db.QueryRowContext(qctx, `
+		SELECT result_json::text
+		FROM agent_tasks
+		WHERE node_id=$1 AND kind='ufw.status' AND status='succeeded' AND result_json IS NOT NULL
+		ORDER BY created_at DESC LIMIT 1`, nodeID,
+	).Scan(&raw)
+	if err != nil || raw == "" {
+		return false
+	}
+	var status struct {
+		Enabled *bool        `json:"enabled"`
+		Active  *bool        `json:"active"`
+		Rules   []ufwRuleRow `json:"rules"`
+	}
+	if json.Unmarshal([]byte(raw), &status) != nil {
+		return false
+	}
+	if (status.Enabled != nil && !*status.Enabled) || (status.Active != nil && !*status.Active) {
+		return true
+	}
+	return ufwRulesAllowPort(status.Rules, port, sourceIPs)
+}
+
+func ufwRulesAllowPort(rules []ufwRuleRow, port int, sourceIPs []string) bool {
+	wantPort := fmt.Sprintf("%d/tcp", port)
+	var sources []netip.Addr
+	for _, s := range sourceIPs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(s); err == nil {
+			sources = append(sources, ip.Unmap())
+		}
+	}
+	allowAnyV4 := false
+	allowAnyV6 := false
+	allowedIPs := map[netip.Addr]bool{}
+	for _, r := range rules {
+		if !strings.EqualFold(strings.TrimSpace(r.Action), "ALLOW IN") {
+			continue
+		}
+		toRaw := strings.TrimSpace(r.To)
+		fromRaw := strings.TrimSpace(r.From)
+		isV6 := strings.HasSuffix(toRaw, "(v6)") || strings.HasSuffix(fromRaw, "(v6)")
+		toClean := strings.TrimSpace(strings.TrimSuffix(toRaw, "(v6)"))
+		fromClean := strings.TrimSpace(strings.TrimSuffix(fromRaw, "(v6)"))
+		fields := strings.Fields(toClean)
+		if len(fields) == 0 {
+			continue
+		}
+		portField := fields[len(fields)-1]
+		if portField != wantPort && portField != fmt.Sprintf("%d", port) {
+			continue
+		}
+		if strings.EqualFold(fromClean, "Anywhere") {
+			if isV6 {
+				allowAnyV6 = true
+			} else {
+				allowAnyV4 = true
+			}
+			continue
+		}
+		if ip := ufwHost(fromClean); ip.IsValid() {
+			allowedIPs[ip.Unmap()] = true
+		}
+	}
+	if len(sources) == 0 {
+		return allowAnyV4 || allowAnyV6 || len(allowedIPs) > 0
+	}
+	for _, src := range sources {
+		if allowedIPs[src] {
+			return true
+		}
+		if src.Is4() && allowAnyV4 {
+			return true
+		}
+		if src.Is6() && allowAnyV6 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *LocalReality) ensureSharedTransitUFW(r *http.Request, read Reader, entryProfile *compiledProfile, entryOutbounds []any, nodes map[string]nodeMeta) error {
+	if s == nil || s.Database == nil || entryProfile == nil {
+		return nil
+	}
+	ctx := r.Context()
+	// Collect candidate source IPs from entry nodes (public IPv4 + any outbound sendThrough IPv6).
+	var entryIPs []string
+	for _, enID := range entryProfile.NodeIDs {
+		if nm, ok := nodes[enID]; ok && nm.IP != "" && !slices.Contains(entryIPs, nm.IP) {
+			entryIPs = append(entryIPs, nm.IP)
+		}
+	}
+	type targetPair struct {
+		nodeID string
+		port   int
+	}
+	need := map[targetPair][]string{}
+	for _, item := range entryOutbounds {
+		o, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := o["tag"].(string)
+		nids := entryProfile.OutboundNodeIDs[tag]
+		if len(nids) == 0 {
+			continue
+		}
+		settings, _ := o["settings"].(map[string]any)
+		vnextList, _ := settings["vnext"].([]any)
+		if len(vnextList) == 0 {
+			continue
+		}
+		vnext, _ := vnextList[0].(map[string]any)
+		port := intVal(vnext["port"])
+		if port <= 0 {
+			continue
+		}
+		st, _ := o["sendThrough"].(string)
+		for _, tid := range nids {
+			key := targetPair{nodeID: tid, port: port}
+			srcs := append([]string(nil), entryIPs...)
+			if st != "" && !slices.Contains(srcs, st) {
+				srcs = append(srcs, st)
+			}
+			for _, ip := range srcs {
+				if !slices.Contains(need[key], ip) {
+					need[key] = append(need[key], ip)
+				}
+			}
+		}
+	}
+
+	for pair, srcs := range need {
+		if isPortOpenInUFW(ctx, s.Database, pair.nodeID, pair.port, srcs) {
+			continue
+		}
+		if s.PostTask == nil || len(srcs) == 0 {
+			continue
+		}
+		nm := nodes[pair.nodeID]
+		// Open port on transit node for each source IP via agent ufw.apply_rule.
+		for _, src := range srcs {
+			ip, err := netip.ParseAddr(strings.TrimSpace(src))
+			if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+				continue
+			}
+			g := cascadeGrant{
+				Node: pair.nodeID,
+				Name: nm.Name,
+				Port: pair.port,
+			}
+			payload := map[string]any{
+				"action":             "allow_port",
+				"direction":          "in",
+				"protocol":           "tcp",
+				"port":               pair.port,
+				"source":             ip.String(),
+				"protected_ports":    []int{22},
+				"confirmed":          true,
+				"enhanced_confirmed": false,
+			}
+			if err := s.ufwTask(r, read, g, "apply_rule", payload, nil); err != nil {
+				log.Printf("shared-transit ufw auto-open warning on %s (%s -> %d/tcp): %v", nm.Name, ip, pair.port, err)
+			}
+		}
+	}
+	return nil
 }
