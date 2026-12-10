@@ -317,11 +317,14 @@ func TestNodeProviderCountryAndScoreEnrichment(t *testing.T) {
 	}
 
 	// 3. Connected/managed nodes receive score object (sorted to top); passive imported nodes get nil
-	scOnline := computeNodeScore("active", "online", "connected", "healthy", "active", true, 12, 40, 25)
-	if scOnline == nil || scOnline["score"] != 100 || scOnline["grade"] != "A" {
-		t.Fatalf("expected score 100/A for healthy connected node, got %#v", scOnline)
+	scOnline := computeNodeScore("active", "online", "connected", "healthy", "active", true, false, 12, 40, 25)
+	if scOnline == nil || scOnline["score"] != 100 || scOnline["grade"] != "ok" {
+		t.Fatalf("expected score 100/ok for healthy connected node, got %#v", scOnline)
 	}
-	scImported := computeNodeScore("imported", "not_installed", "connected", "unknown", "active", false, 0, 0, 0)
+	if comps, ok := scOnline["components"].([]map[string]any); !ok || len(comps) != 4 {
+		t.Fatalf("expected 4 score components, got %#v", scOnline["components"])
+	}
+	scImported := computeNodeScore("imported", "not_installed", "connected", "unknown", "active", false, false, 0, 0, 0)
 	if scImported != nil {
 		t.Fatalf("expected nil score for unmanaged imported node so connected nodes float above it, got %#v", scImported)
 	}

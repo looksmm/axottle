@@ -378,57 +378,115 @@ func (a *APIPlane) backfillNodeGeoAsync(nodeID, ipOrHost, name string) {
 	}()
 }
 
-// computeNodeScore returns a health/readiness score object for active/managed
-// nodes so the UI renders the score badge and keeps connected nodes at the top
-// under the default "Худшие сверху" (sortWorstFirst) ordering. Unmanaged
-// imported nodes without an agent return nil so they stay below connected nodes.
-func computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt string, hasFlow bool, cpu, mem, disk float64) map[string]any {
+// computeNodeScore returns a health/readiness score object matching the exact
+// frontend ScoreCard contract (score, grade, coverage, suppressed, components[])
+// for active/managed nodes so the UI renders both the badge and detailed breakdown
+// and keeps connected nodes at the top. Unmanaged imported nodes without an agent
+// return nil so they stay below connected nodes.
+func computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt string, hasFlow, isSuppressed bool, cpu, mem, disk float64) map[string]any {
 	managed := status == "active" || agStatus == "online" || agStatus == "offline" || hasFlow
 	if !managed {
 		return nil
 	}
-	sc := 100
-	coverage := "full"
+	agPen := 0
+	agTone := "ok"
+	agDetail := "онлайн"
+	agData := true
 	if agStatus == "offline" {
-		sc -= 50
-		coverage = "partial"
+		agPen = 40
+		agTone = "crit"
+		agDetail = "оффлайн"
 	} else if agStatus != "online" {
-		sc -= 30
-		coverage = "partial"
+		agPen = 25
+		agTone = "warn"
+		agDetail = "не установлен"
+		agData = false
 	}
-	if rwStatus == "disconnected" {
-		sc -= 35
-	} else if rwStatus == "disabled" {
-		sc -= 25
-	}
-	if healthSt == "critical" || healthSt == "down" {
-		sc -= 30
-	} else if healthSt == "degraded" || healthSt == "warning" {
-		sc -= 15
-	}
-	if cpu >= 90 || mem >= 90 || disk >= 95 {
-		sc -= 15
-	} else if cpu >= 75 || mem >= 80 || disk >= 85 {
-		sc -= 5
-	}
-	if sc < 0 {
-		sc = 0
-	}
-	grade := "A"
-	switch {
-	case sc >= 90:
-		grade = "A"
-	case sc >= 75:
-		grade = "B"
-	case sc >= 55:
-		grade = "C"
+
+	rwPen := 0
+	rwTone := "ok"
+	rwDetail := "в сети"
+	rwData := true
+	switch rwStatus {
+	case "connected":
+		rwDetail = "в сети"
+	case "disconnected":
+		rwPen = 30
+		rwTone = "crit"
+		rwDetail = "ошибка подключения"
+	case "disabled":
+		rwPen = 20
+		rwTone = "warn"
+		rwDetail = "отключена"
 	default:
-		grade = "D"
+		rwTone = "muted"
+		rwDetail = "нет данных"
+		rwData = false
 	}
+
+	resPen := 0
+	resTone := "ok"
+	resData := agStatus == "online"
+	resDetail := fmt.Sprintf("CPU %.0f%% · RAM %.0f%%", cpu, mem)
+	if !resData {
+		resTone = "muted"
+		resDetail = "нет телеметрии"
+	} else if cpu >= 90 || mem >= 90 || disk >= 95 {
+		resPen = 20
+		resTone = "crit"
+	} else if cpu >= 75 || mem >= 80 || disk >= 85 {
+		resPen = 10
+		resTone = "warn"
+	}
+
+	flowPen := 0
+	flowTone := "ok"
+	flowDetail := "В трафике"
+	if !hasFlow && trafficSt != "active" {
+		flowDetail = "В резерве"
+		flowTone = "muted"
+	} else if healthSt == "critical" || healthSt == "down" {
+		flowPen = 10
+		flowTone = "crit"
+		flowDetail = "Проблема маршрута"
+	} else if healthSt == "degraded" || healthSt == "warning" {
+		flowPen = 5
+		flowTone = "warn"
+		flowDetail = "Деградация"
+	}
+
+	sc := max(0, 100-agPen-rwPen-resPen-flowPen)
+	grade := "ok"
+	switch {
+	case sc < 55:
+		grade = "crit"
+	case sc < 85:
+		grade = "warn"
+	}
+	covCount := 0
+	if agData {
+		covCount++
+	}
+	if rwData {
+		covCount++
+	}
+	if resData {
+		covCount++
+	}
+	covCount++ // flow status always known
+	coverage := (covCount * 100) / 4
+
 	return map[string]any{
-		"score":    sc,
-		"grade":    grade,
-		"coverage": coverage,
+		"score":      sc,
+		"grade":      grade,
+		"coverage":   coverage,
+		"suppressed": isSuppressed,
+		"components": []map[string]any{
+			{"key": "agent", "label": "Агент", "detail": agDetail, "penalty": agPen, "max_penalty": 40, "has_data": agData, "tone": agTone},
+			{"key": "remnawave", "label": "Remnawave", "detail": rwDetail, "penalty": rwPen, "max_penalty": 30, "has_data": rwData, "tone": rwTone},
+			{"key": "resources", "label": "Ресурсы", "detail": resDetail, "penalty": resPen, "max_penalty": 20, "has_data": resData, "tone": resTone},
+			{"key": "flows", "label": "Конфиги", "detail": flowDetail, "penalty": flowPen, "max_penalty": 10, "has_data": true, "tone": flowTone},
+		},
 	}
 }
 

@@ -106,8 +106,32 @@ func (h *staticUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 2b. Built-in crisp vector SVG country flags & OS badges for /assets/flags/*.svg & /assets/os/*.svg
+	if strings.HasPrefix(reqPath, "/assets/flags/") && strings.HasSuffix(strings.ToLower(reqPath), ".svg") {
+		if svg, ok := renderFlagSVG(path.Base(reqPath)); ok {
+			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(svg)
+			}
+			return
+		}
+	}
+	if strings.HasPrefix(reqPath, "/assets/os/") && strings.HasSuffix(strings.ToLower(reqPath), ".svg") {
+		if svg, ok := renderOSIconSVG(path.Base(reqPath)); ok {
+			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(svg)
+			}
+			return
+		}
+	}
+
 	// 3. Static asset paths that do not exist should return 404 (never HTML).
-	if strings.HasPrefix(reqPath, "/_next/") || strings.HasPrefix(reqPath, "/_assets/") || strings.HasPrefix(reqPath, "/api/") {
+	if strings.HasPrefix(reqPath, "/_next/") || strings.HasPrefix(reqPath, "/_assets/") || strings.HasPrefix(reqPath, "/assets/") || strings.HasPrefix(reqPath, "/api/") {
 		http.NotFound(w, r)
 		return
 	}

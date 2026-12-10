@@ -413,7 +413,7 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		}
 	}
 
-	scoreObj := computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt, hasFlow, cpu, mem, disk)
+	scoreObj := computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt, hasFlow, isSuppressed, cpu, mem, disk)
 
 	item := map[string]any{
 		"id":                             id,
