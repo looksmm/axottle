@@ -186,6 +186,13 @@ func (c *Client) overlapped(a *applyAttempt) bool {
 	return group == nil || group.overlap
 }
 
+// HasActiveApply reports whether any Flow apply request is currently in flight.
+func (c *Client) HasActiveApply() bool {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	return len(c.activeApplies) > 0
+}
+
 func (a *applyAttempt) reply(out *applyreceipt.Result) (int, []byte) {
 	// flow-15 renders its warning from a structured 409. Older tabs and the
 	// current editor consume the same successful status as the native Engine

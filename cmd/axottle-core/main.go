@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/looksmm/axottle/internal/coreapi"
 	"github.com/looksmm/axottle/internal/coreui"
 	"github.com/looksmm/axottle/internal/enginerun"
+	"github.com/looksmm/axottle/internal/remnacache"
 	"github.com/looksmm/axottle/internal/version"
 )
 
@@ -84,6 +86,21 @@ func run() error {
 			return err
 		}
 	}
+	var activeHandler atomic.Pointer[core.Server]
+	if cacheListen, cacheUpstream := strings.TrimSpace(os.Getenv("AXOTTLE_REMNAWAVE_CACHE_LISTEN")), strings.TrimSpace(os.Getenv("AXOTTLE_REMNAWAVE_CACHE_UPSTREAM")); cacheListen != "" && cacheUpstream != "" {
+		if _, err := remnacache.Start(ctx, remnacache.Config{
+			Listen:   cacheListen,
+			Upstream: cacheUpstream,
+			IsApplyActive: func() bool {
+				if h := activeHandler.Load(); h != nil {
+					return h.HasActiveApply()
+				}
+				return false
+			},
+		}); err != nil {
+			return err
+		}
+	}
 	var child *enginerun.Process
 	if engine != "" {
 		if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
@@ -135,6 +152,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	activeHandler.Store(handler)
 	defer handler.Close()
 	host, port := os.Getenv("AXOTTLE_HOST"), os.Getenv("AXOTTLE_PORT")
 	if host == "" {

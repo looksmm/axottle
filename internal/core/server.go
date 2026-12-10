@@ -117,6 +117,11 @@ func (s *Server) Close() {
 	}
 }
 
+// HasActiveApply reports whether any proxied Flow apply is currently in flight.
+func (s *Server) HasActiveApply() bool {
+	return s.engine != nil && s.engine.HasActiveApply()
+}
+
 // A successful protocol handshake applies to this Unix listener. Public
 // readiness still probes the service, and a replaced listener needs a new handshake.
 func (s *Server) compatible(ctx context.Context) (error, bool) {
