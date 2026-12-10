@@ -329,3 +329,61 @@ func TestNodeProviderCountryAndScoreEnrichment(t *testing.T) {
 		t.Fatalf("expected nil score for unmanaged imported node so connected nodes float above it, got %#v", scImported)
 	}
 }
+
+// Supply the traffic-related columns of nodeSelectColumns to the row reader
+// shared by GET /nodes and GET /nodes/{id}.
+type nodeTrafficTestRow struct {
+	stored, activeFlows, snapshot string
+	drained                       bool
+}
+
+func (r nodeTrafficTestRow) Scan(dest ...any) error {
+	*dest[8].(*string) = r.stored
+	*dest[56].(*string) = "online" // agent status
+	*dest[67].(*string) = r.snapshot
+	*dest[68].(*string) = r.activeFlows
+	*dest[69].(*bool) = r.drained
+	return nil
+}
+
+func TestNodeSummaryTrafficStatus(t *testing.T) {
+	const applied = `[{"id":"flow1","name":"Applied flow","role":"entry"}]`
+	const connected = `{"isConnected":true}`
+	const bound = `{"isConnected":true,"configProfile":{"activeConfigProfileUuid":"p1","activeInbounds":["in1"]}}`
+	for _, tc := range []struct {
+		name   string
+		row    nodeTrafficTestRow
+		want   string
+		inUse  bool
+		detail string
+	}{
+		{"applied flow", nodeTrafficTestRow{stored: "standby", activeFlows: applied}, "active", true, "В трафике"},
+		{"bound inbound", nodeTrafficTestRow{stored: "standby", snapshot: bound}, "active", true, "В трафике"},
+		{"online without applied configuration", nodeTrafficTestRow{stored: "standby", activeFlows: "[]", snapshot: connected}, "standby", false, "В резерве"},
+		{"last assignment removed", nodeTrafficTestRow{stored: "active", activeFlows: "[]", snapshot: connected}, "standby", false, "В резерве"},
+		{"drained pool member", nodeTrafficTestRow{stored: "standby", activeFlows: applied, drained: true}, "draining", true, "Выводится"},
+		{"disabled in Remnawave", nodeTrafficTestRow{stored: "standby", activeFlows: applied, snapshot: `{"isDisabled":true}`}, "disabled", true, "Отключена"},
+		{"explicit drain", nodeTrafficTestRow{stored: "draining", activeFlows: applied}, "draining", true, "Выводится"},
+		{"explicit disable", nodeTrafficTestRow{stored: "disabled", snapshot: bound}, "disabled", true, "Отключена"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, err := (&APIPlane{}).scanNodeSummaryRow(tc.row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node["traffic_status"] != tc.want || node["in_use"] != tc.inUse {
+				t.Errorf("traffic_status=%v in_use=%v, want %s and %t", node["traffic_status"], node["in_use"], tc.want, tc.inUse)
+			}
+			components := node["score"].(map[string]any)["components"].([]map[string]any)
+			for _, c := range components {
+				if c["key"] == "flows" {
+					if c["detail"] != tc.detail {
+						t.Errorf("flow detail=%v, want %s", c["detail"], tc.detail)
+					}
+					return
+				}
+			}
+			t.Error("missing flows score component")
+		})
+	}
+}

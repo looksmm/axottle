@@ -338,10 +338,11 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		}
 	}
 
-	// Derive traffic_status so connected-to-config nodes show "В трафике",
-	// available nodes show "В резерве", drained nodes show "Выводится".
+	// Active and standby can predate the current configuration. Reconcile them
+	// on read while preserving explicit traffic overrides.
 	hasFlow := len(activeFlows) > 0
-	if trafficSt == "" {
+	switch trafficSt {
+	case "", "standby", "active":
 		switch {
 		case rwStatus == "disabled":
 			trafficSt = "disabled"
@@ -349,7 +350,7 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 			trafficSt = "draining"
 		case hasFlow || (rwHasActiveInbounds && rwStatus == "connected"):
 			trafficSt = "active"
-		case agStatus == "online" || rwStatus == "connected":
+		case trafficSt != "" || agStatus == "online" || rwStatus == "connected":
 			trafficSt = "standby"
 		}
 	}

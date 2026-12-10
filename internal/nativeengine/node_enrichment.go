@@ -442,14 +442,21 @@ func computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt string, ha
 	flowPen := 0
 	flowTone := "ok"
 	flowDetail := "В трафике"
-	if !hasFlow && trafficSt != "active" {
+	switch {
+	case trafficSt == "disabled":
+		flowDetail = "Отключена"
+		flowTone = "muted"
+	case trafficSt == "draining":
+		flowDetail = "Выводится"
+		flowTone = "warn"
+	case trafficSt != "active":
 		flowDetail = "В резерве"
 		flowTone = "muted"
-	} else if healthSt == "critical" || healthSt == "down" {
+	case healthSt == "critical" || healthSt == "down":
 		flowPen = 10
 		flowTone = "crit"
 		flowDetail = "Проблема маршрута"
-	} else if healthSt == "degraded" || healthSt == "warning" {
+	case healthSt == "degraded" || healthSt == "warning":
 		flowPen = 5
 		flowTone = "warn"
 		flowDetail = "Деградация"
