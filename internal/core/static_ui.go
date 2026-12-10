@@ -149,6 +149,24 @@ func (h *staticUIHandler) serveFile(w http.ResponseWriter, r *http.Request, full
 		http.ServeFile(w, r, full)
 		return
 	}
+	// Augment the frontend provider catalog chunk with fork hosting providers
+	// (QWINS hoster, dhost.su alongside existing Aeza, REG.RU, Serv.Host).
+	if strings.HasPrefix(reqPath, "/_next/static/chunks/8988-") && strings.HasSuffix(reqPath, ".js") {
+		if raw, err := os.ReadFile(full); err == nil {
+			anchor := []byte(`[\x22Aeza\x22,\x22aeza.net\x22]`)
+			if bytes.Contains(raw, anchor) && !bytes.Contains(raw, []byte(`qwins.co`)) {
+				repl := []byte(`[\x22Aeza\x22,\x22aeza.net\x22],[\x22dhost.su\x22,\x22dhost.su\x22],[\x22QWINS\x20hoster\x22,\x22qwins.co\x22]`)
+				raw = bytes.Replace(raw, anchor, repl, 1)
+			}
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(raw)
+			}
+			return
+		}
+	}
 	if ct := mime.TypeByExtension(filepath.Ext(full)); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}

@@ -181,11 +181,19 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 
 	// --- Node extras (status-refresh, domains CRUD, selfsteal writes) ---
 	if r.Method == http.MethodPost && p == "/api/v1/nodes/status-refresh" {
-		if _, ok := a.requireOperator(w, r); !ok {
+		op, ok := a.requireOperator(w, r)
+		if !ok {
 			return true
 		}
+		pid, _ := a.requestProjectID(r.Context(), op, r)
+		a.refreshAgentFreshness(r.Context())
+		synced := a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
 		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refreshed_at": time.Now().UTC().Format(time.RFC3339)})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"synced_nodes": synced,
+			"refreshed_at": time.Now().UTC().Format(time.RFC3339),
+		})
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/api/v1/nodes/"); ok {

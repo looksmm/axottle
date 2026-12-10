@@ -775,12 +775,14 @@ func (a *APIPlane) handleListProviderBundles(w http.ResponseWriter, r *http.Requ
 		       coalesce(status,'available'), coalesce(description,'')
 		FROM provider_bundles ORDER BY name ASC`)
 	list := make([]map[string]any, 0)
+	seen := map[string]bool{}
 	if err == nil {
 		for rows.Next() {
 			var id, name, ver, auth, typ, capsRaw, icon, docs, st, desc string
 			if rows.Scan(&id, &name, &ver, &auth, &typ, &capsRaw, &icon, &docs, &st, &desc) == nil {
 				caps := map[string]any{}
 				_ = json.Unmarshal([]byte(capsRaw), &caps)
+				seen[strings.ToLower(id)] = true
 				list = append(list, map[string]any{
 					"id": id, "name": name, "version": ver, "author": auth, "type": typ,
 					"capabilities": caps, "icon_url": icon, "docs_url": docs, "status": st, "description": desc,
@@ -788,6 +790,20 @@ func (a *APIPlane) handleListProviderBundles(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		_ = rows.Close()
+	}
+	for _, p := range customHostingProviders {
+		if seen[strings.ToLower(p.ID)] {
+			continue
+		}
+		logo := ""
+		if p.Domain != "" {
+			logo = "https://www.google.com/s2/favicons?domain=" + p.Domain + "&sz=64"
+		}
+		list = append(list, map[string]any{
+			"id": p.ID, "name": p.Name, "version": "1.0.0", "author": "looksmm", "type": "provider",
+			"capabilities": map[string]any{"manual_vps": true}, "icon_url": logo, "docs_url": p.DocsURL,
+			"status": "installed", "description": p.Name + " (" + p.Domain + ")",
+		})
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": list, "items": list, "count": len(list)})

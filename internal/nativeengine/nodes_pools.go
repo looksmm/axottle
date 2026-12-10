@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -109,21 +110,7 @@ func (a *APIPlane) handleNodesAndPools(w http.ResponseWriter, r *http.Request) b
 	return false
 }
 
-func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("nodes.view") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
-		return
-	}
-	pid, allowed := a.requestProjectID(r.Context(), op, r)
-	if !allowed {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
-		return
-	}
-	rows, err := a.db.QueryContext(r.Context(), `
+const nodeSelectColumns = `
 		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
 		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
 		       coalesce(n.traffic_status,''), coalesce(n.source,'manual'), coalesce(n.management_mode,'managed'),
@@ -156,7 +143,18 @@ func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		       coalesce(a.arch, n.arch, '') AS arch,
 		       coalesce(a.capabilities_json::text, n.capabilities_json::text, '{}') AS caps_json,
 		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
-		       coalesce(ncs.remnawave_status, '') AS rw_status,
+		       coalesce(NULLIF(rns.status,''), NULLIF(ncs.remnawave_status,'unknown'), '') AS rw_status,
+		       rns.updated_at AS rw_updated_at,
+		       coalesce(rns.raw_json::text, '{}') AS rw_raw_json,
+		       coalesce((
+		         SELECT json_agg(json_build_object('id', c.bundle_id, 'name', coalesce(cb.name, c.bundle_id), 'role', c.profile_role))
+		         FROM node_config_contributions c
+		         LEFT JOIN connection_bundles cb ON cb.id = c.bundle_id
+		         WHERE c.node_id = n.id AND c.status = 'active'
+		       )::text, '[]') AS active_flows_json,
+		       (EXISTS(SELECT 1 FROM node_group_members m WHERE m.node_id = n.id AND m.drained)
+		        AND NOT EXISTS(SELECT 1 FROM node_group_members m WHERE m.node_id = n.id AND m.enabled AND NOT m.drained)) AS is_drained,
+		       EXISTS(SELECT 1 FROM node_suppressions ns WHERE ns.node_id = n.id AND ns.state = 'active' AND (ns.expires_at IS NULL OR ns.expires_at > now())) AS is_suppressed,
 		       coalesce(ncs.services_json::text, '{}') AS svcs_json,
 		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
 		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
@@ -164,8 +162,45 @@ func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		FROM nodes n
 		LEFT JOIN agents a ON a.node_id = n.id
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
+		LEFT JOIN LATERAL (
+			SELECT status, raw_json, updated_at
+			FROM remnawave_nodes_snapshot
+			WHERE remnawave_node_id = n.remnawave_node_id AND n.remnawave_node_id <> ''
+			ORDER BY updated_at DESC LIMIT 1
+		) rns ON true`
+
+func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.view") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
+		return
+	}
+	pid, allowed := a.requestProjectID(r.Context(), op, r)
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+		return
+	}
+	// Trigger non-blocking background Remnawave status sync if snapshot is >45s old.
+	go func(projectID string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a.syncRemnawaveNodesSnapshot(ctx, projectID, false)
+	}(pid)
+
+	rows, err := a.db.QueryContext(r.Context(), nodeSelectColumns+`
 		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)
-		ORDER BY n.name ASC`, pid)
+		ORDER BY
+			CASE
+				WHEN EXISTS(SELECT 1 FROM node_config_contributions c WHERE c.node_id = n.id AND c.status = 'active') AND coalesce(a.status,'') = 'online' THEN 0
+				WHEN coalesce(a.status,'') = 'online' THEN 1
+				WHEN n.status = 'active' THEN 2
+				WHEN coalesce(rns.status,'') = 'connected' THEN 3
+				ELSE 4
+			END ASC,
+			n.name ASC`, pid)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "nodes unavailable"})
 		return
@@ -173,7 +208,7 @@ func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	list := make([]map[string]any, 0)
 	for rows.Next() {
-		if item, err := scanNodeSummaryRow(rows); err == nil {
+		if item, err := a.scanNodeSummaryRow(rows); err == nil {
 			list = append(list, item)
 		}
 	}
@@ -194,49 +229,9 @@ func (a *APIPlane) handleGetNode(w http.ResponseWriter, r *http.Request, nodeID 
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	row := a.db.QueryRowContext(r.Context(), `
-		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
-		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
-		       coalesce(n.traffic_status,''), coalesce(n.source,'manual'), coalesce(n.management_mode,'managed'),
-		       coalesce(n.runtime_mode,''), coalesce(n.node_type,''),
-		       coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
-		       coalesce(n.location_json::text,'{}'),
-		       coalesce(n.ssh_port,22), coalesce(n.ssh_user,'root'), coalesce(n.ssh_auth_mode,'key'),
-		       coalesce(n.node_port,2222), coalesce(n.config_profile_uuid,''),
-		       coalesce(n.dns_mode,'manual'), coalesce(n.cert_mode,'none'), coalesce(n.domain_source,''),
-		       coalesce(n.domain_config_json::text,'{}'),
-		       coalesce(n.security_profile_id,''),
-		       coalesce(n.monitoring_config_json::text,'{}'), coalesce(n.recovery_config_json::text,'{}'),
-		       coalesce(n.custom_geo_files::text,'[]'),
-		       coalesce(n.weight,100), coalesce(n.priority,0), coalesce(n.uplink_mbps,0),
-		       coalesce(n.provider_plugin_id,''), coalesce(n.provider_instance_id,''),
-		       coalesce(n.provisioning_mode,'manual'), coalesce(n.provider_bundle_id,''),
-		       coalesce(n.provider_account_id,''), coalesce(n.provider_resource_id,''), coalesce(n.provider_plan_code,''),
-		       coalesce(n.notes,''), coalesce(n.tags_json::text,'[]'), coalesce(n.pools_json::text,'[]'),
-		       coalesce(n.cert_issuer,''), n.cert_not_after, coalesce(n.cert_days_left, 0), coalesce(n.cert_source,''),
-		       n.cert_checked_at, coalesce(n.cert_last_error,''),
-		       coalesce(n.last_security_check_status,''), coalesce(n.last_security_check_error,''),
-		       coalesce(n.last_security_services_overall,''), coalesce(n.last_security_services_report_json::text,'{}'),
-		       coalesce(n.project_id,''), n.created_at, n.updated_at,
-		       coalesce(a.status, ncs.agent_status, n.agent_status, 'not_installed') AS ag_status,
-		       coalesce(a.agent_version, '') AS ag_version,
-		       coalesce(a.os_family, n.os_family, '') AS os_family,
-		       coalesce(a.os_distro, n.os_distro, '') AS os_distro,
-		       coalesce(a.os_version, n.os_version, '') AS os_version,
-		       coalesce(a.kernel_version, n.kernel_version, '') AS kernel_version,
-		       coalesce(a.arch, n.arch, '') AS arch,
-		       coalesce(a.capabilities_json::text, n.capabilities_json::text, '{}') AS caps_json,
-		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
-		       coalesce(ncs.remnawave_status, '') AS rw_status,
-		       coalesce(ncs.services_json::text, '{}') AS svcs_json,
-		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
-		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
-		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at, n.last_seen_at)
-		FROM nodes n
-		LEFT JOIN agents a ON a.node_id = n.id
-		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
+	row := a.db.QueryRowContext(r.Context(), nodeSelectColumns+`
 		WHERE n.id = $1 AND n.status <> 'removed'`, nodeID)
-	item, err := scanNodeSummaryRow(row)
+	item, err := a.scanNodeSummaryRow(row)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "node not found"})
 		return
@@ -253,7 +248,7 @@ func countryCodeToFlag(cc string) string {
 	return string([]rune{rune(0x1F1E6 + int(cc[0]-'A')), rune(0x1F1E6 + int(cc[1]-'A'))})
 }
 
-func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
+func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	var id, name, displayName, ip, domain, rwID, connID, status string
 	var trafficSt, source, mgmtMode, runtimeMode, nodeType, cc, cn, city, locRaw string
 	var sshPort, nodePort, weight, priority, uplinkMbps, certDays int
@@ -262,8 +257,9 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	var provPluginID, provInstID, provMode, provBundleID, provAcctID, provResID, provPlanCode string
 	var notes, tagsRaw, poolsRaw, certIssuer, certSource, certLastErr string
 	var lastSecSt, lastSecErr, lastSecSvcOverall, lastSecSvcRepRaw, projID string
-	var agStatus, agVer, osFamily, osDistro, osVersion, kernelVer, arch, capsRaw, healthSt, rwStatus, svcsRaw string
-	var certNotAfter, certCheckedAt, lastHB sql.NullTime
+	var agStatus, agVer, osFamily, osDistro, osVersion, kernelVer, arch, capsRaw, healthSt, rwStatus, rwRawJSON, activeFlowsRaw, svcsRaw string
+	var isDrained, isSuppressed bool
+	var certNotAfter, certCheckedAt, rwUpdatedAt, lastHB sql.NullTime
 	var createdAt, updatedAt time.Time
 	var cpu, mem, disk, l1 float64
 	var up int64
@@ -281,7 +277,7 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		&lastSecSt, &lastSecErr, &lastSecSvcOverall, &lastSecSvcRepRaw,
 		&projID, &createdAt, &updatedAt,
 		&agStatus, &agVer, &osFamily, &osDistro, &osVersion, &kernelVer, &arch, &capsRaw,
-		&healthSt, &rwStatus, &svcsRaw,
+		&healthSt, &rwStatus, &rwUpdatedAt, &rwRawJSON, &activeFlowsRaw, &isDrained, &isSuppressed, &svcsRaw,
 		&cpu, &mem, &disk, &l1, &up, &lastHB,
 	)
 	if err != nil {
@@ -290,6 +286,7 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	tags := []any{}
 	pools := []any{}
 	geoFiles := []any{}
+	activeFlows := []map[string]any{}
 	loc := map[string]any{}
 	domCfg := map[string]any{}
 	monCfg := map[string]any{}
@@ -297,9 +294,11 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	caps := map[string]any{}
 	svcs := map[string]any{}
 	secRep := map[string]any{}
+	rwRaw := map[string]any{}
 	_ = json.Unmarshal([]byte(tagsRaw), &tags)
 	_ = json.Unmarshal([]byte(poolsRaw), &pools)
 	_ = json.Unmarshal([]byte(geoFilesRaw), &geoFiles)
+	_ = json.Unmarshal([]byte(activeFlowsRaw), &activeFlows)
 	_ = json.Unmarshal([]byte(locRaw), &loc)
 	_ = json.Unmarshal([]byte(domCfgRaw), &domCfg)
 	_ = json.Unmarshal([]byte(monCfgRaw), &monCfg)
@@ -307,29 +306,114 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	_ = json.Unmarshal([]byte(capsRaw), &caps)
 	_ = json.Unmarshal([]byte(svcsRaw), &svcs)
 	_ = json.Unmarshal([]byte(lastSecSvcRepRaw), &secRep)
+	_ = json.Unmarshal([]byte(rwRawJSON), &rwRaw)
 
-	// Reconcile country_code between column and location_json so flag icons always appear.
+	// Reconcile Remnawave live status & active inbounds from remnawave_nodes_snapshot.raw_json
+	rwHasActiveInbounds := false
+	if len(rwRaw) > 0 {
+		if isDis, ok := rwRaw["isDisabled"].(bool); ok && isDis {
+			rwStatus = "disabled"
+		} else if isConn, ok := rwRaw["isConnected"].(bool); ok {
+			if isConn {
+				rwStatus = "connected"
+			} else if rwStatus == "" || rwStatus == "unknown" {
+				rwStatus = "disconnected"
+			}
+		}
+		if cp, ok := rwRaw["configProfile"].(map[string]any); ok {
+			if inbs, ok := cp["activeInbounds"].([]any); ok && len(inbs) > 0 {
+				rwHasActiveInbounds = true
+			}
+			if cfgProfUUID == "" {
+				if pu := strField(cp, "activeConfigProfileUuid"); pu != "" {
+					cfgProfUUID = pu
+				}
+			}
+		}
+	}
+
+	// Derive traffic_status so connected-to-config nodes show "В трафике",
+	// available nodes show "В резерве", drained nodes show "Выводится".
+	hasFlow := len(activeFlows) > 0
+	if trafficSt == "" {
+		switch {
+		case rwStatus == "disabled":
+			trafficSt = "disabled"
+		case isDrained:
+			trafficSt = "draining"
+		case hasFlow || (rwHasActiveInbounds && rwStatus == "connected"):
+			trafficSt = "active"
+		case agStatus == "online" || rwStatus == "connected":
+			trafficSt = "standby"
+		}
+	}
+
+	// Reconcile country_code / country_name / country_flag with multi-source auto-detection.
+	cc = strings.ToUpper(strings.TrimSpace(cc))
 	if cc == "" {
-		if v, ok := loc["country_code"].(string); ok && v != "" {
-			cc = v
+		if v, ok := loc["country_code"].(string); ok && len(strings.TrimSpace(v)) == 2 {
+			cc = strings.ToUpper(strings.TrimSpace(v))
 		} else if v, ok := loc["country"].(string); ok && len(strings.TrimSpace(v)) == 2 {
 			cc = strings.ToUpper(strings.TrimSpace(v))
 		}
 	}
+	if cc == "" {
+		if rwCC := strings.ToUpper(strings.TrimSpace(strField(rwRaw, "countryCode"))); len(rwCC) == 2 {
+			cc = rwCC
+		}
+	}
+	if cc == "" {
+		lookupKey := ip
+		if lookupKey == "" {
+			lookupKey = domain
+		}
+		if cached, ok := getCachedGeoIP(lookupKey); ok && cached.CountryCode != "" {
+			cc = cached.CountryCode
+			if cn == "" {
+				cn = cached.CountryName
+			}
+			if city == "" {
+				city = cached.City
+			}
+		} else if inferred := inferCountryFromName(name); inferred != "" {
+			cc = inferred
+		} else if lookupKey != "" {
+			a.backfillNodeGeoAsync(id, lookupKey, name)
+		}
+	}
+	if cn == "" && cc != "" {
+		cn = countryCodeToName(cc)
+	}
+	flag := countryCodeToFlag(cc)
 	if cc != "" {
-		if _, ok := loc["country_code"]; !ok {
-			loc["country_code"] = cc
-		}
-		if _, ok := loc["country"]; !ok {
-			loc["country"] = cc
-		}
+		loc["country_code"] = cc
+		loc["country"] = cc
+	}
+	if cn != "" {
+		loc["country_name"] = cn
+	}
+	if flag != "" {
+		loc["country_flag"] = flag
 	}
 	if city != "" {
 		if _, ok := loc["city"]; !ok {
 			loc["city"] = city
 		}
 	}
-	flag := countryCodeToFlag(cc)
+
+	// Auto-detect hosting provider from node name tag (e.g. [AEZA], [DHOST], [QWINS], [SERV.HOST], [REG.RU])
+	// when location.provider is not explicitly set.
+	if strings.TrimSpace(strField(loc, "provider")) == "" {
+		if pID, pName, pLogo := inferProviderFromName(name); pName != "" {
+			loc["provider"] = pName
+			loc["provider_id"] = pID
+			if pLogo != "" {
+				loc["provider_logo_url"] = pLogo
+			}
+		}
+	}
+
+	scoreObj := computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt, hasFlow, cpu, mem, disk)
 
 	item := map[string]any{
 		"id":                             id,
@@ -341,6 +425,10 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		"connection_id":                  connID,
 		"status":                         status,
 		"traffic_status":                 trafficSt,
+		"in_use":                         hasFlow || rwHasActiveInbounds,
+		"flows":                          activeFlows,
+		"connection_units":               activeFlows,
+		"is_suppressed":                  isSuppressed,
 		"source":                         source,
 		"management_mode":                mgmtMode,
 		"runtime_mode":                   runtimeMode,
@@ -405,6 +493,12 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		"created_at":                     createdAt,
 		"updated_at":                     updatedAt,
 	}
+	if scoreObj != nil {
+		item["score"] = scoreObj
+	}
+	if rwUpdatedAt.Valid {
+		item["remnawave_status_updated_at"] = rwUpdatedAt.Time
+	}
 	if certNotAfter.Valid {
 		item["cert_not_after"] = certNotAfter.Time
 	}
@@ -442,9 +536,56 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 			tagsRaw = string(b)
 		}
 	}
-	if l, ok := body["location"].(map[string]any); ok {
-		if b, err := json.Marshal(l); err == nil {
+	// Merge flat provider/country/city fields into location_json so both flat and nested edits persist cleanly.
+	locObj, hasLoc := body["location"].(map[string]any)
+	flatLocKeys := []string{"provider", "provider_id", "provider_logo_url", "provider_logo_asset", "country_code", "country_name", "country_flag", "city", "asn"}
+	hasFlatLoc := false
+	for _, k := range flatLocKeys {
+		if hasKey(body, k) {
+			hasFlatLoc = true
+			break
+		}
+	}
+	if hasLoc || hasFlatLoc {
+		merged := map[string]any{}
+		var existingLoc string
+		if a.db.QueryRowContext(r.Context(), `SELECT coalesce(location_json::text,'{}') FROM nodes WHERE id = $1`, nodeID).Scan(&existingLoc) == nil {
+			_ = json.Unmarshal([]byte(existingLoc), &merged)
+		}
+		for k, v := range locObj {
+			merged[k] = v
+		}
+		for _, k := range flatLocKeys {
+			if hasKey(body, k) {
+				merged[k] = body[k]
+			}
+		}
+		if cc := strings.ToUpper(strings.TrimSpace(strField(merged, "country_code"))); len(cc) == 2 {
+			merged["country_code"] = cc
+			merged["country"] = cc
+			if strField(merged, "country_flag") == "" {
+				merged["country_flag"] = countryCodeToFlag(cc)
+			}
+			if strField(merged, "country_name") == "" {
+				merged["country_name"] = countryCodeToName(cc)
+			}
+		}
+		if b, err := json.Marshal(merged); err == nil {
 			locRaw = string(b)
+		}
+	}
+	ccVal := strings.ToUpper(strings.TrimSpace(strField(body, "country_code")))
+	hasCC := hasKey(body, "country_code")
+	if !hasCC && locObj != nil && strField(locObj, "country_code") != "" {
+		ccVal = strings.ToUpper(strings.TrimSpace(strField(locObj, "country_code")))
+		hasCC = true
+	}
+	cnVal := strField(body, "country_name")
+	hasCN := hasKey(body, "country_name")
+	if hasCC && !hasCN && ccVal != "" {
+		if autoName := countryCodeToName(ccVal); autoName != "" {
+			cnVal = autoName
+			hasCN = true
 		}
 	}
 	intVal := func(k string) (int, bool) {
@@ -478,6 +619,7 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		    cert_mode = CASE WHEN $29 <> '' THEN $29 ELSE cert_mode END,
 		    tags_json = CASE WHEN $30 <> '' THEN $30::jsonb ELSE tags_json END,
 		    location_json = CASE WHEN $31 <> '' THEN $31::jsonb ELSE location_json END,
+		    traffic_status = CASE WHEN $32 THEN $33 ELSE traffic_status END,
 		    updated_at = now()
 		WHERE id = $1`,
 		nodeID,
@@ -485,8 +627,8 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		hasKey(body, "display_name"), strField(body, "display_name"),
 		hasKey(body, "notes"), strField(body, "notes"),
 		hasKey(body, "domain"), strField(body, "domain"),
-		hasKey(body, "country_code"), strField(body, "country_code"),
-		hasKey(body, "country_name"), strField(body, "country_name"),
+		hasCC, ccVal,
+		hasCN, cnVal,
 		hasKey(body, "city"), strField(body, "city"),
 		hasSSHPort, sshPort,
 		strField(body, "ssh_user"),
@@ -499,6 +641,7 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		strField(body, "dns_mode"),
 		strField(body, "cert_mode"),
 		tagsRaw, locRaw,
+		hasKey(body, "traffic_status"), strField(body, "traffic_status"),
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
@@ -1449,16 +1592,28 @@ func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string `json:"name"`
-		DisplayName string `json:"display_name"`
-		IP          string `json:"ip"`
-		Domain      string `json:"domain"`
-		CountryCode string `json:"country_code"`
-		CountryName string `json:"country_name"`
-		City        string `json:"city"`
-		Notes       string `json:"notes"`
-		SSHPort     int    `json:"ssh_port"`
-		SSHUser     string `json:"ssh_user"`
+		Name              string         `json:"name"`
+		DisplayName       string         `json:"display_name"`
+		IP                string         `json:"ip"`
+		Domain            string         `json:"domain"`
+		Country           string         `json:"country"`
+		CountryCode       string         `json:"country_code"`
+		CountryName       string         `json:"country_name"`
+		CountryFlag       string         `json:"country_flag"`
+		City              string         `json:"city"`
+		Provider          string         `json:"provider"`
+		ProviderID        string         `json:"provider_id"`
+		ProviderLogoURL   string         `json:"provider_logo_url"`
+		ProviderLogoAsset string         `json:"provider_logo_asset"`
+		TrafficStatus     string         `json:"traffic_status"`
+		ManagementMode    string         `json:"management_mode"`
+		DNSMode           string         `json:"dns_mode"`
+		CertMode          string         `json:"cert_mode"`
+		NodePort          int            `json:"node_port"`
+		Notes             string         `json:"notes"`
+		SSHPort           int            `json:"ssh_port"`
+		SSHUser           string         `json:"ssh_user"`
+		Location          map[string]any `json:"location"`
 	}
 	if err := decodeJSONLimit(r, &req, 64<<10); err != nil || strings.TrimSpace(req.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "node name is required"})
@@ -1469,6 +1624,10 @@ func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if sshPort <= 0 {
 		sshPort = 22
 	}
+	nodePort := req.NodePort
+	if nodePort <= 0 {
+		nodePort = 2222
+	}
 	sshUser := strings.TrimSpace(req.SSHUser)
 	if sshUser == "" {
 		sshUser = "root"
@@ -1477,14 +1636,115 @@ func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if display == "" {
 		display = strings.TrimSpace(req.Name)
 	}
+	ipStr := strings.TrimSpace(req.IP)
+	domStr := strings.TrimSpace(req.Domain)
+
+	// Auto-detect country, flag, city, and provider when omitted.
+	cc := strings.ToUpper(strings.TrimSpace(req.CountryCode))
+	if cc == "" && len(strings.TrimSpace(req.Country)) == 2 {
+		cc = strings.ToUpper(strings.TrimSpace(req.Country))
+	}
+	if cc == "" && req.Location != nil {
+		cc = strings.ToUpper(strings.TrimSpace(strField(req.Location, "country_code")))
+	}
+	cn := strings.TrimSpace(req.CountryName)
+	city := strings.TrimSpace(req.City)
+	asnStr := ""
+	if cc == "" {
+		lookupTarget := ipStr
+		if lookupTarget == "" {
+			lookupTarget = domStr
+		}
+		if geo, ok := lookupGeoIP(r.Context(), lookupTarget); ok && geo.CountryCode != "" {
+			cc = geo.CountryCode
+			if cn == "" {
+				cn = geo.CountryName
+			}
+			if city == "" {
+				city = geo.City
+			}
+			if geo.ASN > 0 {
+				asnStr = fmt.Sprintf("AS%d", geo.ASN)
+			}
+		} else if inferred := inferCountryFromName(req.Name); inferred != "" {
+			cc = inferred
+		}
+	}
+	if cn == "" && cc != "" {
+		cn = countryCodeToName(cc)
+	}
+	flag := strings.TrimSpace(req.CountryFlag)
+	if flag == "" && cc != "" {
+		flag = countryCodeToFlag(cc)
+	}
+
+	loc := map[string]any{}
+	for k, v := range req.Location {
+		loc[k] = v
+	}
+	if cc != "" {
+		loc["country"] = cc
+		loc["country_code"] = cc
+	}
+	if cn != "" {
+		loc["country_name"] = cn
+	}
+	if flag != "" {
+		loc["country_flag"] = flag
+	}
+	if city != "" {
+		loc["city"] = city
+	}
+	if asnStr != "" && strField(loc, "asn") == "" {
+		loc["asn"] = asnStr
+	}
+	prov := strings.TrimSpace(req.Provider)
+	provID := strings.TrimSpace(req.ProviderID)
+	provLogo := strings.TrimSpace(req.ProviderLogoURL)
+	if prov == "" && strField(loc, "provider") == "" {
+		if id2, name2, logo2 := inferProviderFromName(req.Name); name2 != "" {
+			prov, provID, provLogo = name2, id2, logo2
+		}
+	}
+	if prov != "" {
+		loc["provider"] = prov
+	}
+	if provID != "" {
+		loc["provider_id"] = provID
+	}
+	if provLogo != "" {
+		loc["provider_logo_url"] = provLogo
+	}
+	if strings.TrimSpace(req.ProviderLogoAsset) != "" {
+		loc["provider_logo_asset"] = strings.TrimSpace(req.ProviderLogoAsset)
+	}
+	locBytes, _ := json.Marshal(loc)
+	mgmt := strings.TrimSpace(req.ManagementMode)
+	if mgmt == "" {
+		mgmt = "managed"
+	}
+	dnsMode := strings.TrimSpace(req.DNSMode)
+	if dnsMode == "" {
+		dnsMode = "manual"
+	}
+	certMode := strings.TrimSpace(req.CertMode)
+	if certMode == "" {
+		certMode = "none"
+	}
+	tStatus := strings.TrimSpace(req.TrafficStatus)
+	if tStatus == "" {
+		tStatus = "standby"
+	}
+
 	_, err := a.db.ExecContext(r.Context(), `
 		INSERT INTO nodes (
-			id, name, display_name, ip, domain, country_code, country_name, city, notes,
-			ssh_port, ssh_user, status, agent_status, health_status, project_id, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 'not_installed', 'unknown', $12, now(), now())`,
-		nodeID, strings.TrimSpace(req.Name), display, strings.TrimSpace(req.IP), strings.TrimSpace(req.Domain),
-		strings.TrimSpace(req.CountryCode), strings.TrimSpace(req.CountryName), strings.TrimSpace(req.City),
-		req.Notes, sshPort, sshUser, pid,
+			id, name, display_name, ip, domain, country_code, country_name, city, location_json, notes,
+			ssh_port, ssh_user, node_port, management_mode, dns_mode, cert_mode, traffic_status,
+			status, agent_status, health_status, project_id, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, 'active', 'not_installed', 'unknown', $18, now(), now())`,
+		nodeID, strings.TrimSpace(req.Name), display, ipStr, domStr,
+		cc, cn, city, string(locBytes), req.Notes,
+		sshPort, sshUser, nodePort, mgmt, dnsMode, certMode, tStatus, pid,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create node"})

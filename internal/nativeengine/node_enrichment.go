@@ -1,0 +1,516 @@
+package nativeengine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+type hostingProviderDef struct {
+	ID      string
+	Name    string
+	Domain  string
+	DocsURL string
+	Aliases []string
+}
+
+var customHostingProviders = []hostingProviderDef{
+	{
+		ID:      "qwins-hoster",
+		Name:    "QWINS hoster",
+		Domain:  "qwins.co",
+		DocsURL: "https://qwins.co/en",
+		Aliases: []string{"qwins", "qwins.co", "qwins hoster"},
+	},
+	{
+		ID:      "dhost-su",
+		Name:    "dhost.su",
+		Domain:  "dhost.su",
+		DocsURL: "https://dhost.su",
+		Aliases: []string{"dhost", "dhost.su"},
+	},
+	{
+		ID:      "reg-ru",
+		Name:    "REG.RU / Рег.ру",
+		Domain:  "www.reg.ru",
+		DocsURL: "https://www.reg.ru",
+		Aliases: []string{"reg.ru", "regru", "рег.ру"},
+	},
+	{
+		ID:      "serv-host",
+		Name:    "Serv.Host",
+		Domain:  "serv.host",
+		DocsURL: "https://serv.host",
+		Aliases: []string{"serv.host", "servhost"},
+	},
+	{
+		ID:      "aeza",
+		Name:    "Aeza",
+		Domain:  "aeza.net",
+		DocsURL: "https://aeza.net",
+		Aliases: []string{"aeza", "aeza.net"},
+	},
+}
+
+var extraProviderAliases = []hostingProviderDef{
+	{ID: "ruvds", Name: "RUVDS", Domain: "ruvds.com", DocsURL: "https://ruvds.com", Aliases: []string{"ruvds"}},
+	{ID: "astra", Name: "Astra", Domain: "astra.hosting", DocsURL: "", Aliases: []string{"astra"}},
+	{ID: "takehost", Name: "TakeHost", Domain: "takehost.org", DocsURL: "", Aliases: []string{"takehost"}},
+	{ID: "hetzner", Name: "Hetzner", Domain: "hetzner.com", DocsURL: "https://hetzner.com", Aliases: []string{"hetzner"}},
+	{ID: "timeweb", Name: "Timeweb Cloud", Domain: "timeweb.cloud", DocsURL: "https://timeweb.cloud", Aliases: []string{"timeweb"}},
+	{ID: "selectel", Name: "Selectel", Domain: "selectel.ru", DocsURL: "https://selectel.ru", Aliases: []string{"selectel"}},
+}
+
+func inferProviderFromName(name string) (id, display, logoURL string) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return "", "", ""
+	}
+	all := make([]hostingProviderDef, 0, len(customHostingProviders)+len(extraProviderAliases))
+	all = append(all, customHostingProviders...)
+	all = append(all, extraProviderAliases...)
+	for _, p := range all {
+		for _, a := range p.Aliases {
+			if strings.Contains(lower, "["+a+"]") || strings.Contains(lower, "("+a+")") || strings.Contains(lower, " "+a) || strings.HasPrefix(lower, a+" ") {
+				logo := ""
+				if p.Domain != "" {
+					logo = "https://www.google.com/s2/favicons?domain=" + p.Domain + "&sz=64"
+				}
+				return p.ID, p.Name, logo
+			}
+		}
+	}
+	return "", "", ""
+}
+
+var isoCountryNames = map[string]string{
+	"RU": "Russia",
+	"DE": "Germany",
+	"NL": "Netherlands",
+	"PL": "Poland",
+	"FI": "Finland",
+	"SE": "Sweden",
+	"TR": "Turkey",
+	"EE": "Estonia",
+	"US": "United States",
+	"GB": "United Kingdom",
+	"FR": "France",
+	"CZ": "Czechia",
+	"LV": "Latvia",
+	"LT": "Lithuania",
+	"AT": "Austria",
+	"CH": "Switzerland",
+	"SG": "Singapore",
+	"JP": "Japan",
+	"KZ": "Kazakhstan",
+	"UA": "Ukraine",
+	"BY": "Belarus",
+	"GE": "Georgia",
+	"AM": "Armenia",
+	"CA": "Canada",
+	"IT": "Italy",
+	"ES": "Spain",
+	"RO": "Romania",
+	"BG": "Bulgaria",
+	"MD": "Moldova",
+	"NO": "Norway",
+	"DK": "Denmark",
+	"IE": "Ireland",
+	"HK": "Hong Kong",
+	"KR": "South Korea",
+	"BR": "Brazil",
+	"AU": "Australia",
+	"AE": "UAE",
+	"IL": "Israel",
+	"IN": "India",
+	"HU": "Hungary",
+	"SK": "Slovakia",
+	"RS": "Serbia",
+	"CY": "Cyprus",
+	"PT": "Portugal",
+	"BE": "Belgium",
+	"LU": "Luxembourg",
+}
+
+func countryCodeToName(cc string) string {
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	if n, ok := isoCountryNames[cc]; ok {
+		return n
+	}
+	return ""
+}
+
+func inferCountryFromName(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	// Keyword matches first (unambiguous country/city names)
+	keywordMap := []struct {
+		kw string
+		cc string
+	}{
+		{"frankfurt", "DE"}, {"germany", "DE"},
+		{"finland", "FI"}, {"helsinki", "FI"},
+		{"poland", "PL"}, {"warsaw", "PL"},
+		{"sweden", "SE"}, {"stockholm", "SE"},
+		{"turkey", "TR"}, {"istanbul", "TR"},
+		{"estonia", "EE"}, {"tallinn", "EE"},
+		{"netherlands", "NL"}, {"amsterdam", "NL"},
+		{"russia", "RU"}, {"moscow", "RU"}, {"mscow", "RU"}, {"piter", "RU"}, {"spb", "RU"},
+		{"usa", "US"}, {"united states", "US"},
+		{"france", "FR"}, {"paris", "FR"},
+		{"latvia", "LV"}, {"riga", "LV"},
+		{"lithuania", "LT"}, {"vilnius", "LT"},
+		{"singapore", "SG"}, {"japan", "JP"}, {"tokyo", "JP"},
+		{"kazakhstan", "KZ"}, {"almaty", "KZ"},
+		{"austria", "AT"}, {"vienna", "AT"},
+		{"switzerland", "CH"}, {"zurich", "CH"},
+		{"czech", "CZ"}, {"prague", "CZ"},
+		{"uk ", "GB"}, {"london", "GB"},
+	}
+	for _, entry := range keywordMap {
+		if strings.Contains(lower, entry.kw) {
+			return entry.cc
+		}
+	}
+	// Short prefix matches (e.g. RU-5, GE-4, NE-1, PO-1, DE-2, NL-3, FI-1)
+	upper := strings.ToUpper(s)
+	prefixMap := map[string]string{
+		"RU-": "RU", "RU_": "RU",
+		"GE-": "DE", "DE-": "DE", "DE_": "DE",
+		"NE-": "NL", "NL-": "NL", "NL_": "NL",
+		"PO-": "PL", "PL-": "PL", "PL_": "PL",
+		"FI-": "FI", "SE-": "SE", "SW-": "SE",
+		"TR-": "TR", "US-": "US", "EE-": "EE", "ES-": "ES",
+		"FR-": "FR", "GB-": "GB", "UK-": "GB", "KZ-": "KZ",
+		"SG-": "SG", "JP-": "JP", "AT-": "AT", "CH-": "CH",
+		"CZ-": "CZ", "LV-": "LV", "LT-": "LT", "WL-": "RU",
+	}
+	for pref, cc := range prefixMap {
+		if strings.HasPrefix(upper, pref) {
+			return cc
+		}
+	}
+	return ""
+}
+
+type geoIPResult struct {
+	CountryCode string
+	CountryName string
+	City        string
+	ISP         string
+	ASN         int
+	ExpiresAt   time.Time
+}
+
+var (
+	geoIPMu    sync.RWMutex
+	geoIPCache = map[string]geoIPResult{}
+	geoHTTP    = &http.Client{Timeout: 2500 * time.Millisecond}
+)
+
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsUnspecified()
+}
+
+func resolvePublicIP(ctx context.Context, ipOrHost string) string {
+	s := strings.TrimSpace(ipOrHost)
+	if s == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.Trim(s, "[]")
+	if ip := net.ParseIP(s); ip != nil {
+		if isPublicIP(ip) {
+			return ip.String()
+		}
+		return ""
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(dCtx, s)
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); isPublicIP(ip) {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func getCachedGeoIP(key string) (geoIPResult, bool) {
+	if key == "" {
+		return geoIPResult{}, false
+	}
+	geoIPMu.RLock()
+	res, ok := geoIPCache[key]
+	geoIPMu.RUnlock()
+	if ok && time.Now().Before(res.ExpiresAt) {
+		return res, true
+	}
+	return geoIPResult{}, false
+}
+
+func lookupGeoIP(ctx context.Context, ipOrHost string) (geoIPResult, bool) {
+	key := strings.TrimSpace(ipOrHost)
+	if key == "" {
+		return geoIPResult{}, false
+	}
+	if cached, ok := getCachedGeoIP(key); ok {
+		return cached, cached.CountryCode != ""
+	}
+	ipStr := resolvePublicIP(ctx, key)
+	if ipStr == "" {
+		return geoIPResult{}, false
+	}
+	if cached, ok := getCachedGeoIP(ipStr); ok {
+		geoIPMu.Lock()
+		geoIPCache[key] = cached
+		geoIPMu.Unlock()
+		return cached, cached.CountryCode != ""
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://ipwho.is/"+ipStr, nil)
+	if err != nil {
+		return geoIPResult{}, false
+	}
+	req.Header.Set("User-Agent", "Axottle/2.0")
+	resp, err := geoHTTP.Do(req)
+	if err != nil {
+		return geoIPResult{}, false
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return geoIPResult{}, false
+	}
+	var parsed struct {
+		Success     bool   `json:"success"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		City        string `json:"city"`
+		Connection  struct {
+			ASN int    `json:"asn"`
+			Org string `json:"org"`
+			ISP string `json:"isp"`
+		} `json:"connection"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || !parsed.Success || len(parsed.CountryCode) != 2 {
+		return geoIPResult{}, false
+	}
+	isp := parsed.Connection.ISP
+	if isp == "" {
+		isp = parsed.Connection.Org
+	}
+	res := geoIPResult{
+		CountryCode: strings.ToUpper(parsed.CountryCode),
+		CountryName: parsed.Country,
+		City:        parsed.City,
+		ISP:         isp,
+		ASN:         parsed.Connection.ASN,
+		ExpiresAt:   time.Now().Add(24 * time.Hour),
+	}
+	geoIPMu.Lock()
+	geoIPCache[ipStr] = res
+	geoIPCache[key] = res
+	geoIPMu.Unlock()
+	return res, true
+}
+
+func (a *APIPlane) backfillNodeGeoAsync(nodeID, ipOrHost, name string) {
+	if a == nil || a.db == nil || nodeID == "" || ipOrHost == "" {
+		return
+	}
+	if _, seen := getCachedGeoIP(ipOrHost); seen {
+		return
+	}
+	// Mark in-progress with short TTL so concurrent GET /nodes don't stampede
+	geoIPMu.Lock()
+	geoIPCache[ipOrHost] = geoIPResult{ExpiresAt: time.Now().Add(5 * time.Minute)}
+	geoIPMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		geo, ok := lookupGeoIP(ctx, ipOrHost)
+		if !ok || geo.CountryCode == "" {
+			return
+		}
+		flag := countryCodeToFlag(geo.CountryCode)
+		locPatch := map[string]any{
+			"country":      geo.CountryCode,
+			"country_code": geo.CountryCode,
+			"country_name": geo.CountryName,
+			"country_flag": flag,
+		}
+		if geo.City != "" {
+			locPatch["city"] = geo.City
+		}
+		if geo.ASN > 0 {
+			locPatch["asn"] = fmt.Sprintf("AS%d", geo.ASN)
+		}
+		patchBytes, _ := json.Marshal(locPatch)
+		_, _ = a.db.ExecContext(ctx, `
+			UPDATE nodes
+			SET country_code = CASE WHEN coalesce(country_code,'') = '' THEN $2 ELSE country_code END,
+			    country_name = CASE WHEN coalesce(country_name,'') = '' THEN $3 ELSE country_name END,
+			    city = CASE WHEN coalesce(city,'') = '' THEN $4 ELSE city END,
+			    location_json = COALESCE(location_json, '{}'::jsonb) || $5::jsonb,
+			    updated_at = now()
+			WHERE id = $1`, nodeID, geo.CountryCode, geo.CountryName, geo.City, string(patchBytes))
+	}()
+}
+
+// computeNodeScore returns a health/readiness score object for active/managed
+// nodes so the UI renders the score badge and keeps connected nodes at the top
+// under the default "Худшие сверху" (sortWorstFirst) ordering. Unmanaged
+// imported nodes without an agent return nil so they stay below connected nodes.
+func computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt string, hasFlow bool, cpu, mem, disk float64) map[string]any {
+	managed := status == "active" || agStatus == "online" || agStatus == "offline" || hasFlow
+	if !managed {
+		return nil
+	}
+	sc := 100
+	coverage := "full"
+	if agStatus == "offline" {
+		sc -= 50
+		coverage = "partial"
+	} else if agStatus != "online" {
+		sc -= 30
+		coverage = "partial"
+	}
+	if rwStatus == "disconnected" {
+		sc -= 35
+	} else if rwStatus == "disabled" {
+		sc -= 25
+	}
+	if healthSt == "critical" || healthSt == "down" {
+		sc -= 30
+	} else if healthSt == "degraded" || healthSt == "warning" {
+		sc -= 15
+	}
+	if cpu >= 90 || mem >= 90 || disk >= 95 {
+		sc -= 15
+	} else if cpu >= 75 || mem >= 80 || disk >= 85 {
+		sc -= 5
+	}
+	if sc < 0 {
+		sc = 0
+	}
+	grade := "A"
+	switch {
+	case sc >= 90:
+		grade = "A"
+	case sc >= 75:
+		grade = "B"
+	case sc >= 55:
+		grade = "C"
+	default:
+		grade = "D"
+	}
+	return map[string]any{
+		"score":    sc,
+		"grade":    grade,
+		"coverage": coverage,
+	}
+}
+
+var (
+	rwSnapSyncMu   sync.Mutex
+	rwSnapLastSync = map[string]time.Time{}
+)
+
+// syncRemnawaveNodesSnapshot fetches live /api/nodes from Remnawave and updates
+// remnawave_nodes_snapshot + node_current_status.remnawave_status so RW status
+// and country codes on /new/nodes stay live.
+func (a *APIPlane) syncRemnawaveNodesSnapshot(ctx context.Context, projectID string, force bool) int {
+	if a == nil || a.db == nil {
+		return 0
+	}
+	rwSnapSyncMu.Lock()
+	last := rwSnapLastSync[projectID]
+	if !force && time.Since(last) < 45*time.Second {
+		rwSnapSyncMu.Unlock()
+		return 0
+	}
+	rwSnapLastSync[projectID] = time.Now()
+	rwSnapSyncMu.Unlock()
+
+	connID, apiURL, token, err := a.resolveRemnawaveConn(ctx, projectID, "")
+	if err != nil || apiURL == "" || token == "" {
+		return 0
+	}
+	doc, code, err := fetchRemnawaveJSON(ctx, apiURL, token, "/api/nodes")
+	if err != nil || code != http.StatusOK {
+		return 0
+	}
+	rawList, ok := doc["response"].([]any)
+	if !ok {
+		return 0
+	}
+	updated := 0
+	for _, item := range rawList {
+		m, _ := item.(map[string]any)
+		if m == nil {
+			continue
+		}
+		rwUUID := strings.TrimSpace(strField(m, "uuid"))
+		name := strings.TrimSpace(strField(m, "name"))
+		if rwUUID == "" {
+			continue
+		}
+		isConn, _ := m["isConnected"].(bool)
+		isDis, _ := m["isDisabled"].(bool)
+		rwStatus := "disconnected"
+		if isDis {
+			rwStatus = "disabled"
+		} else if isConn {
+			rwStatus = "connected"
+		}
+		rawBytes, _ := json.Marshal(m)
+		res, err := a.db.ExecContext(ctx, `
+			UPDATE remnawave_nodes_snapshot
+			SET name = $3, status = $4, raw_json = $5::jsonb, updated_at = now()
+			WHERE connection_id = $1 AND remnawave_node_id = $2`,
+			connID, rwUUID, name, rwStatus, string(rawBytes))
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 0 {
+				_, _ = a.db.ExecContext(ctx, `
+					INSERT INTO remnawave_nodes_snapshot (id, connection_id, remnawave_node_id, name, status, raw_json, updated_at)
+					VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())`,
+					randomHex(16), connID, rwUUID, name, rwStatus, string(rawBytes))
+			}
+			updated++
+		}
+		_, _ = a.db.ExecContext(ctx, `
+			UPDATE node_current_status ncs
+			SET remnawave_status = $2, updated_at = now()
+			FROM nodes n
+			WHERE n.id = ncs.node_id AND n.remnawave_node_id = $1`, rwUUID, rwStatus)
+		if cc := strings.ToUpper(strings.TrimSpace(strField(m, "countryCode"))); len(cc) == 2 {
+			_, _ = a.db.ExecContext(ctx, `
+				UPDATE nodes
+				SET country_code = $2, country_name = CASE WHEN coalesce(country_name,'') = '' THEN $3 ELSE country_name END
+				WHERE remnawave_node_id = $1 AND coalesce(country_code,'') = ''`,
+				rwUUID, cc, countryCodeToName(cc))
+		}
+	}
+	return updated
+}

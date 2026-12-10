@@ -276,3 +276,53 @@ func TestParseSinceDuration(t *testing.T) {
 		t.Fatalf("invalid should fallback to default, got %v", d)
 	}
 }
+
+func TestNodeProviderCountryAndScoreEnrichment(t *testing.T) {
+	// 1. All 5 requested providers must be recognized and present in customHostingProviders
+	for _, tc := range []struct {
+		name     string
+		wantID   string
+		wantName string
+	}{
+		{"Germany-ge5 [QWINS]", "qwins-hoster", "QWINS hoster"},
+		{"Frankfurt-ageda1 [DHOST]", "dhost-su", "dhost.su"},
+		{"Moscow [REG.RU]", "reg-ru", "REG.RU / Рег.ру"},
+		{"Germany-ge4 [SERV.HOST]", "serv-host", "Serv.Host"},
+		{"Finland-fi1 [AEZA]", "aeza", "Aeza"},
+	} {
+		id, disp, logo := inferProviderFromName(tc.name)
+		if id != tc.wantID || disp != tc.wantName || logo == "" {
+			t.Fatalf("inferProviderFromName(%q) = (%q, %q, %q), want (%q, %q, non-empty)", tc.name, id, disp, logo, tc.wantID, tc.wantName)
+		}
+	}
+
+	// 2. Country + flag auto-inference
+	for _, tc := range []struct {
+		name     string
+		wantCC   string
+		wantFlag string
+	}{
+		{"RU-5", "RU", "🇷🇺"},
+		{"GE-4", "DE", "🇩🇪"},
+		{"NE-1", "NL", "🇳🇱"},
+		{"PO-1", "PL", "🇵🇱"},
+		{"Finland-fi1 [AEZA]", "FI", "🇫🇮"},
+		{"Sweden-sw2 [QWINS]", "SE", "🇸🇪"},
+		{"Turkey1 [SERV.HOST]", "TR", "🇹🇷"},
+	} {
+		cc := inferCountryFromName(tc.name)
+		if cc != tc.wantCC || countryCodeToFlag(cc) != tc.wantFlag || countryCodeToName(cc) == "" {
+			t.Fatalf("country inference for %q => cc=%q flag=%q name=%q", tc.name, cc, countryCodeToFlag(cc), countryCodeToName(cc))
+		}
+	}
+
+	// 3. Connected/managed nodes receive score object (sorted to top); passive imported nodes get nil
+	scOnline := computeNodeScore("active", "online", "connected", "healthy", "active", true, 12, 40, 25)
+	if scOnline == nil || scOnline["score"] != 100 || scOnline["grade"] != "A" {
+		t.Fatalf("expected score 100/A for healthy connected node, got %#v", scOnline)
+	}
+	scImported := computeNodeScore("imported", "not_installed", "connected", "unknown", "active", false, 0, 0, 0)
+	if scImported != nil {
+		t.Fatalf("expected nil score for unmanaged imported node so connected nodes float above it, got %#v", scImported)
+	}
+}

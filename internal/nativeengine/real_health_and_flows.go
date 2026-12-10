@@ -1033,6 +1033,8 @@ func (a *APIPlane) handleRemnawaveSync(w http.ResponseWriter, r *http.Request, c
 	delete(rwCache, "squads:"+cid)
 	rwCacheMu.Unlock()
 
+	a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
+
 	_, _ = a.db.ExecContext(r.Context(), `
 		UPDATE remnawave_connections SET status = 'connected', last_sync_at = now(), last_test_at = now() WHERE id = $1`, cid)
 	a.recordAudit(r.Context(), op, "remnawave.sync", "remnawave_connection", cid, cid, "Синхронизация с Remnawave", true)
