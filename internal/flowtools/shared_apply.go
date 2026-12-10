@@ -390,6 +390,20 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		http:  &http.Client{Timeout: 20 * time.Second},
 	}
 
+	// Load existing Remnawave squads once (for Host EXCLUDE list AND transit service squad).
+	squadRefs, err := rw.listSquadRefs(ctx)
+	if err != nil {
+		return true, fmt.Errorf("remnawave list squads: %w", err)
+	}
+	allSquads := make([]string, 0, len(squadRefs))
+	transitSquadUUID := ""
+	for _, sq := range squadRefs {
+		allSquads = append(allSquads, sq.UUID)
+		if sq.Name == "axottle-transit" || (transitSquadUUID == "" && strings.HasPrefix(sq.Name, "axottle-cu-") && strings.HasSuffix(sq.Name, "-transit")) {
+			transitSquadUUID = sq.UUID
+		}
+	}
+
 	// Load all currently active transit inbounds in this project so we preserve existing keys/UUIDs.
 	activeTransit, _ := loadAllActiveTransitInbounds(ctx, s.Database, project)
 	if activeTransit == nil {
@@ -402,10 +416,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	}
 
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
-	//    with real external listeners (never orphaned on ::1) and preserved live credentials.
+	//    with real external listeners (never orphaned on ::1), preserved live credentials, and
+	//    all exit inbound UUIDs attached to the transit service squad so Remnawave populates clients.
 	var pushedExits []pushedExitRow
 	if transitProfile != nil && len(transitProfile.NodeIDs) > 0 {
-		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID)
+		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID)
 		if err != nil {
 			return true, fmt.Errorf("configure exit nodes: %w", err)
 		}
@@ -424,12 +439,6 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	// 1b. Ensure UFW on every referenced transit node allows traffic from every entry node.
 	if err := s.ensureSharedTransitUFW(r, read, entryProfile, entryOutbounds, nodesByID); err != nil {
 		return true, err
-	}
-
-	// Load existing Remnawave squads once (for Host EXCLUDE squad list).
-	allSquads, err := rw.listSquads(ctx)
-	if err != nil {
-		return true, fmt.Errorf("remnawave list squads: %w", err)
 	}
 
 	// Load any previously deployed entry privateKey/shortId/host for idempotent re-apply.
@@ -2035,25 +2044,35 @@ func (c *remnawaveClient) patchNodeProfile(ctx context.Context, nodeUUID, profil
 	}, nil)
 }
 
-func (c *remnawaveClient) listSquads(ctx context.Context) ([]string, error) {
+type remnaSquadRef struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+}
+
+func (c *remnawaveClient) listSquadRefs(ctx context.Context) ([]remnaSquadRef, error) {
 	var res struct {
-		InternalSquads []struct {
-			UUID string `json:"uuid"`
-		} `json:"internalSquads"`
+		InternalSquads []remnaSquadRef `json:"internalSquads"`
 	}
 	if err := c.call(ctx, http.MethodGet, "/internal-squads", nil, &res); err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(res.InternalSquads))
+	out := make([]remnaSquadRef, 0, len(res.InternalSquads))
 	for _, s := range res.InternalSquads {
 		if s.UUID != "" {
-			out = append(out, s.UUID)
+			out = append(out, s)
 		}
 	}
 	return out, nil
 }
 
 func (c *remnawaveClient) addInboundToSquad(ctx context.Context, squadUUID, inboundUUID string) error {
+	return c.addInboundsToSquad(ctx, squadUUID, []string{inboundUUID})
+}
+
+func (c *remnawaveClient) addInboundsToSquad(ctx context.Context, squadUUID string, addIDs []string) error {
+	if squadUUID == "" || len(addIDs) == 0 {
+		return nil
+	}
 	var sq struct {
 		UUID     string            `json:"uuid"`
 		Inbounds []remnaInboundRef `json:"inbounds"`
@@ -2061,16 +2080,22 @@ func (c *remnawaveClient) addInboundToSquad(ctx context.Context, squadUUID, inbo
 	if err := c.call(ctx, http.MethodGet, "/internal-squads/"+url.PathEscape(squadUUID), nil, &sq); err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(sq.Inbounds)+1)
+	ids := make([]string, 0, len(sq.Inbounds)+len(addIDs))
 	for _, in := range sq.Inbounds {
 		if in.UUID != "" && !slices.Contains(ids, in.UUID) {
 			ids = append(ids, in.UUID)
 		}
 	}
-	if slices.Contains(ids, inboundUUID) {
+	changed := false
+	for _, aid := range addIDs {
+		if aid != "" && !slices.Contains(ids, aid) {
+			ids = append(ids, aid)
+			changed = true
+		}
+	}
+	if !changed {
 		return nil
 	}
-	ids = append(ids, inboundUUID)
 	return c.call(ctx, http.MethodPatch, "/internal-squads", map[string]any{"uuid": squadUUID, "inbounds": ids}, nil)
 }
 
@@ -2506,9 +2531,10 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	return out, nil
 }
 
-func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID string) (map[string][]activeTransitInbound, []pushedExitRow, error) {
+func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string) (map[string][]activeTransitInbound, []pushedExitRow, error) {
 	liveByNode := map[string][]activeTransitInbound{}
 	var rows []pushedExitRow
+	var allExitInboundUUIDs []string
 
 	for _, nodeID := range transitProfile.NodeIDs {
 		nm, ok := nodes[nodeID]
@@ -2558,6 +2584,11 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 		if err := rw.patchNodeProfile(ctx, nm.RemnawaveNodeID, profResp.UUID, activeIDs); err != nil {
 			return nil, nil, fmt.Errorf("remnawave bind exit node %s: %w", nm.Name, err)
 		}
+		for _, id := range activeIDs {
+			if !slices.Contains(allExitInboundUUIDs, id) {
+				allExitInboundUUIDs = append(allExitInboundUUIDs, id)
+			}
+		}
 
 		liveByNode[nodeID] = activeList
 		fragBytes, _ := json.Marshal(exitCfg)
@@ -2570,6 +2601,14 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 			InboundTags:  inTags,
 			OutboundTags: outTags,
 		})
+	}
+	// Attach every exit inbound UUID to the Remnawave transit service squad so
+	// Remnawave populates settings.clients with the transit service VLESS UUID
+	// on every exit node (otherwise Remnawave wipes clients to []!).
+	if transitSquadUUID != "" && len(allExitInboundUUIDs) > 0 {
+		if err := rw.addInboundsToSquad(ctx, transitSquadUUID, allExitInboundUUIDs); err != nil {
+			return nil, nil, fmt.Errorf("remnawave attach exit inbounds to transit squad: %w", err)
+		}
 	}
 	return liveByNode, rows, nil
 }
