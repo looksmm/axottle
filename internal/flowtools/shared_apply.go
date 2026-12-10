@@ -553,9 +553,12 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	var pushed []pushedEntry
 
 	// Compute deterministic vlessRouteId (61000..64999) for this Flow so unlimited Flows
-	// share ONE clean 0.0.0.0:<port> entry inbound per port on each entry node (exact RU-5 model).
+	// share ONE clean 0.0.0.0:<port> entry inbound per port on each entry node (exact RU-5 model),
+	// PLUS deterministic per-exit vlessRouteIds (50000..59998) so client injectHosts cascades
+	// through RU relays can address every EU & AI exit explicitly (just like manual RU cascades).
 	routeID := flowVlessRouteID(flow)
 	routeIDStr := fmt.Sprintf("%d", routeID)
+	exitRouteByTag := buildExitRouteMap(flow, entryOutbounds)
 
 	for _, entryNodeID := range entryProfile.NodeIDs {
 		nm, ok := nodesByID[entryNodeID]
@@ -581,8 +584,10 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		}
 		ensureEntryInboundCredentials(rawInbound, prevEntryKeys[entryNodeID])
 
-		// Filter rules/balancers/outbounds for this entry inbound and stamp vlessRoute.
+		// Filter rules/balancers/outbounds for this entry inbound, add per-exit 1-to-1
+		// vlessRoute rules (50000..59998) for RU-cascade injectHosts, and stamp Flow vlessRoute.
 		nodeRules := filterRulesForInbound(entryRules, tag)
+		nodeRules = appendPerExitVlessRouteRules(nodeRules, tag, entryOutbounds, exitRouteByTag)
 		nodeFragment := map[string]any{
 			"log": map[string]any{"loglevel": "warning", "dnsLog": false},
 			"dns": map[string]any{
@@ -777,8 +782,8 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			VlessRouteID: routeID,
 		})
 	}
-	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays, clientTransport)
-	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, allSquads, topo)
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays, clientTransport, exitRouteByTag)
+	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, allSquads, topo, clientTransport)
 	if err != nil {
 		return true, fmt.Errorf("configure client delivery (%s): %w", configMode, err)
 	}
@@ -1142,6 +1147,65 @@ func flowVlessRouteID(flowID string) int {
 	return 61000 + n
 }
 
+func buildExitRouteMap(flowID string, outbounds []any) map[string]int {
+	tags := make([]string, 0, len(outbounds))
+	for _, item := range outbounds {
+		om, _ := item.(map[string]any)
+		if om == nil || stringVal(om["protocol"]) != "vless" {
+			continue
+		}
+		if t := stringVal(om["tag"]); t != "" {
+			tags = append(tags, t)
+		}
+	}
+	slices.Sort(tags)
+	used := map[int]bool{}
+	out := make(map[string]int, len(tags))
+	for _, t := range tags {
+		h := sha256.Sum256([]byte("axottle-exit-vless-route:" + flowID + ":" + t))
+		cand := 50000 + ((int(h[0])<<8 | int(h[1])) % 9999)
+		for used[cand] {
+			cand++
+			if cand >= 59999 {
+				cand = 50000
+			}
+		}
+		used[cand] = true
+		out[t] = cand
+	}
+	return out
+}
+
+func appendPerExitVlessRouteRules(rules []any, inboundTag string, outbounds []any, exitRoutes map[string]int) []any {
+	if len(exitRoutes) == 0 {
+		return rules
+	}
+	tags := make([]string, 0, len(exitRoutes))
+	for _, item := range outbounds {
+		om, _ := item.(map[string]any)
+		if om == nil || stringVal(om["protocol"]) != "vless" {
+			continue
+		}
+		t := stringVal(om["tag"])
+		if exitRoutes[t] > 0 {
+			tags = append(tags, t)
+		}
+	}
+	slices.Sort(tags)
+	out := make([]any, 0, len(rules)+len(tags))
+	for _, t := range tags {
+		out = append(out, map[string]any{
+			"type":        "field",
+			"inboundTag":  []any{inboundTag},
+			"vlessRoute":  fmt.Sprintf("%d", exitRoutes[t]),
+			"network":     "tcp,udp",
+			"outboundTag": t,
+		})
+	}
+	out = append(out, rules...)
+	return out
+}
+
 // mergeSharedEntryConfig builds or updates a RU-5-style combined entry profile
 // on a physical entry node. Multiple Flows sharing the same port (e.g. 443)
 // share ONE single clean 0.0.0.0:<port> inbound and are separated natively via
@@ -1286,6 +1350,18 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		routing["domainStrategy"] = "IPIfNonMatch"
 	}
 
+	ownRouteSet := map[string]bool{}
+	if vlessRoute != "" {
+		ownRouteSet[vlessRoute] = true
+	}
+	for _, r := range sliceAny(fragRouting["rules"]) {
+		if rm, ok := r.(map[string]any); ok {
+			if vr := stringVal(rm["vlessRoute"]); vr != "" {
+				ownRouteSet[vr] = true
+			}
+		}
+	}
+
 	oldRules, _ := routing["rules"].([]any)
 	var keptOtherRules []map[string]any
 	var legacyFallback map[string]any
@@ -1302,11 +1378,14 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		if isSafetyBlockRule(rm) {
 			continue
 		}
-		// Drop previous rules of THIS Flow (by vlessRoute OR by balancerTag OR by newEntryTag).
-		if vlessRoute != "" && stringVal(rm["vlessRoute"]) == vlessRoute {
+		// Drop previous rules of THIS Flow (by vlessRoute OR by balancerTag OR by per-exit outboundTag OR by newEntryTag).
+		if vr := stringVal(rm["vlessRoute"]); vr != "" && ownRouteSet[vr] {
 			continue
 		}
 		if newBalTags[stringVal(rm["balancerTag"])] {
+			continue
+		}
+		if ot := stringVal(rm["outboundTag"]); ot != "" && newOutTags[ot] && ot != "DIRECT" && ot != "BLOCK" && ot != "AXOTTLE_FAIL_CLOSED" {
 			continue
 		}
 		if len(inTags) > 0 && slices.Contains(inTags, newEntryTag) && (activeTag != newEntryTag || stringVal(rm["vlessRoute"]) == "") {
@@ -1340,11 +1419,14 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 			continue
 		}
 		rm["inboundTag"] = []any{activeTag}
-		if vlessRoute != "" {
+		if doms := sliceStrings(rm["domain"]); len(doms) > 0 && hasGoogleOrGeminiDomain(doms) {
+			rm["domain"] = expandGoogleGeminiDomains(doms)
+		}
+		if stringVal(rm["vlessRoute"]) == "" && vlessRoute != "" {
 			rm["vlessRoute"] = vlessRoute
 		}
 		newFlowRules = append(newFlowRules, rm)
-		if stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
+		if stringVal(rm["vlessRoute"]) == vlessRoute && stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
 			if bt := stringVal(rm["balancerTag"]); bt != "" {
 				ownDefaultBalancer = bt
 			}
@@ -3249,10 +3331,12 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 	}
 
 	// Collect routing rules & outbounds needed by all finalInbounds first so we know
-	// which transit inbounds route to WARP vs DIRECT. Strip stale *_dispatch rules
-	// first so we always re-emit them in strict priority order (specific domain rules
-	// for Psiphon/UDP-block FIRST, catch-all Cloudflare WARP rule LAST).
+	// which transit inbounds route to WARP vs DIRECT. Keep existing *_dispatch rules
+	// separately so applying another Flow that reuses an existing WARP inbound NEVER
+	// wipes out the previous Flow's *_dispatch rules, while still re-emitting them in
+	// strict priority order (UDP block -> Psiphon -> catch-all Cloudflare WARP).
 	var finalRules []map[string]any
+	var existingDispatchRules []map[string]any
 	neededWarpPrefixes := map[string]bool{}
 	for _, r := range existingRules {
 		isDispatch := false
@@ -3263,6 +3347,7 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			}
 		}
 		if isDispatch {
+			existingDispatchRules = append(existingDispatchRules, r)
 			continue
 		}
 		finalRules = append(finalRules, r)
@@ -3421,7 +3506,14 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 				}
 			}
 		} else if len(group) > 1 {
-			if directClientAccess {
+			hasClientInbound := false
+			for _, in := range group {
+				if strings.Contains(stringVal(in["tag"]), "-client-") {
+					hasClientInbound = true
+					break
+				}
+			}
+			if directClientAccess || hasClientInbound {
 				// Deterministic chain order:
 				// 0: transit direct (:: extPort) -> 1: transit warp (127.0.0.1:10000+port) ->
 				// 2: client-transport direct -> 3: client-transport warp -> nm.Domain:443 self-steal!
@@ -3475,48 +3567,18 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 					group[0]["listen"] = nm.IP
 					clearV6Only(group[0])
 					innerListen := normalizeListen(stringVal(group[1]["listen"]))
-					setRealityTarget(group[0], net.JoinHostPort(innerListen, fmt.Sprintf("%d", intVal(group[0]["port"]))))
+					innerPort := intVal(group[1]["port"])
+					if innerPort <= 0 {
+						innerPort = extPort
+					}
+					setRealityTarget(group[0], net.JoinHostPort(innerListen, fmt.Sprintf("%d", innerPort)))
 				}
 			}
 		}
-	}
-	// Include WARP dispatch rules for any referenced warp prefix in STRICT priority order:
-	// 1) domain-scoped UDP block (disables QUIC so Google/Gemini uses TCP -> Psiphon),
-	// 2) domain-scoped TCP -> Psiphon (expanded with full Gemini/AI domain set),
-	// 3) catch-all _dispatch -> Cloudflare WARP (_cf) LAST!
-	var dispatchRules []map[string]any
-	for _, r := range planRules {
-		for _, it := range sliceStrings(r["inboundTag"]) {
-			if strings.HasSuffix(it, "_dispatch") && neededWarpPrefixes[strings.TrimSuffix(it, "_dispatch")] {
-				rc := cloneMap(r)
-				if doms := sliceStrings(rc["domain"]); len(doms) > 0 {
-					rc["domain"] = expandGoogleGeminiDomains(doms)
-				}
-				if !containsRuleJSON(dispatchRules, rc) {
-					dispatchRules = append(dispatchRules, rc)
-				}
-				break
-			}
-		}
-	}
-	dispatchRank := func(r map[string]any) int {
-		hasFilter := len(sliceStrings(r["domain"])) > 0 || len(sliceStrings(r["ip"])) > 0
-		if !hasFilter {
-			return 2 // Catch-all (_cf) MUST be last among _dispatch rules!
-		}
-		if stringVal(r["network"]) == "udp" {
-			return 0 // UDP block before TCP psiphon
-		}
-		return 1
-	}
-	slices.SortStableFunc(dispatchRules, func(a, b map[string]any) int {
-		return dispatchRank(a) - dispatchRank(b)
-	})
-	if len(dispatchRules) > 0 {
-		finalRules = append(dispatchRules, finalRules...)
 	}
 
-	// Build minimal clean outbounds: DIRECT + any referenced warp-* outbounds.
+	// Build minimal clean outbounds first so dispatch rule self-healing can inspect
+	// all available warp-*_psiphon / warp-*_udp_block / warp-*_cf outbounds.
 	outByTag := map[string]map[string]any{}
 	var finalOutbounds []map[string]any
 	addOut := func(om map[string]any) {
@@ -3548,6 +3610,104 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		if strings.HasPrefix(tag, "warp-") && neededWarpPrefixes[warpPrefix(tag)] {
 			addOut(om)
 		}
+	}
+
+	// Include WARP dispatch rules for EVERY referenced warp prefix in STRICT priority order:
+	// 1) domain-scoped UDP block (disables QUIC so Google/Gemini uses TCP -> Psiphon),
+	// 2) domain-scoped TCP -> Psiphon (expanded with full Gemini/AI domain set),
+	// 3) catch-all _dispatch -> Cloudflare WARP (_cf) LAST!
+	// Merge from planRules first, then preserve existingDispatchRules for prefixes reused
+	// from another Flow, and finally self-heal any missing prefix directly from outByTag.
+	var dispatchRules []map[string]any
+	coveredDispatchPrefix := map[string]bool{}
+	collectDispatch := func(source []map[string]any, onlyUncovered bool) {
+		for _, r := range source {
+			for _, it := range sliceStrings(r["inboundTag"]) {
+				if !strings.HasSuffix(it, "_dispatch") {
+					continue
+				}
+				pref := strings.TrimSuffix(it, "_dispatch")
+				if !neededWarpPrefixes[pref] {
+					continue
+				}
+				if onlyUncovered && coveredDispatchPrefix[pref] {
+					break
+				}
+				rc := cloneMap(r)
+				if doms := sliceStrings(rc["domain"]); len(doms) > 0 {
+					rc["domain"] = expandGoogleGeminiDomains(doms)
+				}
+				if !containsRuleJSON(dispatchRules, rc) {
+					dispatchRules = append(dispatchRules, rc)
+				}
+				break
+			}
+		}
+		for _, r := range dispatchRules {
+			for _, it := range sliceStrings(r["inboundTag"]) {
+				if strings.HasSuffix(it, "_dispatch") {
+					coveredDispatchPrefix[strings.TrimSuffix(it, "_dispatch")] = true
+				}
+			}
+		}
+	}
+	collectDispatch(planRules, false)
+	collectDispatch(existingDispatchRules, true)
+
+	// Self-heal any needed warp prefix that still has zero _dispatch rules (e.g. if an
+	// earlier apply stripped them when a second Flow reused this exit node's WARP inbound).
+	neededList := make([]string, 0, len(neededWarpPrefixes))
+	for pref := range neededWarpPrefixes {
+		neededList = append(neededList, pref)
+	}
+	slices.Sort(neededList)
+	for _, pref := range neededList {
+		if coveredDispatchPrefix[pref] {
+			continue
+		}
+		dispTag := pref + "_dispatch"
+		if outByTag[pref+"_psiphon"] != nil {
+			expanded := expandGoogleGeminiDomains(nil)
+			if outByTag[pref+"_udp_block"] != nil {
+				dispatchRules = append(dispatchRules, map[string]any{
+					"type":        "field",
+					"inboundTag":  []any{dispTag},
+					"domain":      expanded,
+					"network":     "udp",
+					"outboundTag": pref + "_udp_block",
+				})
+			}
+			dispatchRules = append(dispatchRules, map[string]any{
+				"type":        "field",
+				"inboundTag":  []any{dispTag},
+				"domain":      expanded,
+				"network":     "tcp",
+				"outboundTag": pref + "_psiphon",
+			})
+		}
+		if outByTag[pref+"_cf"] != nil {
+			dispatchRules = append(dispatchRules, map[string]any{
+				"type":        "field",
+				"inboundTag":  []any{dispTag},
+				"outboundTag": pref + "_cf",
+			})
+		}
+	}
+	dispatchRank := func(r map[string]any) int {
+		hasFilter := len(sliceStrings(r["domain"])) > 0 || len(sliceStrings(r["ip"])) > 0
+		if !hasFilter {
+			return 2 // Catch-all (_cf) MUST be last among _dispatch rules!
+		}
+		if stringVal(r["network"]) == "udp" {
+			return 0 // UDP block before TCP psiphon
+		}
+		return 1
+	}
+	slices.SortStableFunc(dispatchRules, func(a, b map[string]any) int {
+		return dispatchRank(a) - dispatchRank(b)
+	})
+	if len(dispatchRules) > 0 {
+		finalRules = append(dispatchRules, finalRules...)
 	}
 
 	// Convert slices and extract live activeTransitInbound list.
@@ -3741,8 +3901,19 @@ func warpPrefix(tag string) string {
 	return tag
 }
 
+func hasGoogleOrGeminiDomain(domains []string) bool {
+	for _, d := range domains {
+		low := strings.ToLower(d)
+		if strings.Contains(low, "gemini") || strings.Contains(low, "google") {
+			return true
+		}
+	}
+	return false
+}
+
 func expandGoogleGeminiDomains(existing []string) []any {
 	extra := []string{
+		"geosite:google-gemini",
 		"domain:google.com",
 		"domain:gstatic.com",
 		"domain:googleapis.com",
@@ -3754,7 +3925,16 @@ func expandGoogleGeminiDomains(existing []string) []any {
 		"domain:gemini.google.com",
 		"domain:aistudio.google.com",
 		"domain:notebooklm.google.com",
-		"geosite:google-gemini",
+		"domain:gemini.gstatic.com",
+		"domain:generativelanguage.googleapis.com",
+		"full:geminiweb-pa.clients.google.com",
+		"full:geminiweb-pa.clients6.google.com",
+		"full:appsgenaiserver-pa.clients.google.com",
+		"full:appsgenaiserver-pa.clients6.google.com",
+		"full:appsgenaiserver-pa.googleapis.com",
+		"full:alkalimakersuite-pa.clients6.google.com",
+		"full:proactivebackend-pa.googleapis.com",
+		"full:waa-pa.clients6.google.com",
 		"domain:elevenlabs.io",
 	}
 	seen := map[string]bool{}

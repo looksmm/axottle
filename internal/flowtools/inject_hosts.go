@@ -11,17 +11,19 @@ import (
 )
 
 type injectExitTarget struct {
-	NodeID      string
-	NodeName    string
-	Address     string
-	Port        int
-	SNI         string
-	Path        string
-	Fingerprint string
-	ProfileUUID string
-	InboundUUID string
-	InboundTag  string
-	IsWarp      bool
+	NodeID           string
+	NodeName         string
+	Address          string
+	Port             int
+	SNI              string
+	Path             string
+	Fingerprint      string
+	ProfileUUID      string
+	InboundUUID      string
+	InboundTag       string
+	EntryOutboundTag string
+	RelayVlessRoute  int
+	IsWarp           bool
 }
 
 type injectRelayTarget struct {
@@ -124,6 +126,7 @@ func extractInjectTopology(
 	nodes map[string]nodeMeta,
 	relays []injectRelayTarget,
 	clientTransport clientTransportSpec,
+	exitRouteByTag map[string]int,
 ) injectTopology {
 	topo := injectTopology{Relays: relays}
 	if entryProfile == nil {
@@ -207,17 +210,19 @@ func extractInjectTopology(
 			fp = "chrome"
 		}
 		outToTarget[tag] = injectExitTarget{
-			NodeID:      nid,
-			NodeName:    nm.Name,
-			Address:     addr,
-			Port:        clientChoice.Port,
-			SNI:         sni,
-			Path:        clientTransport.Path,
-			Fingerprint: fp,
-			ProfileUUID: clientChoice.ProfileUUID,
-			InboundUUID: clientChoice.InboundUUID,
-			InboundTag:  clientChoice.Tag,
-			IsWarp:      clientChoice.IsWarp,
+			NodeID:           nid,
+			NodeName:         nm.Name,
+			Address:          addr,
+			Port:             clientChoice.Port,
+			SNI:              sni,
+			Path:             clientTransport.Path,
+			Fingerprint:      fp,
+			ProfileUUID:      clientChoice.ProfileUUID,
+			InboundUUID:      clientChoice.InboundUUID,
+			InboundTag:       clientChoice.Tag,
+			EntryOutboundTag: tag,
+			RelayVlessRoute:  exitRouteByTag[tag],
+			IsWarp:           clientChoice.IsWarp,
 		}
 	}
 
@@ -328,8 +333,8 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 	prefix := injectHostPrefix(flowID)
 	hasDirect := mode == ConfiguratorModeInjectHosts && len(topo.PrimaryExits) > 0
 	hasRelays := len(topo.Relays) > 0
-	hasAI := mode == ConfiguratorModeInjectHosts && len(topo.AIDomains) > 0 && (len(topo.AIExits) > 0 || hasRelays)
-	hasAIDirect := hasAI && len(topo.AIExits) > 0
+	hasAI := (mode == ConfiguratorModeInjectHosts || mode == ConfiguratorModeInjectHostsRelays) && len(topo.AIDomains) > 0 && (len(topo.AIExits) > 0 || hasRelays)
+	hasAIDirect := mode == ConfiguratorModeInjectHosts && hasAI && len(topo.AIExits) > 0
 	hasAIRelays := hasAI && hasRelays
 
 	strategy := map[string]any{"type": "leastPing"}
@@ -337,6 +342,14 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 		strategy = cloneMap(balCfg.Strategy)
 	}
 	cloneStrategy := func() map[string]any { return cloneMap(strategy) }
+	// Single-exit AI pools (e.g. 1-node WARP+Psiphon) should never use leastLoad's
+	// strict 1s RTT baseline on the client; leastPing picks the exit immediately.
+	cloneAIStrategy := func() map[string]any {
+		if len(topo.AIExits) <= 1 && stringVal(strategy["type"]) == "leastLoad" {
+			return map[string]any{"type": "leastPing"}
+		}
+		return cloneMap(strategy)
+	}
 
 	tagD := injectTagPrefix(flowID, "D")
 	tagR := injectTagPrefix(flowID, "R")
@@ -407,26 +420,23 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 				"fallbackTag": "axo-to-reserve",
 			},
 			map[string]any{
-				"tag":         "axo-reserve",
-				"selector":    []any{tagR},
-				"strategy":    cloneStrategy(),
-				"fallbackTag": "axo-block",
+				"tag":      "axo-reserve",
+				"selector": []any{tagR},
+				"strategy": cloneStrategy(),
 			},
 		)
 	} else if hasDirect {
 		balancers = append(balancers, map[string]any{
-			"tag":         "axo-primary",
-			"selector":    []any{tagD},
-			"strategy":    cloneStrategy(),
-			"fallbackTag": "axo-block",
+			"tag":      "axo-primary",
+			"selector": []any{tagD},
+			"strategy": cloneStrategy(),
 		})
 	} else {
-		// Relays-only mode (or fallback if no direct exits): primary balancer uses RU relays.
+		// Relays-only mode (or fallback if no direct exits): primary balancer uses RU cascades.
 		balancers = append(balancers, map[string]any{
-			"tag":         "axo-primary",
-			"selector":    []any{tagR},
-			"strategy":    cloneStrategy(),
-			"fallbackTag": "axo-block",
+			"tag":      "axo-primary",
+			"selector": []any{tagR},
+			"strategy": cloneStrategy(),
 		})
 	}
 
@@ -440,14 +450,13 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 			map[string]any{
 				"tag":         "axo-ai",
 				"selector":    []any{tagAID},
-				"strategy":    cloneStrategy(),
+				"strategy":    cloneAIStrategy(),
 				"fallbackTag": "axo-ai-to-reserve",
 			},
 			map[string]any{
-				"tag":         "axo-ai-reserve",
-				"selector":    []any{tagAIR},
-				"strategy":    cloneStrategy(),
-				"fallbackTag": "axo-block",
+				"tag":      "axo-ai-reserve",
+				"selector": []any{tagAIR},
+				"strategy": cloneAIStrategy(),
 			},
 		)
 		rules = append(rules, map[string]any{
@@ -457,17 +466,15 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 		})
 	} else if hasAIDirect {
 		balancers = append(balancers, map[string]any{
-			"tag":         "axo-ai",
-			"selector":    []any{tagAID},
-			"strategy":    cloneStrategy(),
-			"fallbackTag": "axo-block",
+			"tag":      "axo-ai",
+			"selector": []any{tagAID},
+			"strategy": cloneAIStrategy(),
 		})
 	} else if hasAIRelays {
 		balancers = append(balancers, map[string]any{
-			"tag":         "axo-ai",
-			"selector":    []any{tagAIR},
-			"strategy":    cloneStrategy(),
-			"fallbackTag": "axo-block",
+			"tag":      "axo-ai",
+			"selector": []any{tagAIR},
+			"strategy": cloneAIStrategy(),
 		})
 	}
 
@@ -500,40 +507,17 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 		},
 	)
 	if hasAI && len(topo.AIDomains) > 0 {
-		aiDomSet := map[string]bool{}
-		aiDomAny := make([]any, 0, len(topo.AIDomains)+12)
-		addAIDom := func(d string) {
-			if d != "" && !aiDomSet[d] {
-				aiDomSet[d] = true
-				aiDomAny = append(aiDomAny, d)
-			}
-		}
-		hasGemini := false
-		for _, d := range topo.AIDomains {
-			addAIDom(d)
-			if strings.Contains(strings.ToLower(d), "gemini") || strings.Contains(strings.ToLower(d), "google") {
-				hasGemini = true
-			}
-		}
-		if hasGemini {
-			for _, d := range []string{
-				"geosite:google-gemini",
-				"domain:gemini.google.com",
-				"domain:aistudio.google.com",
-				"domain:ai.google.dev",
-				"domain:labs.google",
-				"domain:deepmind.google",
-				"domain:notebooklm.google.com",
-				"domain:gemini.gstatic.com",
-				"full:geminiweb-pa.clients.google.com",
-				"full:geminiweb-pa.clients6.google.com",
-				"full:appsgenaiserver-pa.clients.google.com",
-				"full:appsgenaiserver-pa.clients6.google.com",
-				"full:appsgenaiserver-pa.googleapis.com",
-				"full:waa-pa.clients6.google.com",
-				"domain:generativelanguage.googleapis.com",
-			} {
-				addAIDom(d)
+		var aiDomAny []any
+		if hasGoogleOrGeminiDomain(topo.AIDomains) {
+			aiDomAny = expandGoogleGeminiDomains(topo.AIDomains)
+		} else {
+			aiDomAny = make([]any, 0, len(topo.AIDomains))
+			seen := map[string]bool{}
+			for _, d := range topo.AIDomains {
+				if d != "" && !seen[d] {
+					seen[d] = true
+					aiDomAny = append(aiDomAny, d)
+				}
 			}
 		}
 		rules = append(rules, map[string]any{
@@ -601,21 +585,28 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 	}
 
 	// Propagate Flow's balancer pingConfig (sampling, interval, timeout, httpMethod,
-	// destination, connectivity) into burstObservatory when explicitly configured
-	// or when leastLoad is selected; otherwise use fast 10s client observatory.
+	// destination) into burstObservatory when explicitly configured or when leastLoad
+	// is selected; strip direct `connectivity` probes on clients so throttled direct
+	// probes from RF never stall client burstObservatory.
 	if len(balCfg.PingConfig) > 0 || stringVal(strategy["type"]) == "leastLoad" {
 		pc := map[string]any{
 			"destination": "https://connectivitycheck.gstatic.com/generate_204",
 			"interval":    "30s",
-			"timeout":     "3s",
+			"timeout":     "5s",
 			"sampling":    3,
 			"httpMethod":  "GET",
 		}
 		for k, v := range balCfg.PingConfig {
+			if k == "connectivity" {
+				continue
+			}
 			if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
 				continue
 			}
 			pc[k] = v
+		}
+		if hasAI && stringVal(pc["timeout"]) == "3s" {
+			pc["timeout"] = "5s"
 		}
 		doc["burstObservatory"] = map[string]any{
 			"pingConfig":      pc,
@@ -731,6 +722,7 @@ func reconcileConfiguratorClientDelivery(
 	bundle bundleMeta,
 	allSquads []string,
 	topo injectTopology,
+	clientTransport clientTransportSpec,
 ) (templateUUID string, hiddenCount int, err error) {
 	prefix := injectHostPrefix(flowID)
 	existingHosts, err := rw.listHosts(ctx)
@@ -801,33 +793,87 @@ func reconcileConfiguratorClientDelivery(
 			}
 		}
 
+		relayFP := strings.TrimSpace(clientTransport.Fingerprint)
+		if relayFP == "" {
+			relayFP = "firefox"
+		}
 		for _, r := range topo.Relays {
-			rem := prefix + "r_" + strings.ToLower(sanitizeProfileSuffix(r.NodeName, r.NodeID))
-			if err := upsertHidden(rem, hostUpsertParams{
-				Address:      r.Address,
-				Port:         r.Port,
-				SNI:          r.SNI,
-				Path:         r.Path,
-				Fingerprint:  "firefox",
-				ProfileUUID:  r.ProfileUUID,
-				InboundUUID:  r.InboundUUID,
-				VlessRouteID: r.VlessRouteID,
-			}); err != nil {
-				return "", 0, fmt.Errorf("hidden relay host %s: %w", rem, err)
-			}
-			if mode == ConfiguratorModeInjectHosts && len(topo.AIDomains) > 0 {
-				aiRem := prefix + "ai_r_" + strings.ToLower(sanitizeProfileSuffix(r.NodeName, r.NodeID))
-				if err := upsertHidden(aiRem, hostUpsertParams{
+			rSlug := strings.ToLower(sanitizeProfileSuffix(r.NodeName, r.NodeID))
+			// Emit explicit per-exit RU-cascade hidden hosts (e.g. axo_<flow>_r_ru-5_ge-4)
+			// with each exit's dedicated vlessRouteId so client injectHosts sees & pings
+			// every EU cascade explicitly (both in inject_hosts reserve AND in inject_hosts_relays).
+			emittedPrimaryRelay := false
+			for _, ex := range topo.PrimaryExits {
+				if ex.RelayVlessRoute <= 0 {
+					continue
+				}
+				exSlug := strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+				rem := prefix + "r_" + rSlug + "_" + exSlug
+				if err := upsertHidden(rem, hostUpsertParams{
 					Address:      r.Address,
 					Port:         r.Port,
 					SNI:          r.SNI,
 					Path:         r.Path,
-					Fingerprint:  "firefox",
+					Fingerprint:  relayFP,
+					ProfileUUID:  r.ProfileUUID,
+					InboundUUID:  r.InboundUUID,
+					VlessRouteID: ex.RelayVlessRoute,
+				}); err != nil {
+					return "", 0, fmt.Errorf("hidden relay cascade host %s: %w", rem, err)
+				}
+				emittedPrimaryRelay = true
+			}
+			if !emittedPrimaryRelay {
+				rem := prefix + "r_" + rSlug
+				if err := upsertHidden(rem, hostUpsertParams{
+					Address:      r.Address,
+					Port:         r.Port,
+					SNI:          r.SNI,
+					Path:         r.Path,
+					Fingerprint:  relayFP,
 					ProfileUUID:  r.ProfileUUID,
 					InboundUUID:  r.InboundUUID,
 					VlessRouteID: r.VlessRouteID,
 				}); err != nil {
-					return "", 0, fmt.Errorf("hidden ai relay host %s: %w", aiRem, err)
+					return "", 0, fmt.Errorf("hidden relay host %s: %w", rem, err)
+				}
+			}
+			if len(topo.AIDomains) > 0 {
+				emittedAIRelay := false
+				for _, ex := range topo.AIExits {
+					if ex.RelayVlessRoute <= 0 {
+						continue
+					}
+					exSlug := strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+					aiRem := prefix + "ai_r_" + rSlug + "_" + exSlug
+					if err := upsertHidden(aiRem, hostUpsertParams{
+						Address:      r.Address,
+						Port:         r.Port,
+						SNI:          r.SNI,
+						Path:         r.Path,
+						Fingerprint:  relayFP,
+						ProfileUUID:  r.ProfileUUID,
+						InboundUUID:  r.InboundUUID,
+						VlessRouteID: ex.RelayVlessRoute,
+					}); err != nil {
+						return "", 0, fmt.Errorf("hidden ai relay cascade host %s: %w", aiRem, err)
+					}
+					emittedAIRelay = true
+				}
+				if !emittedAIRelay {
+					aiRem := prefix + "ai_r_" + rSlug
+					if err := upsertHidden(aiRem, hostUpsertParams{
+						Address:      r.Address,
+						Port:         r.Port,
+						SNI:          r.SNI,
+						Path:         r.Path,
+						Fingerprint:  relayFP,
+						ProfileUUID:  r.ProfileUUID,
+						InboundUUID:  r.InboundUUID,
+						VlessRouteID: r.VlessRouteID,
+					}); err != nil {
+						return "", 0, fmt.Errorf("hidden ai relay host %s: %w", aiRem, err)
+					}
 				}
 			}
 		}

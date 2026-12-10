@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -738,16 +740,20 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 	}
 
 	xSpec := clientTransportSpec{Network: "xhttp", Path: "/", Fingerprint: "firefox"}
-	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, liveExits, nodes, relays, xSpec)
+	exitRoutes := buildExitRouteMap("6eec5da2535abf6bd5ed329bd5c6dd24", entryOutbounds)
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, liveExits, nodes, relays, xSpec, exitRoutes)
 	if len(topo.PrimaryExits) != 2 || len(topo.AIExits) != 1 || len(topo.AIDomains) != 2 || len(topo.Relays) != 1 {
 		t.Fatalf("unexpected topology: %+v", topo)
 	}
-	if !topo.AIExits[0].IsWarp || topo.AIExits[0].InboundUUID != "in-ne1-x-w" {
-		t.Fatalf("expected AI exit to prefer client-xhttp-warp (in-ne1-x-w), got %+v", topo.AIExits[0])
+	if !topo.AIExits[0].IsWarp || topo.AIExits[0].InboundUUID != "in-ne1-x-w" || topo.AIExits[0].RelayVlessRoute < 50000 {
+		t.Fatalf("expected AI exit to prefer client-xhttp-warp (in-ne1-x-w) with per-exit vlessRoute, got %+v", topo.AIExits[0])
 	}
 	for _, pe := range topo.PrimaryExits {
 		if pe.InboundUUID != "in-ne1-x-d" && pe.InboundUUID != "in-ge4-x-d" {
 			t.Fatalf("expected primary direct exit to prefer client-xhttp-direct, got %+v", pe)
+		}
+		if pe.RelayVlessRoute < 50000 || pe.RelayVlessRoute >= 60000 {
+			t.Fatalf("expected primary exit RelayVlessRoute in 50000..59998, got %+v", pe)
 		}
 	}
 
@@ -786,23 +792,46 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 	}
 	bo := customTpl["burstObservatory"].(map[string]any)
 	pc := bo["pingConfig"].(map[string]any)
-	if intVal(pc["sampling"]) != 3 || pc["interval"] != "1m" || pc["httpMethod"] != "HEAD" {
-		t.Fatalf("burstObservatory pingConfig did not preserve custom settings: %v", pc)
+	if intVal(pc["sampling"]) != 3 || pc["interval"] != "1m" || pc["httpMethod"] != "HEAD" || pc["timeout"] != "5s" {
+		t.Fatalf("burstObservatory pingConfig did not preserve custom settings / 5s AI timeout: %v", pc)
+	}
+	if _, hasConn := pc["connectivity"]; hasConn {
+		t.Fatalf("client burstObservatory must not include direct connectivity probe: %v", pc)
 	}
 	cBals := customTpl["routing"].(map[string]any)["balancers"].([]any)
 	if cBals[0].(map[string]any)["strategy"].(map[string]any)["type"] != "leastLoad" {
-		t.Fatalf("expected balancer strategy leastLoad, got %v", cBals[0])
+		t.Fatalf("expected primary balancer strategy leastLoad, got %v", cBals[0])
+	}
+	// Single-exit AI balancer should use leastPing and final balancers must never blackhole into axo-block.
+	for _, b := range cBals {
+		bm := b.(map[string]any)
+		if bm["fallbackTag"] == "axo-block" {
+			t.Fatalf("final client balancer must not blackhole to axo-block: %v", bm)
+		}
+		if bm["tag"] == "axo-ai" && bm["strategy"].(map[string]any)["type"] != "leastPing" {
+			t.Fatalf("single-exit axo-ai balancer should use leastPing, got %v", bm)
+		}
 	}
 
-	// Relays-only template: must inject only R group and use 1 balancer (axo-primary -> AXO_6EEC5DA2_R_).
+	// Relays-only template (RF cascades): must inject R + AI_R groups, 2 balancers (axo-primary + axo-ai), and AXO-CLIENT-AI rule!
 	relayTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHostsRelays, topo, bundleBalancerSettings{})
 	rInj := relayTpl["remnawave"].(map[string]any)["injectHosts"].([]any)
-	if len(rInj) != 1 {
-		t.Fatalf("expected 1 injectHosts group for relays-only mode, got %d", len(rInj))
+	if len(rInj) != 2 {
+		t.Fatalf("expected 2 injectHosts groups (R + AI_R) for relays-only mode with AI pool, got %d", len(rInj))
 	}
 	rBals := relayTpl["routing"].(map[string]any)["balancers"].([]any)
-	if len(rBals) != 1 || rBals[0].(map[string]any)["tag"] != "axo-primary" {
-		t.Fatalf("expected 1 axo-primary balancer in relays-only mode, got %v", rBals)
+	if len(rBals) != 2 || rBals[0].(map[string]any)["tag"] != "axo-primary" || rBals[1].(map[string]any)["tag"] != "axo-ai" {
+		t.Fatalf("expected axo-primary + axo-ai balancers in relays-only mode, got %v", rBals)
+	}
+	hasClientAIRule := false
+	for _, r := range relayTpl["routing"].(map[string]any)["rules"].([]any) {
+		rm := r.(map[string]any)
+		if rm["ruleTag"] == "AXO-CLIENT-AI" && rm["balancerTag"] == "axo-ai" {
+			hasClientAIRule = true
+		}
+	}
+	if !hasClientAIRule {
+		t.Fatalf("expected AXO-CLIENT-AI routing rule in relays-only mode")
 	}
 
 	// Server-balancer template: must have NO remnawave.injectHosts and MUST have catch-all outboundTag=proxy.
@@ -1030,5 +1059,177 @@ func TestApplyBundleBalancerStrategyProtectsSingleMemberPoolFromFailClosed(t *te
 	}
 	if multi["fallbackTag"] != "AXOTTLE_FAIL_CLOSED" {
 		t.Fatalf("multi-member balancer should keep AXOTTLE_FAIL_CLOSED, got %v", multi["fallbackTag"])
+	}
+}
+
+func TestBuildPerExitNodeConfigPreservesAndSelfHealsWarpDispatchAcrossMultipleFlows(t *testing.T) {
+	// Flow 2 (TEST #3) reuses NE-1's existing exit-NE-1-2053-warp (owned by Flow 1's warp-flow1 prefix)
+	// while Flow 2's compiled transit profile uses warp-flow2 prefix AND existingCfg has already lost
+	// its _dispatch rules (exact production bug observed on axottle-exit-NE-1).
+	flow2Transit := &compiledProfile{
+		Role:    "transit",
+		NodeIDs: []string{"ne1"},
+		InboundNodeIDs: map[string][]string{
+			"tr-ne1-flow2-warp": {"ne1"},
+		},
+		Body: map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"tag": "tr-ne1-flow2-warp", "listen": "::", "port": float64(2053), "protocol": "vless",
+					"streamSettings": map[string]any{
+						"network": "raw", "security": "reality",
+						"realitySettings": map[string]any{
+							"target": "ne1.hidenet.xyz:443", "serverNames": []any{"ne1.hidenet.xyz"},
+							"shortIds": []any{"aaaaaaaaaaaaaaaa"}, "privateKey": "<secret:reality_private_key>",
+						},
+					},
+				},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+				map[string]any{"tag": "warp-flow2", "protocol": "loopback"},
+				map[string]any{"tag": "warp-flow2_cf", "protocol": "freedom"},
+				map[string]any{"tag": "warp-flow2_psiphon", "protocol": "socks"},
+				map[string]any{"tag": "warp-flow2_udp_block", "protocol": "blackhole"},
+			},
+			"routing": map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "inboundTag": []any{"warp-flow2_dispatch"}, "domain": []any{"domain:google.com"}, "network": "udp", "outboundTag": "warp-flow2_udp_block"},
+					map[string]any{"type": "field", "inboundTag": []any{"warp-flow2_dispatch"}, "domain": []any{"domain:google.com"}, "network": "tcp", "outboundTag": "warp-flow2_psiphon"},
+					map[string]any{"type": "field", "inboundTag": []any{"warp-flow2_dispatch"}, "outboundTag": "warp-flow2_cf"},
+					map[string]any{"type": "field", "inboundTag": []any{"tr-ne1-flow2-warp"}, "network": "tcp,udp", "outboundTag": "warp-flow2"},
+				},
+			},
+		},
+	}
+
+	priv1, sid1, err := generateRealityCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv2, sid2, err := generateRealityCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenExisting := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag": "exit-NE-1-2053-direct", "listen": "::", "port": float64(2053), "protocol": "vless",
+				"streamSettings": map[string]any{
+					"network": "raw", "security": "reality",
+					"realitySettings": map[string]any{"target": "127.0.0.1:12053", "serverNames": []any{"ne1.hidenet.xyz"}, "privateKey": priv1, "shortIds": []any{sid1}},
+				},
+			},
+			map[string]any{
+				"tag": "exit-NE-1-2053-warp", "listen": "127.0.0.1", "port": float64(12053), "protocol": "vless",
+				"streamSettings": map[string]any{
+					"network": "raw", "security": "reality",
+					"realitySettings": map[string]any{"target": "ne1.hidenet.xyz:443", "serverNames": []any{"ne1.hidenet.xyz"}, "privateKey": priv2, "shortIds": []any{sid2}},
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+			map[string]any{"tag": "warp-flow1", "protocol": "loopback", "settings": map[string]any{"inboundTag": "warp-flow1_dispatch"}},
+			map[string]any{"tag": "warp-flow1_cf", "protocol": "freedom"},
+			map[string]any{"tag": "warp-flow1_psiphon", "protocol": "socks"},
+			map[string]any{"tag": "warp-flow1_udp_block", "protocol": "blackhole"},
+		},
+		"routing": map[string]any{
+			// Note: warp-flow1_dispatch rules are MISSING (wiped by earlier bug)!
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"exit-NE-1-2053-warp"}, "network": "tcp,udp", "outboundTag": "warp-flow1"},
+				map[string]any{"type": "field", "inboundTag": []any{"exit-NE-1-2053-direct"}, "outboundTag": "DIRECT"},
+			},
+		},
+	}
+
+	cfg, _, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		flow2Transit,
+		brokenExisting,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		false, // inject_hosts_relays mode!
+		clientTransportSpec{Network: "xhttp", Path: "/", Fingerprint: "firefox"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cfg["routing"].(map[string]any)["rules"].([]any)
+	if len(rules) < 5 {
+		t.Fatalf("expected >=5 rules (3 self-healed dispatch + 2 inbound rules), got %d: %+v", len(rules), rules)
+	}
+	r0 := rules[0].(map[string]any)
+	r1 := rules[1].(map[string]any)
+	r2 := rules[2].(map[string]any)
+	if r0["outboundTag"] != "warp-flow1_udp_block" || r1["outboundTag"] != "warp-flow1_psiphon" || r2["outboundTag"] != "warp-flow1_cf" {
+		t.Fatalf("self-healed warp-flow1 dispatch rules wrong: [0]=%v [1]=%v [2]=%v", r0["outboundTag"], r1["outboundTag"], r2["outboundTag"])
+	}
+	if !slices.Contains(sliceStrings(r1["inboundTag"]), "warp-flow1_dispatch") {
+		t.Fatalf("expected inboundTag warp-flow1_dispatch, got %v", r1["inboundTag"])
+	}
+}
+
+func TestMergeSharedEntryConfigPreservesPerExitVlessRoutesAndExpandsAI(t *testing.T) {
+	outs := []any{
+		map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+		map[string]any{"tag": "transit-member-eu-ge4", "protocol": "vless"},
+		map[string]any{"tag": "transit-member-ai-ne1", "protocol": "vless"},
+	}
+	exitRoutes := buildExitRouteMap("7d71cb19e2525212273b902f0638925a", outs)
+	baseRules := []any{
+		map[string]any{"type": "field", "inboundTag": []any{"entry-3"}, "domain": []any{"geosite:google-gemini", "domain:google.com"}, "balancerTag": "bal-ai"},
+		map[string]any{"type": "field", "inboundTag": []any{"entry-3"}, "network": "tcp,udp", "balancerTag": "bal-eu"},
+	}
+	nodeRules := appendPerExitVlessRouteRules(baseRules, "entry-3", outs, exitRoutes)
+	frag := map[string]any{
+		"inbounds": []any{
+			map[string]any{"tag": "entry-3", "listen": "0.0.0.0", "port": float64(443), "protocol": "vless", "streamSettings": map[string]any{"network": "xhttp", "security": "reality", "realitySettings": map[string]any{"target": "ru1.rubube.pro:8443", "serverNames": []any{"ru1.rubube.pro"}}}},
+		},
+		"outbounds": outs,
+		"routing": map[string]any{
+			"rules": nodeRules,
+			"balancers": []any{
+				map[string]any{"tag": "bal-ai", "selector": []any{"transit-member-ai-ne1"}},
+				map[string]any{"tag": "bal-eu", "selector": []any{"transit-member-eu-ge4"}},
+			},
+		},
+	}
+
+	merged, _, err := mergeSharedEntryConfig(nil, frag, "ru1.rubube.pro", "entry-3", 443, "61495")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := merged["routing"].(map[string]any)["rules"].([]any)
+	foundPerExitGE4 := false
+	foundPerExitNE1 := false
+	foundExpandedAI := false
+	for _, r := range rules {
+		rm := r.(map[string]any)
+		if rm["outboundTag"] == "transit-member-eu-ge4" && rm["vlessRoute"] == fmt.Sprintf("%d", exitRoutes["transit-member-eu-ge4"]) {
+			foundPerExitGE4 = true
+		}
+		if rm["outboundTag"] == "transit-member-ai-ne1" && rm["vlessRoute"] == fmt.Sprintf("%d", exitRoutes["transit-member-ai-ne1"]) {
+			foundPerExitNE1 = true
+		}
+		if rm["balancerTag"] == "bal-ai" && rm["vlessRoute"] == "61495" {
+			doms := sliceStrings(rm["domain"])
+			if slices.Contains(doms, "domain:gemini.google.com") && slices.Contains(doms, "full:appsgenaiserver-pa.clients6.google.com") {
+				foundExpandedAI = true
+			}
+		}
+	}
+	if !foundPerExitGE4 || !foundPerExitNE1 || !foundExpandedAI {
+		t.Fatalf("missing expected rules: ge4=%v ne1=%v ai=%v rules=%+v", foundPerExitGE4, foundPerExitNE1, foundExpandedAI, rules)
+	}
+	// Idempotent re-apply must produce exact same rule count.
+	again, _, err := mergeSharedEntryConfig(merged, frag, "ru1.rubube.pro", "entry-3", 443, "61495")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again["routing"].(map[string]any)["rules"].([]any)) != len(rules) {
+		t.Fatalf("re-apply duplicated rules: got %d want %d", len(again["routing"].(map[string]any)["rules"].([]any)), len(rules))
 	}
 }

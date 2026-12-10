@@ -43,7 +43,7 @@ func configuratorModeCatalog() []configuratorModeOption {
 		{
 			ID:          ConfiguratorModeInjectHostsRelays,
 			Title:       "injectHosts · Только RU-мосты",
-			Description: "В клиентский JSON попадают только входные RU-ноды этого Flow (скрывая EU-выходы); зарубежные выходы балансируются серверами RU через burstObservatory.",
+			Description: "Открытый мульти-серверный конфиг каскадов через РФ: каждый EU- и AI-выход получает свой vlessRouteId через входные RU-ноды (без прямых EU-подключений), клиент сам выбирает лучший каскад и направляет нейросети в AI-пул.",
 		},
 		{
 			ID:          ConfiguratorModeServerBalancer,

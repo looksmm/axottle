@@ -3,7 +3,7 @@ const cfgDefaults=[
   {id:'inject_hosts',title:'injectHosts · Прямые выходы + RU-мосты',recommended:true,
     description:'Открытый мульти-серверный конфиг: прямые EU-выходы (в протоколе входа Flow, например XHTTP+REALITY) + RU-мосты в резерве, клиентский балансер, DoH DNS и прямой РФ-трафик.'},
   {id:'inject_hosts_relays',title:'injectHosts · Только RU-мосты',
-    description:'В клиентский JSON попадают только входные RU-ноды этого Flow (скрывая EU-выходы); зарубежные выходы балансируются серверами RU через burstObservatory.'},
+    description:'Открытый мульти-серверный конфиг каскадов через РФ: каждый EU- и AI-выход получает свой vlessRouteId через входные RU-ноды (без прямых EU-подключений), клиент сам выбирает лучший каскад и направляет нейросети в AI-пул.'},
   {id:'server_balancer',title:'Серверный балансер (RU-5 / burstObservatory)',
     description:'Лёгкий клиентский конфиг с 1 точкой входа (proxy); всю балансировку по vlessRoute и burstObservatory выполняет Xray на входной ноде.'}
 ];
