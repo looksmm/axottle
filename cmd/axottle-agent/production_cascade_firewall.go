@@ -65,6 +65,7 @@ type cascadeRuleRequest struct {
 	Protected   []uint16   `json:"protected_ports"`
 	Confirmed   bool       `json:"confirmed"`
 	Enhanced    bool       `json:"enhanced_confirmed"`
+	Reason      string     `json:"reason,omitempty"`
 }
 type cascadeFirewallPlan struct {
 	RuntimeOnly  bool     `json:"runtime_only,omitempty"`

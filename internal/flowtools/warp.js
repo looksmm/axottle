@@ -29,6 +29,8 @@ function warpCause(message){
     return 'Не прошла HTTPS-проверка Cloudflare через интерфейс WARP.';
   if(/psiphon did not pass a live SOCKS request/i.test(message))return 'Psiphon не подтвердил HTTPS через локальный SOCKS-прокси.';
   if(/endpoint is occupied/i.test(message))return 'Локальный порт Psiphon уже занят.';
+  if(/Failed to communicate with the WARP API|api\.cloudflareclient\.com/i.test(message))
+    return 'Нода не смогла связаться с WARP API (api.cloudflareclient.com). На серверах в РФ этот адрес заблокирован РКН — на RU-мостах WARP не нужен, устанавливайте его только на зарубежных выходных нодах.';
   if(/warp-cli.*not found/i.test(message))return 'Агент не нашёл warp-cli для режима Cloudflare Proxy.';
   if(/could not (get|obtain) lock|unable to acquire.*lock/i.test(message))return 'Менеджер пакетов ноды занят.';
   if(/no space left on device/i.test(message))return 'На диске ноды закончилось место.';

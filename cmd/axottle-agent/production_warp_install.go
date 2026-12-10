@@ -345,9 +345,14 @@ func ensureCloudflareProxy(ctx context.Context, c *warpControl, a warpInstallReq
 	state, err := c.proxyState(ctx, path)
 	if err != nil {
 		// An existing enrollment can automatically reconnect in full-device mode
-		// if the daemon starts. Only start a daemon without saved registrations.
+		// if the daemon starts. Only start a daemon without saved registrations,
+		// OR when saved local settings explicitly confirm safe local proxy mode.
+		safeProxyEnrollment := existingWarpSavedAsProxy()
 		for _, name := range []string{"reg.json", "mdm.xml"} {
 			if _, e := os.Lstat(filepath.Join("/var/lib/cloudflare-warp", name)); !errors.Is(e, os.ErrNotExist) {
+				if name == "reg.json" && safeProxyEnrollment {
+					break
+				}
 				active, ok := nodeStatusCommand(ctx, "systemctl", "show", "--property=ActiveState", "--value", "--", "warp-svc.service")
 				if ok && strings.TrimSpace(active) == "active" {
 					return fmt.Errorf("warp-svc работает, но локальный выход 127.0.0.1:%d не подтверждён: %w", a.Port, err)
@@ -387,10 +392,35 @@ func ensureCloudflareProxy(ctx context.Context, c *warpControl, a warpInstallReq
 		if err = checkFreeWarpPort(a.Port); err != nil {
 			return err
 		}
-		// A lost CLI response can still be followed by a confirmed registration.
-		c.cli(ctx, path, "registration", "new")
-		key := c.registrationKey(ctx, path, a.Port)
+		// Retry registration up to 3 times; fresh warp-svc startups sometimes fail the
+		// first RPC before the daemon's network/D-Bus state settles.
+		var key, lastOut string
+		for attempt := 1; attempt <= 3; attempt++ {
+			out, _ := c.cli(ctx, path, "registration", "new")
+			if s := strings.TrimSpace(out); s != "" {
+				lastOut = s
+			}
+			key = c.registrationKey(ctx, path, a.Port)
+			if key != "" {
+				break
+			}
+			if attempt == 2 {
+				_, _ = nodeStatusCommand(ctx, "systemctl", "restart", "warp-svc.service")
+			}
+			if attempt < 3 && !warpSleep(ctx, 3*time.Second) {
+				return ctx.Err()
+			}
+		}
 		if key == "" {
+			if strings.Contains(strings.ToLower(lastOut), "failed to communicate with the warp api") {
+				return errors.New("warp-cli registration new failed: Error: Failed to communicate with the WARP API (api.cloudflareclient.com недоступен с этой ноды)")
+			}
+			if lastOut != "" {
+				if len(lastOut) > 220 {
+					lastOut = lastOut[:220]
+				}
+				return fmt.Errorf("Cloudflare did not confirm the new device registration: %s", lastOut)
+			}
 			return errors.New("Cloudflare did not confirm the new device registration")
 		}
 		if err = markPendingProxy(key); err != nil {
@@ -436,6 +466,31 @@ func ensureCloudflareProxy(ctx context.Context, c *warpControl, a warpInstallReq
 	}
 	return errors.New("WARP proxy did not pass an HTTPS trace after connecting")
 }
+func existingWarpSavedAsProxy() bool {
+	if _, err := os.Lstat("/var/lib/cloudflare-warp/mdm.xml"); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	for _, p := range []string{"/var/lib/cloudflare-warp/settings.json", "/var/lib/cloudflare-warp/consumer-settings.json"} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		if mode, ok := doc["operation_mode"].(string); ok && strings.EqualFold(mode, "proxy") {
+			return true
+		}
+		if nested, ok := doc["mode"].(map[string]any); ok {
+			if _, isProxy := nested["warp_proxy"]; isProxy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func warpSleep(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()

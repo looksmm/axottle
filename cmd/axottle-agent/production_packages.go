@@ -72,7 +72,7 @@ func (w *aptDiagnostics) Write(b []byte) (int, error) {
 func runNodeAPT(ctx context.Context, args ...string) error {
 	// systemd uses UMask=0077 for the Agent's credentials. Package post-install scripts
 	// need the ordinary system umask. Only this fixed child process changes it.
-	argv := []string{"-c", `umask 022; exec "$@"`, "axottle-apt", "/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=50", "-o", "Acquire::Retries=2", "-o", "Acquire::http::Timeout=15", "-o", "Acquire::https::Timeout=15", "-o", "Acquire::AllowInsecureRepositories=false", "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Dpkg::Options::=--force-confold"}
+	argv := []string{"-c", `umask 022; exec "$@"`, "axottle-apt", "/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=180", "-o", "Acquire::Retries=3", "-o", "Acquire::http::Timeout=20", "-o", "Acquire::https::Timeout=20", "-o", "Acquire::AllowInsecureRepositories=false", "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Dpkg::Options::=--force-confold"}
 	cmd := exec.CommandContext(ctx, "/bin/sh", append(argv, args...)...)
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "UCF_FORCE_CONFFOLD=1"}
 	var w aptDiagnostics
@@ -111,10 +111,12 @@ func (r packageRuntime) ensure(ctx context.Context, name string) (packageState, 
 	if state.Installed && hasBinary() {
 		return state, false, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if err = r.apt(ctx, "update", "--error-on=any"); err != nil {
-		return state, false, fmt.Errorf("update package index for %s: %w", name, err)
+	if err = r.apt(ctx, "update"); err != nil {
+		if retryErr := r.apt(ctx, "-o", "Acquire::ForceIPv4=true", "update"); retryErr != nil {
+			return state, false, fmt.Errorf("update package index for %s: %w", name, err)
+		}
 	}
 	args := []string{"-y", "--no-install-recommends", "--no-remove"}
 	if state.Installed {

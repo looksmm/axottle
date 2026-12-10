@@ -44,3 +44,9 @@ test('a different proxy or backend cannot clear an installation failure',()=>{
   assert.notEqual(lib.warpInstallSummary([failed,{...read,result:{backend:'native_wireguard',status:'connected'}}],'n1'),null);
   assert.equal(lib.warpInstallSummary([failed,{...read,payload:{proxy_port:40005}}],'n1'),null);
 });
+test('explains WARP API block clearly in Russian',()=>{
+  const apiFail={node_id:'n1',kind:'warp.install',status:'failed',error_message:'/usr/local/bin/axottle-warp-install.sh: exit status 1: warp-cli registration new failed (exit 1): Error: Failed to communicate with the WARP API',payload:{backend:'cloudflare_proxy',port:40000},finished_at:'2026-12-10T15:57:12Z'};
+  const msg=lib.warpInstallSummary([apiFail],'n1')?.text||'';
+  assert.match(msg,/api\.cloudflareclient\.com/);
+  assert.match(msg,/РКН/);
+});

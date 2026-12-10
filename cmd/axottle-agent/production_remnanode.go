@@ -69,8 +69,10 @@ func ensureNodeCompose(ctx context.Context) (bool, error) {
 		if e = nodePackageSupport(); e != nil {
 			return installed, e
 		}
-		if e = runNodeAPT(ctx, "update", "--error-on=any"); e != nil {
-			return installed, e
+		if e = runNodeAPT(ctx, "update"); e != nil {
+			if retryErr := runNodeAPT(ctx, "-o", "Acquire::ForceIPv4=true", "update"); retryErr != nil {
+				return installed, e
+			}
 		}
 		distro := kernelText("/usr/lib/os-release")
 		pkg := "docker-compose-v2"

@@ -28,8 +28,9 @@ func warpSuite(data []byte) (string, error) {
 			fields[k] = strings.Trim(v, "\"'")
 		}
 	}
-	suite := fields["VERSION_CODENAME"]
-	switch fields["ID"] + "/" + suite {
+	id := strings.ToLower(fields["ID"])
+	suite := strings.ToLower(fields["VERSION_CODENAME"])
+	switch id + "/" + suite {
 	case "debian/bookworm", "debian/trixie", "ubuntu/jammy", "ubuntu/noble", "ubuntu/resolute":
 		return suite, nil
 	}
@@ -37,7 +38,7 @@ func warpSuite(data []byte) (string, error) {
 }
 
 func warpApt(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "/usr/bin/apt-get", append([]string{"-o", "DPkg::Lock::Timeout=45", "-o", "Acquire::Retries=2", "-o", "Acquire::AllowInsecureRepositories=false", "-o", "APT::Get::AllowUnauthenticated=false"}, args...)...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/apt-get", append([]string{"-o", "DPkg::Lock::Timeout=180", "-o", "Acquire::Retries=3", "-o", "Acquire::AllowInsecureRepositories=false", "-o", "APT::Get::AllowUnauthenticated=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
 	cmd.WaitDelay = 2 * time.Second
@@ -87,8 +88,10 @@ func installWarpPackage(ctx context.Context) error {
 	if err = os.Mkdir(lists, 0755); err != nil {
 		return err
 	}
-	if err = warpApt(ctx, dir, "update", "--error-on=any"); err != nil {
-		return errors.New("could not update the operating system package indexes")
+	if err = warpApt(ctx, dir, "update"); err != nil {
+		if retryErr := warpApt(ctx, dir, "-o", "Acquire::ForceIPv4=true", "update"); retryErr != nil {
+			return errors.New("could not update the operating system package indexes")
+		}
 	}
 	if err = warpApt(ctx, dir, "-y", "--no-install-recommends", "--no-remove", "install", "ca-certificates", "curl"); err != nil {
 		return errors.New("could not install HTTPS dependencies from the operating system repository")
@@ -97,10 +100,14 @@ func installWarpPackage(ctx context.Context) error {
 	if err = warpApt(ctx, dir, append(source, "update", "--error-on=any")...); err != nil {
 		return errors.New("could not authenticate the Cloudflare APT index for this release")
 	}
-	if err = warpApt(ctx, dir, append(source, "download", "cloudflare-mesh")...); err != nil {
-		return errors.New("could not download the signed-index Cloudflare WARP package")
+	pkgPattern := "cloudflare-warp_*.deb"
+	if err = warpApt(ctx, dir, append(source, "download", "cloudflare-warp")...); err != nil {
+		pkgPattern = "cloudflare-mesh_*.deb"
+		if err2 := warpApt(ctx, dir, append(source, "download", "cloudflare-mesh")...); err2 != nil {
+			return errors.New("could not download the signed-index Cloudflare WARP package")
+		}
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "cloudflare-mesh_*.deb"))
+	files, err := filepath.Glob(filepath.Join(dir, pkgPattern))
 	if err != nil || len(files) != 1 {
 		return errors.New("expected exactly one downloaded Cloudflare package")
 	}

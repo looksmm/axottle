@@ -102,6 +102,11 @@ func New(cfg Config) (*Server, error) {
 			client.ApplyReceipt = applyreceipt.Store(s.database)
 			client.ApplyFailure = applyreceipt.FailureStore(s.database)
 			client.ActiveVersion = applyreceipt.ActiveVersionStore(s.database)
+			go func(db *sql.DB) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				flowtools.HealRecentCertStatuses(ctx, db)
+			}(s.database)
 		}
 	}
 	return s, nil
@@ -482,6 +487,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.engine.ProjectedProxy(func(resp *http.Response) error {
 			return s.localReality.CompileResponse(request, resp, s.engine.ReadJSON)
+		}).ServeHTTP(w, request)
+		return
+	}
+	if request.Method == http.MethodPost && request.URL.Path == "/api/v1/nodes" {
+		flowtools.AdjustNewNodeInstallRequest(request)
+	}
+	if taskID := flowtools.AgentTaskResultID(request); taskID != "" && s.database != nil {
+		s.engine.ProjectedProxy(func(resp *http.Response) error {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				go func(db *sql.DB, id string) {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					flowtools.SyncCertStatusForTask(ctx, db, id)
+				}(s.database, taskID)
+			}
+			return nil
 		}).ServeHTTP(w, request)
 		return
 	}

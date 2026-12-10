@@ -38,6 +38,7 @@ type securityRequest struct {
 	Param       string   `json:"param"`
 	Value       string   `json:"value"`
 	IP          string   `json:"ip"`
+	Reason      string   `json:"reason,omitempty"`
 }
 
 type securityCommand struct {
