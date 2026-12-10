@@ -101,8 +101,11 @@ test('mountPoolGeoTab opens overlay without mutating React tablist or URL and cl
           if(sel==='[role="tab"]')return n.attrs.role==='tab';
           if(sel===':scope > [data-axo-pool-geo-tab]')return n.parentElement===this&&Boolean(n.dataset.axoPoolGeoTab);
           if(sel==='[data-axo-pool-geo-tab]')return Boolean(n.dataset.axoPoolGeoTab);
+          if(sel==='[data-axo-geo-bar]')return Boolean(n.dataset.axoGeoBar);
           if(sel==='[data-axo-pool-geo-overlay]')return Boolean(n.dataset.axoPoolGeoOverlay);
           if(sel==='[data-axo-geo-open]')return Boolean(n.dataset.axoGeoOpen);
+          if(sel==='svg')return n.tagName==='SVG';
+          if(sel==='span[class*="-bottom-px"], span.absolute')return n.tagName==='SPAN'&&String(n.className||'').includes('-bottom-px');
           return false;
         };
         const walk=(node)=>{
@@ -124,8 +127,10 @@ test('mountPoolGeoTab opens overlay without mutating React tablist or URL and cl
   const main=makeEl('main');
   const header=makeEl('div');
   const tablist=makeEl('div');tablist.setAttribute('role','tablist');
-  const tabCanvas=makeEl('button','Холст');tabCanvas.setAttribute('role','tab');tabCanvas.setAttribute('aria-selected','true');
-  const tabSettings=makeEl('button','Настройки');tabSettings.setAttribute('role','tab');tabSettings.setAttribute('aria-selected','false');
+  const tabCanvas=makeEl('button','Холст');tabCanvas.setAttribute('role','tab');tabCanvas.setAttribute('aria-selected','true');tabCanvas.className='relative px-3 py-2 text-[var(--axo-text)]';
+  const activeBar=makeEl('span');activeBar.className='absolute left-2 right-2 -bottom-px h-[2px] bg-[var(--axo-accent)] rounded-full';
+  tabCanvas.append(activeBar);
+  const tabSettings=makeEl('button','Настройки');tabSettings.setAttribute('role','tab');tabSettings.setAttribute('aria-selected','false');tabSettings.className='relative px-3 py-2 text-[var(--axo-text-muted)] hover:text-[var(--axo-text)]';
   tablist.append(tabCanvas,tabSettings);
   header.append(tablist);
   main.append(header);
@@ -153,21 +158,26 @@ test('mountPoolGeoTab opens overlay without mutating React tablist or URL and cl
   vm.runInContext(readFileSync(join(__dirname,'pool_geo.js'),'utf8'),domCtx);
 
   domCtx.mountPoolGeoTab('pool-ai');
-  // React's tablist children must remain untouched (still only Холст and Настройки).
-  assert.equal(tablist.children.length,2);
-  const geoBtn=header.querySelector('[data-axo-pool-geo-tab]');
-  assert.ok(geoBtn,'Гео button should mount right after tablist');
+  // Гео mounts inline inside [role="tablist"] right after Настройки on one row, copying native inactive tab classes.
+  assert.equal(tablist.children.length,3);
+  const geoBtn=tablist.querySelector('[data-axo-pool-geo-tab]');
+  assert.ok(geoBtn,'Гео button should mount inline inside tablist');
   assert.equal(geoBtn.textContent,'Гео');
+  assert.equal(geoBtn.getAttribute('role'),undefined,'must not set role=tab');
+  assert.equal(geoBtn.getAttribute('aria-selected'),undefined,'must not set aria-selected');
+  assert.match(geoBtn.className,/text-\[var\(--axo-text-muted\)\]/);
 
   // Open Гео
   geoBtn.onclick({preventDefault(){},stopPropagation(){}});
   assert.equal(loc.search,'?kind=transit_pool','URL search must not be mutated');
   assert.equal(tabCanvas.getAttribute('aria-selected'),'true','React aria-selected must not be mutated');
+  assert.ok(geoBtn.querySelector('[data-axo-geo-bar]'),'active Гео tab should show native underline indicator');
   assert.ok(main.querySelector('[data-axo-pool-geo-overlay]'),'overlay must be mounted inside main');
 
   // Simulate clicking Настройки (capture-phase document click)
   for(const fn of docListeners.click||[])fn({target:tabSettings});
   assert.equal(main.querySelector('[data-axo-pool-geo-overlay]'),null,'overlay must close on tab click');
+  assert.equal(geoBtn.querySelector('[data-axo-geo-bar]'),null,'underline indicator removed on close');
 
   // Simulate MutationObserver re-running mountPoolGeoTab right after switching tab: must NOT re-open!
   domCtx.mountPoolGeoTab('pool-ai');

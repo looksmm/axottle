@@ -1,6 +1,6 @@
-// Adds a non-invasive "Гео" tab next to "Холст | Настройки" on Transit Pool pages
-// (/new/connection-units/<poolID>?kind=transit_pool) without mutating React's
-// tablist children, URL search params, or sibling inline styles.
+// Adds a native-styled "Гео" tab inline inside "Холст | Настройки | Гео" on Transit Pool pages
+// (/new/connection-units/<poolID>?kind=transit_pool) matching the original Axottle Tabs design
+// without mutating URL search params, aria-selected, or React sibling inline styles.
 const geminiRestrictedCodes=new Set(['RU','SU','BY','CN','HK','IR','KP','SY','CU','VE','AF']);
 
 function geminiStatusForRow(row){
@@ -74,9 +74,71 @@ let poolGeoState={open:false,poolID:'',bound:false};
 function closePoolGeo(){
   poolGeoState.open=false;
   document.querySelector('[data-axo-pool-geo-overlay]')?.remove();
+  const list=document.querySelector('[data-axo-geo-open]');
+  if(list)list.removeAttribute('data-axo-geo-open');
   const btn=document.querySelector('[data-axo-pool-geo-tab]');
-  if(btn)delete btn.dataset.axoGeoSelected;
-  document.querySelector('[data-axo-geo-open]')?.removeAttribute('data-axo-geo-open');
+  if(btn){
+    delete btn.dataset.axoGeoSelected;
+    btn.querySelector('[data-axo-geo-bar]')?.remove();
+    const found=findPoolTablist();
+    if(found)syncPoolGeoTabStyle(found.list,found.tabs,btn);
+  }
+}
+
+function syncPoolGeoTabStyle(list,tabs,geoBtn){
+  const activeTab=tabs.find(t=>t.getAttribute('aria-selected')==='true')||tabs[0];
+  const inactiveTab=tabs.find(t=>t.getAttribute('aria-selected')!=='true')||activeTab;
+  const source=poolGeoState.open?activeTab:inactiveTab;
+  const baseClass=(source?.className||'').replace(/\baxo-pool-geo-tab\b/g,'').trim();
+  const nextClass=(baseClass?baseClass+' ':'')+'axo-pool-geo-tab';
+  if(geoBtn.className!==nextClass)geoBtn.className=nextClass;
+
+  // Match optional icon presence from native tabs (e.g. Lucide SVG inside Холст / Настройки).
+  const sampleSvg=tabs[0]?.querySelector?.('svg');
+  const hasGeoSvg=Boolean(geoBtn.querySelector?.('svg'));
+  if(sampleSvg&&!hasGeoSvg&&typeof document.createElementNS==='function'){
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('fill','none');
+    svg.setAttribute('stroke','currentColor');
+    svg.setAttribute('stroke-width','1.8');
+    svg.setAttribute('stroke-linecap','round');
+    svg.setAttribute('stroke-linejoin','round');
+    svg.setAttribute('aria-hidden','true');
+    const cls=sampleSvg.getAttribute?.('class');
+    svg.setAttribute('class',cls||'h-4 w-4 shrink-0');
+    for(const [tag,attrs] of [
+      ['circle',{cx:'12',cy:'12',r:'10'}],
+      ['path',{d:'M2 12h20'}],
+      ['path',{d:'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'}]
+    ]){
+      const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+      for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);
+      svg.append(node);
+    }
+    const label=document.createElement('span');
+    label.textContent='Гео';
+    geoBtn.replaceChildren(svg,label);
+  }
+
+  // Mirror the native 2px bottom accent underline indicator when Гео is active.
+  const existingBar=geoBtn.querySelector('[data-axo-geo-bar]');
+  if(poolGeoState.open){
+    geoBtn.dataset.axoGeoSelected='true';
+    list.dataset.axoGeoOpen='true';
+    if(!existingBar){
+      const nativeBar=activeTab?.querySelector?.('span[class*="-bottom-px"], span.absolute');
+      const bar=document.createElement('span');
+      bar.dataset.axoGeoBar='1';
+      bar.setAttribute('aria-hidden','true');
+      bar.className=nativeBar?.className||'absolute left-2 right-2 -bottom-px h-[2px] bg-[var(--axo-accent)] rounded-full';
+      geoBtn.append(bar);
+    }
+  }else{
+    delete geoBtn.dataset.axoGeoSelected;
+    delete list.dataset.axoGeoOpen;
+    existingBar?.remove();
+  }
 }
 
 function bindPoolGeoGlobalClose(){
@@ -110,29 +172,23 @@ function mountPoolGeoTab(poolID){
 
   const found=findPoolTablist();
   if(!found)return;
-  const {list}=found;
+  const {list,tabs}=found;
   const scope=[project(),poolID].join('/');
 
-  // Place our button as a sibling right AFTER React's [role="tablist"] so React's
-  // own tablist children are never mutated during reconciliation.
-  let geoBtn=list.parentElement?.querySelector(':scope > [data-axo-pool-geo-tab]');
+  // Mount inline inside [role="tablist"] right after "Настройки" so "Холст | Настройки | Гео"
+  // renders on one single native row. We intentionally do NOT set role="tab" or aria-selected
+  // so React's own tab queries and MutationObserver(aria-selected) are never disturbed.
+  let geoBtn=list.querySelector('[data-axo-pool-geo-tab]');
   if(!geoBtn){
     document.querySelector('[data-axo-pool-geo-tab]')?.remove();
     geoBtn=document.createElement('button');
     geoBtn.type='button';
     geoBtn.textContent='Гео';
     geoBtn.dataset.axoPoolGeoTab='1';
-    geoBtn.className='axo-pool-geo-tab axo-focus-ring';
-    list.after(geoBtn);
+    list.append(geoBtn);
   }
   geoBtn.dataset.axoPoolScope=scope;
-  if(poolGeoState.open){
-    geoBtn.dataset.axoGeoSelected='true';
-    list.dataset.axoGeoOpen='true';
-  }else{
-    delete geoBtn.dataset.axoGeoSelected;
-    delete list.dataset.axoGeoOpen;
-  }
+  syncPoolGeoTabStyle(list,tabs,geoBtn);
 
   geoBtn.onclick=e=>{
     e.preventDefault();
@@ -141,27 +197,27 @@ function mountPoolGeoTab(poolID){
       closePoolGeo();
       return;
     }
-    openPoolGeo(poolID,list,geoBtn);
+    openPoolGeo(poolID,list,tabs,geoBtn);
   };
 }
 
-function openPoolGeo(poolID,list,geoBtn){
+function openPoolGeo(poolID,list,tabs,geoBtn){
   const main=list.closest('main')||document.querySelector('main');
   if(!main)return;
   poolGeoState.open=true;
   poolGeoState.poolID=poolID;
-  geoBtn.dataset.axoGeoSelected='true';
-  list.dataset.axoGeoOpen='true';
+  syncPoolGeoTabStyle(list,tabs,geoBtn);
 
   document.querySelector('[data-axo-pool-geo-overlay]')?.remove();
   const overlay=document.createElement('div');
   overlay.dataset.axoPoolGeoOverlay=poolID;
   overlay.className='axo-pool-geo-overlay';
 
-  // Position cleanly right below the tab bar inside <main> without touching any React nodes.
+  // Position flush below the underline tab bar inside <main> without touching any React nodes.
   const mainRect=main.getBoundingClientRect();
-  const listRect=list.getBoundingClientRect();
-  const offsetTop=Math.max(48,Math.round(listRect.bottom-mainRect.top+main.scrollTop+10));
+  const bar=list.parentElement?.className?.includes?.('border-b')?list.parentElement:list;
+  const barRect=bar.getBoundingClientRect();
+  const offsetTop=Math.max(44,Math.round(barRect.bottom-mainRect.top+main.scrollTop+1));
   overlay.style.top=offsetTop+'px';
 
   const card=element('section','','xj-card axo-pool-geo');
