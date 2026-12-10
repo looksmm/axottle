@@ -70,6 +70,7 @@ func (s *LocalReality) CompileResponse(r *http.Request, resp *http.Response, rea
 	if json.Unmarshal(raw, &p) != nil || p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.Project) || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) || !identifier.MatchString(p.Draft) {
 		return nil
 	}
+	s.attachPeerInbounds(r.Context(), &p)
 	targets := p.diagnosticSelections()
 	if len(targets) == 0 {
 		return nil
@@ -85,6 +86,7 @@ func (s *LocalReality) CompileResponse(r *http.Request, resp *http.Response, rea
 		var fresh realityPlan
 		if read(r, "/api/v1/connection-units/"+flow+"/compile-plan", &retry) == 200 && json.Unmarshal(retry, &fresh) == nil && fresh.key() == p.key() {
 			p, raw = fresh, retry
+			s.attachPeerInbounds(r.Context(), &p)
 			targets = p.diagnosticSelections()
 		}
 	}

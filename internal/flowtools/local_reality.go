@@ -62,7 +62,8 @@ type realityPlan struct {
 			Limit                       int      `json:"server_record_limit_bytes"`
 		}
 	} `json:"reality_preflight"`
-	Profiles []struct {
+	peerInbounds map[string][]peerInbound
+	Profiles     []struct {
 		SourceNodes    []string            `json:"node_ids"`
 		OutboundBlocks map[string]string   `json:"outbound_block_ids"`
 		DestNodes      map[string][]string `json:"outbound_node_ids"`
@@ -100,6 +101,80 @@ type localSelection struct {
 
 var localName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+type peerInbound struct {
+	Listen, Protocol, Network, Security, Target string
+	Port                                        int
+	Names                                       []string
+}
+
+func supportedRealityNetwork(network string) bool {
+	return network == "raw" || network == "tcp" || network == "xhttp"
+}
+
+func parseLoopbackAddrPort(raw string) (netip.AddrPort, bool) {
+	addr, err := netip.ParseAddrPort(raw)
+	if err != nil || addr.String() != raw || addr.Port() == 0 || !addr.Addr().IsLoopback() {
+		return netip.AddrPort{}, false
+	}
+	return addr, true
+}
+
+func (s *LocalReality) attachPeerInbounds(ctx context.Context, p *realityPlan) {
+	if s == nil || s.Database == nil || p == nil || p.Project == "" || p.Flow == "" {
+		return
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := s.Database.QueryContext(qctx, `
+		SELECT c.node_id, c.body_fragment_json::text
+		FROM node_config_contributions c
+		JOIN connection_bundles b ON b.id = c.bundle_id
+		WHERE c.status = 'active' AND b.project_id = $1 AND c.bundle_id <> $2`,
+		p.Project, p.Flow,
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	peers := make(map[string][]peerInbound)
+	for rows.Next() {
+		var nodeID, raw string
+		if rows.Scan(&nodeID, &raw) != nil {
+			continue
+		}
+		var frag struct {
+			Inbounds []struct {
+				Listen, Protocol string
+				Port             int
+				Stream           struct {
+					Security, Network string
+					Reality           struct {
+						Target string
+						Names  []string `json:"serverNames"`
+					} `json:"realitySettings"`
+				} `json:"streamSettings"`
+			} `json:"inbounds"`
+		}
+		if json.Unmarshal([]byte(raw), &frag) != nil {
+			continue
+		}
+		for _, in := range frag.Inbounds {
+			peers[nodeID] = append(peers[nodeID], peerInbound{
+				Listen:   in.Listen,
+				Port:     in.Port,
+				Protocol: in.Protocol,
+				Network:  in.Stream.Network,
+				Security: in.Stream.Security,
+				Target:   in.Stream.Reality.Target,
+				Names:    in.Stream.Reality.Names,
+			})
+		}
+	}
+	if len(peers) > 0 {
+		p.peerInbounds = peers
+	}
+}
+
 func (p *realityPlan) otherChecksReady() bool {
 	return p.DNS.Status == "ready" && (p.Firewall.Status == "ready" || p.Firewall.Status == "changes_required")
 }
@@ -113,8 +188,8 @@ func (p *realityPlan) nodeTarget() (localSelection, bool) {
 	if i.Code != "flow.reality_target_preflight_failed" || i.Severity != "error" || i.Field != "reality.dest" || i.Params.Source != "panel" || i.Params.Status != "tcp_failed" || i.Block == "" {
 		return s, false
 	}
-	addr, err := netip.ParseAddrPort(i.Params.Target)
-	if err != nil || addr.String() != i.Params.Target || addr.Port() == 0 || (addr.Addr() != netip.IPv6Loopback() && addr.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1})) {
+	addr, ok := parseLoopbackAddrPort(i.Params.Target)
+	if !ok {
 		return s, false
 	}
 	failed := 0
@@ -136,22 +211,21 @@ func (p *realityPlan) nodeTarget() (localSelection, bool) {
 	if failed != 1 {
 		return s, false
 	}
-	// The outer listener and the loopback backend must be distinct managed
-	// listeners on the same physical node. Reject ambiguous ownership and chains.
-	outer, inner := 0, 0
-	backend := ""
+	// The outer listener and each loopback backend must be distinct managed
+	// listeners on the same physical node (within this Flow or active peer Flows).
+	outer := 0
 	for _, pr := range p.Profiles {
 		for _, in := range pr.Body.Inbounds {
 			if pr.Block[in.Tag] != i.Block {
 				continue
 			}
 			nodes := pr.Nodes[in.Tag]
-			if in.Protocol != "vless" || (in.Stream.Network != "raw" && in.Stream.Network != "tcp") || len(nodes) != 1 || !identifier.MatchString(nodes[0]) || in.Listen == addr.Addr().String() || in.Stream.Security != "reality" || in.Stream.Reality.Target != addr.String() || !slices.Contains(in.Stream.Reality.Names, s.Target.SNI) {
+			if in.Protocol != "vless" || !supportedRealityNetwork(in.Stream.Network) || len(nodes) != 1 || !identifier.MatchString(nodes[0]) || in.Listen == addr.Addr().String() || in.Stream.Security != "reality" || in.Stream.Reality.Target != addr.String() || !slices.Contains(in.Stream.Reality.Names, s.Target.SNI) {
 				return s, false
 			}
 			s.Node = nodes[0]
 			ip, e := netip.ParseAddr(in.Listen)
-			if e == nil && ip.Is6() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.Is4In6() && ip.Zone() == "" && addr.Addr() == netip.IPv6Loopback() && in.Port == int(addr.Port()) && in.Port != 443 {
+			if e == nil && ip.Is6() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.Is4In6() && ip.Zone() == "" && in.Port == int(addr.Port()) {
 				s.SiteIP = ip.String()
 			}
 			outer++
@@ -160,19 +234,60 @@ func (p *realityPlan) nodeTarget() (localSelection, bool) {
 	if outer != 1 {
 		return s, false
 	}
-	for _, pr := range p.Profiles {
-		for _, in := range pr.Body.Inbounds {
-			if !slices.Contains(pr.Nodes[in.Tag], s.Node) || in.Listen != addr.Addr().String() || in.Port != int(addr.Port()) {
+	// Walk up to 8 loopback hops on the same physical node until reaching a
+	// non-loopback REALITY backend. Reject ambiguous ownership and cycles.
+	cur := addr
+	visited := map[netip.AddrPort]bool{cur: true}
+	backend := ""
+	fromPeer := false
+	for hop := 0; hop < 8; hop++ {
+		matches := 0
+		nextTarget := ""
+		hopPeer := false
+		for _, pr := range p.Profiles {
+			for _, in := range pr.Body.Inbounds {
+				if !slices.Contains(pr.Nodes[in.Tag], s.Node) || in.Listen != cur.Addr().String() || in.Port != int(cur.Port()) {
+					continue
+				}
+				if !supportedRealityNetwork(in.Stream.Network) || len(pr.Nodes[in.Tag]) != 1 || pr.Block[in.Tag] == "" || pr.Block[in.Tag] == i.Block || in.Protocol != "vless" || in.Stream.Security != "reality" || !slices.Contains(in.Stream.Reality.Names, s.Target.SNI) {
+					return s, false
+				}
+				nextTarget = in.Stream.Reality.Target
+				matches++
+			}
+		}
+		for _, pin := range p.peerInbounds[s.Node] {
+			if pin.Listen != cur.Addr().String() || pin.Port != int(cur.Port()) {
 				continue
 			}
-			if (in.Stream.Network != "raw" && in.Stream.Network != "tcp") || len(pr.Nodes[in.Tag]) != 1 || pr.Block[in.Tag] == "" || pr.Block[in.Tag] == i.Block || in.Protocol != "vless" || in.Stream.Security != "reality" || !slices.Contains(in.Stream.Reality.Names, s.Target.SNI) {
+			if !supportedRealityNetwork(pin.Network) || pin.Protocol != "vless" || pin.Security != "reality" || !slices.Contains(pin.Names, s.Target.SNI) {
 				return s, false
 			}
-			backend = in.Stream.Reality.Target
-			inner++
+			nextTarget = pin.Target
+			hopPeer = true
+			matches++
 		}
+		if matches != 1 || nextTarget == "" {
+			return s, false
+		}
+		if nextAddr, isLoop := parseLoopbackAddrPort(nextTarget); isLoop {
+			if visited[nextAddr] {
+				return s, false
+			}
+			visited[nextAddr] = true
+			cur = nextAddr
+			if hopPeer {
+				fromPeer = true
+			}
+			continue
+		}
+		backend = nextTarget
+		if hopPeer {
+			fromPeer = true
+		}
+		break
 	}
-	if inner != 1 || backend == s.Target.Address {
+	if backend == "" || backend == s.Target.Address {
 		return s, false
 	}
 	for _, t := range p.Reality.Targets {
@@ -183,6 +298,13 @@ func (p *realityPlan) nodeTarget() (localSelection, bool) {
 			s.Target.Limit = t.Limit
 			return s, true
 		}
+	}
+	if fromPeer && (backend == s.Target.SNI+":443" || backend == s.Target.SNI+":8443") {
+		if backend != s.Target.SNI+":443" {
+			s.SiteIP = ""
+		}
+		s.Target.Limit = 8192
+		return s, true
 	}
 	return s, false
 }
@@ -219,7 +341,8 @@ func (p *realityPlan) diagnosticSelections() []localSelection {
 		return nil
 	}
 	var targets []localSelection
-	counts := make(map[string]int)
+	type nodeTargetKey struct{ node, target string }
+	counts := make(map[nodeTargetKey]int)
 	for n, issue := range p.Issues {
 		part := *p
 		part.Issues = p.Issues[n : n+1]
@@ -230,11 +353,11 @@ func (p *realityPlan) diagnosticSelections() []localSelection {
 			}
 		}
 		if selected, ok := part.nodeTarget(); ok {
-			counts[selected.Node]++
+			counts[nodeTargetKey{selected.Node, selected.Target.Address}]++
 			targets = append(targets, selected)
 		}
 	}
-	return slices.DeleteFunc(targets, func(t localSelection) bool { return counts[t.Node] != 1 })
+	return slices.DeleteFunc(targets, func(t localSelection) bool { return counts[nodeTargetKey{t.Node, t.Target.Address}] != 1 })
 }
 
 type localJob struct {
@@ -271,6 +394,7 @@ func (s *LocalReality) localPlan(r *http.Request, read Reader, flow string, diag
 	if p.Flow != flow || p.Project != r.Header.Get("X-Axottle-Project") || !identifier.MatchString(p.ID) || !identifier.MatchString(p.Revision) {
 		return p, nil, 409
 	}
+	s.attachPeerInbounds(r.Context(), &p)
 	if diagnostic {
 		selected = p.diagnosticSelections()
 	} else if strict, ok := p.selections(); ok {
@@ -614,20 +738,28 @@ func (s *LocalReality) Panel(w http.ResponseWriter, r *http.Request, read Reader
 
 // Validate the whole group before publishing any jobs to the node workers.
 func (s *LocalReality) queueChecks(p realityPlan, targets []localSelection, now time.Time) ([]*localJob, int) {
-	pending := make(map[string]*localJob)
+	type agentBlockKey struct{ agent, block string }
+	pendingByBlock := make(map[agentBlockKey]*localJob)
+	pendingByAgent := make(map[string][]*localJob)
 	for _, j := range s.jobs {
 		if j.project == p.Project && j.flow == p.Flow && j.plan == p.ID && j.State == "submitted" {
 			return nil, 409
 		}
 		if j.State == "pending" {
-			pending[j.agent] = j
+			pendingByBlock[agentBlockKey{j.agent, j.Block}] = j
+			pendingByAgent[j.agent] = append(pendingByAgent[j.agent], j)
 		}
 	}
 	jobs := make([]*localJob, 0, len(targets))
 	added := 0
 	for _, t := range targets {
-		if j := pending[t.Agent]; j != nil {
-			if j.project != p.Project || j.flow != p.Flow || j.plan != p.ID || j.revision != p.Revision || j.Block != t.Block || j.node != t.Node || j.siteIP != t.SiteIP || j.Target != t.Target || j.version != t.Version || j.Changed != t.Changed {
+		for _, existing := range pendingByAgent[t.Agent] {
+			if existing.project != p.Project || existing.flow != p.Flow || existing.plan != p.ID || existing.revision != p.Revision {
+				return nil, 409
+			}
+		}
+		if j := pendingByBlock[agentBlockKey{t.Agent, t.Block}]; j != nil {
+			if j.node != t.Node || j.siteIP != t.SiteIP || j.Target != t.Target || j.version != t.Version || j.Changed != t.Changed {
 				return nil, 409
 			}
 			jobs = append(jobs, j)

@@ -249,3 +249,42 @@ func TestIndependentIssueStillAllowsNodeDiagnosis(t *testing.T) {
 		t.Fatal("independent blocker accepted for apply")
 	}
 }
+
+func TestMultiHopAndCrossFlowLoopbackForks(t *testing.T) {
+	// 1. Entry-node xhttp + reality fork on port 443 via [::1]:443 (peer Flow owns inner).
+	entryPlanJSON := `{"id":"plan","revision":"rev","version_id":"draft","project_id":"project","bundle_id":"flow1","status":"failed","issues":[{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"entry1","params":{"probe_source":"panel","status":"tcp_failed","target":"[::1]:443"}}],"dns_preflight":{"status":"ready"},"firewall_preflight":{"status":"ready"},"reality_preflight":{"status":"blocked","targets":[{"target":"[::1]:443","server_name":"ru1.example","fingerprint":"firefox","status":"tcp_failed","block_ids":["entry1"]}]},"profiles":[{"inbound_block_ids":{"e1":"entry1"},"inbound_node_ids":{"e1":["ru5"]},"body":{"inbounds":[{"tag":"e1","listen":"45.144.179.78","port":443,"protocol":"vless","streamSettings":{"security":"reality","network":"xhttp","realitySettings":{"target":"[::1]:443","serverNames":["ru1.example"]}}}]}}]}`
+	var ep realityPlan
+	if err := json.Unmarshal([]byte(entryPlanJSON), &ep); err != nil {
+		t.Fatal(err)
+	}
+	ep.peerInbounds = map[string][]peerInbound{
+		"ru5": {{Listen: "::1", Port: 443, Protocol: "vless", Network: "xhttp", Security: "reality", Target: "ru1.example:8443", Names: []string{"ru1.example"}}},
+	}
+	targets, ok := ep.selections()
+	if !ok || len(targets) != 1 || targets[0].Target.Address != "[::1]:443" || targets[0].Target.Limit != 8192 {
+		t.Fatalf("expected xhttp cross-flow fork on 443 to pass, got ok=%v targets=%+v", ok, targets)
+	}
+
+	// 2. Multi-hop transit fork across 127.0.0.1:2053 -> 127.0.0.2:2053 -> node.example:443.
+	transitPlanJSON := `{"id":"plan","revision":"rev","version_id":"draft","project_id":"project","bundle_id":"flow1","status":"failed","issues":[{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"outer","params":{"probe_source":"panel","status":"tcp_failed","target":"[::1]:2053"}},{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"mid","params":{"probe_source":"panel","status":"tcp_failed","target":"127.0.0.2:2053"}}],"dns_preflight":{"status":"ready"},"firewall_preflight":{"status":"ready"},"reality_preflight":{"status":"blocked","targets":[{"target":"[::1]:2053","server_name":"node.example","fingerprint":"firefox","status":"tcp_failed","block_ids":["outer"]},{"target":"127.0.0.2:2053","server_name":"node.example","fingerprint":"firefox","status":"tcp_failed","block_ids":["mid"]}]},"profiles":[{"inbound_block_ids":{"a":"outer","b":"mid"},"inbound_node_ids":{"a":["ne1"],"b":["ne1"]},"body":{"inbounds":[{"tag":"a","listen":"2001:db8::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"[::1]:2053","serverNames":["node.example"]}}},{"tag":"b","listen":"::1","port":2053,"protocol":"vless","streamSettings":{"security":"reality","network":"raw","realitySettings":{"target":"127.0.0.2:2053","serverNames":["node.example"]}}}]}}]}`
+	var tp realityPlan
+	if err := json.Unmarshal([]byte(transitPlanJSON), &tp); err != nil {
+		t.Fatal(err)
+	}
+	tp.peerInbounds = map[string][]peerInbound{
+		"ne1": {
+			{Listen: "127.0.0.2", Port: 2053, Protocol: "vless", Network: "raw", Security: "reality", Target: "127.0.0.3:2053", Names: []string{"node.example"}},
+			{Listen: "127.0.0.3", Port: 2053, Protocol: "vless", Network: "raw", Security: "reality", Target: "node.example:443", Names: []string{"node.example"}},
+		},
+	}
+	targets, ok = tp.selections()
+	if !ok || len(targets) != 2 {
+		t.Fatalf("expected 2 multi-hop loopback targets on ne1, got ok=%v targets=%+v", ok, targets)
+	}
+
+	// 3. Cycle detection: 127.0.0.2 -> 127.0.0.3 -> 127.0.0.2 must be rejected.
+	tp.peerInbounds["ne1"][1].Target = "127.0.0.2:2053"
+	if _, ok := tp.selections(); ok {
+		t.Fatal("expected loopback cycle to be rejected")
+	}
+}

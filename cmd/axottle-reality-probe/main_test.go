@@ -18,7 +18,7 @@ func TestRecordsAcrossTCPReads(t *testing.T) {
 }
 
 func TestRefusesNonLoopbackTargets(t *testing.T) {
-	for _, addr := range []string{"127.0.0.2:443", "example.org:443", "[2001:db8::1]:443", "[::1]:0"} {
+	for _, addr := range []string{"10.0.0.1:443", "example.org:443", "[2001:db8::1]:443", "[::1]:0"} {
 		if r := probe(target{Address: addr, SNI: "node.example", Fingerprint: "firefox", Limit: 8192}); r.Status != "unsupported" {
 			t.Fatal(addr, r)
 		}

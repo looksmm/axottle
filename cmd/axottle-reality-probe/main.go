@@ -79,7 +79,7 @@ func siteOwned(site netip.Addr, answers []netip.Addr, interfaces []net.Addr) boo
 }
 func plannedDestination(ctx context.Context, t target, local netip.AddrPort) (netip.AddrPort, string) {
 	site, err := netip.ParseAddr(t.PlannedSiteIP)
-	if err != nil || local.Addr() != netip.IPv6Loopback() || local.Port() == 443 ||
+	if err != nil || !local.Addr().IsLoopback() ||
 		!site.Is6() || site.Is4In6() || !site.IsGlobalUnicast() || site.IsPrivate() || site.Zone() != "" {
 		return netip.AddrPort{}, "unsupported"
 	}
@@ -93,7 +93,11 @@ func plannedDestination(ctx context.Context, t target, local netip.AddrPort) (ne
 	}
 	// A wildcard or foreign listener must remain a genuine conflict. Release
 	// the reservation immediately. Engine checks ownership again at apply.
-	l, err := net.ListenTCP("tcp6", net.TCPAddrFromAddrPort(local))
+	netName := "tcp6"
+	if local.Addr().Is4() {
+		netName = "tcp4"
+	}
+	l, err := net.ListenTCP(netName, net.TCPAddrFromAddrPort(local))
 	if err != nil {
 		return netip.AddrPort{}, "port_occupied"
 	}
@@ -103,7 +107,7 @@ func plannedDestination(ctx context.Context, t target, local netip.AddrPort) (ne
 func probe(t target) result {
 	addr, e := netip.ParseAddrPort(t.Address)
 	hello, ok := browsers[t.Fingerprint]
-	if e != nil || !(addr.Addr() == netip.IPv6Loopback() || addr.Addr() == netip.AddrFrom4([4]byte{127, 0, 0, 1})) || addr.Port() == 0 || t.SNI == "" || len(t.SNI) > 253 || !strings.Contains(t.SNI, ".") || net.ParseIP(t.SNI) != nil || !ok || t.Limit < 1 || t.Limit > 8192 {
+	if e != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 || t.SNI == "" || len(t.SNI) > 253 || !strings.Contains(t.SNI, ".") || net.ParseIP(t.SNI) != nil || !ok || t.Limit < 1 || t.Limit > 8192 {
 		return result{Status: "unsupported"}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

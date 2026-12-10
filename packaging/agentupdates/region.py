@@ -162,11 +162,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def listener_owned(address):
-    # The helper is deliberately restricted to an existing Xray TCP listener.
-    match = re.fullmatch(r'(?:\[::1\]|127\.0\.0\.1):([0-9]{1,5})', address)
-    if not match or not 1 <= int(match[1]) <= 65535:
+    # The helper is deliberately restricted to an existing Xray TCP listener on loopback.
+    match = re.fullmatch(r'(?:\[::1\]|(127(?:\.[0-9]{1,3}){3})):([0-9]{1,5})', address)
+    if not match or not 1 <= int(match[2]) <= 65535:
         return False
-    result = subprocess.run(['/usr/bin/ss', '-H', '-ltnp', 'sport', '=', ':' + match[1]],
+    if match[1] and any(int(o) > 255 for o in match[1].split('.')):
+        return False
+    result = subprocess.run(['/usr/bin/ss', '-H', '-ltnp', 'sport', '=', ':' + match[2]],
                             capture_output=True, text=True, timeout=3, check=True)
     for line in result.stdout.splitlines():
         fields = line.split(None, 5)
