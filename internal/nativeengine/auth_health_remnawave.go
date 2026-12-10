@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 func (a *APIPlane) handleAuthHealthRemnawave(w http.ResponseWriter, r *http.Request) bool {
@@ -81,6 +83,7 @@ func (a *APIPlane) handleAuthPermissions(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
+		"groups":                 auth.PermissionRegistry(),
 		"permissions":            op.Permissions,
 		"is_admin":               op.IsAdmin,
 		"is_bootstrap_superuser": op.IsBootstrapSuperuser,

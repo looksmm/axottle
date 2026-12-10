@@ -42,6 +42,7 @@ export default function Accounts() {
   const protectedAccess = Boolean(
     edit && (edit.id === session.me?.id || edit.is_bootstrap_superuser),
   );
+  const canClearProjects = Boolean(edit && session.me?.is_bootstrap_superuser);
   const grantProjects = session.me?.is_bootstrap_superuser
     ? session.projects
     : session.projects.filter((p) => p.id === session.project?.id);
@@ -104,7 +105,7 @@ export default function Accounts() {
   async function save() {
     if (writing.current) return;
     if (!edit && !validateIdentity()) return;
-    if (!protectedAccess && (!permissions.length || !projects.length)) {
+    if (!protectedAccess && (!permissions.length || (!projects.length && !canClearProjects))) {
       setError(
         text(
           "Выберите хотя бы один проект и одно право",
@@ -151,7 +152,7 @@ export default function Accounts() {
     if (step === "identity") {
       if (validateIdentity()) setStep("access");
     } else if (step === "access") {
-      if (!projects.length || !permissions.length) {
+      if ((!projects.length && !canClearProjects) || !permissions.length) {
         setError(
           text("Выберите проект и права", "Choose projects and permissions"),
         );

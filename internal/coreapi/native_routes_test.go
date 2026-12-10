@@ -163,3 +163,34 @@ func TestNativeTOTPLoginDB(t *testing.T) {
 	}
 	panelLogin(t, p.http, fmt.Sprintf(`{"username":"owner","password":%q,"totp_code":%q}`, password, code(counter)))
 }
+
+func TestNativeAccountGrantsDB(t *testing.T) {
+	p := openNativePanel(t)
+	if _, err := p.app.db.Exec("INSERT INTO projects(id,name) VALUES ('pa','A'),('pb','B')"); err != nil {
+		t.Fatal(err)
+	}
+	w := call(p.http, "GET", "/api/v1/auth/permissions", "", p.owner, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"groups"`) {
+		t.Fatal("permission registry missing")
+	}
+	w = call(p.http, "POST", "/api/v1/auth/accounts", `{"username":"guest","password":"guest-test-password","project_ids":["pa"],"permissions":["nodes.view"]}`, p.owner, "")
+	var account struct {
+		ID       string
+		Projects []string `json:"project_ids"`
+	}
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &account) != nil || len(account.Projects) != 1 || account.Projects[0] != "pa" {
+		t.Fatal("account creation failed", w.Code)
+	}
+	route := "/api/v1/auth/accounts/" + account.ID
+	for _, projects := range [][]string{{"pa", "pb"}, {"pb"}, {}} {
+		body, _ := json.Marshal(map[string]any{"project_ids": projects})
+		w = call(p.http, "PATCH", route, string(body), p.owner, "")
+		if w.Code != 200 {
+			t.Fatalf("update: %d %s", w.Code, w.Body)
+		}
+		w = call(p.http, "GET", route, "", p.owner, "")
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &account) != nil || account.Projects == nil || strings.Join(account.Projects, ",") != strings.Join(projects, ",") {
+			t.Fatalf("read: %d %s", w.Code, w.Body)
+		}
+	}
+}

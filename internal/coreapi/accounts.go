@@ -255,7 +255,7 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.ProjectIDs != nil {
-		if err := s.validateAccountProjects(r, *req.ProjectIDs); err != nil {
+		if err := s.validateAccountProjects(r, *req.ProjectIDs); err != nil && !(actor.IsBootstrapSuperuser && len(*req.ProjectIDs) == 0) {
 			accountError(w, err)
 			return
 		}

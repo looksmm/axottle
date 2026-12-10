@@ -29,9 +29,6 @@ func (s *Service) ProjectIDs(ctx context.Context, adminID string) ([]string, err
 }
 
 func insertProjectGrants(ctx context.Context, tx *sql.Tx, adminID string, ids []string) error {
-	if len(ids) == 0 {
-		return ErrProjectsRequired
-	}
 	for _, id := range ids {
 		if strings.TrimSpace(id) == "" {
 			return ErrProjectsRequired

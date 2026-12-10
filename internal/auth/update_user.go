@@ -39,7 +39,7 @@ func (s *Service) UpdateUser(ctx context.Context, id string, in UpdateUserInput,
 		}
 		permissions = encoded
 	}
-	if in.ProjectIDs != nil && len(*in.ProjectIDs) == 0 {
+	if in.ProjectIDs != nil && len(*in.ProjectIDs) == 0 && (AdminFromContext(ctx) == nil || !AdminFromContext(ctx).IsBootstrapSuperuser) {
 		return nil, ErrProjectsRequired
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
