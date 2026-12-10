@@ -133,14 +133,13 @@ func run() error {
 		if databaseURL == "" {
 			databaseURL = "postgres://axottle:axottle_dev@localhost:5432/axottle?sslmode=disable"
 		}
-		key := os.Getenv("AXOTTLE_SECRET_KEY")
-		const devKey = "dev-secret-change-me-in-production"
-		if key == "" {
-			key = devKey
+		key, err := installationKey(standaloneDataDir(), os.Getenv("AXOTTLE_SECRET_KEY"))
+		if err != nil {
+			return fmt.Errorf("load installation key: %w", err)
 		}
 		var legacy []string
-		if key != devKey && os.Getenv("AXOTTLE_ALLOW_LEGACY_DEV_KEY") == "1" {
-			legacy = []string{devKey}
+		if os.Getenv("AXOTTLE_ALLOW_LEGACY_DEV_KEY") == "1" {
+			legacy = []string{legacyDevelopmentKey}
 		}
 		app, err := coreapi.Open(ctx, coreapi.Config{DatabaseURL: databaseURL, SecretKey: key, LegacySecretKeys: legacy, PublicURL: os.Getenv("AXOTTLE_PUBLIC_URL"), DataDir: standaloneDataDir(), UI: coreui.Handler()})
 		if err != nil {
