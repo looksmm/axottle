@@ -453,3 +453,129 @@ func TestNodeTargetPrefersPlanInboundOverPeerDuplicate(t *testing.T) {
 		t.Fatalf("expected nodeTarget to resolve despite peer duplicate, ok=%v sel=%+v", ok, sel)
 	}
 }
+
+func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *testing.T) {
+	k1, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	priv1 := base64.RawURLEncoding.EncodeToString(k1.Bytes())
+	pub1 := base64.RawURLEncoding.EncodeToString(k1.PublicKey().Bytes())
+
+	transit := &compiledProfile{
+		Role:    "transit",
+		NodeIDs: []string{"ge4", "ne1"},
+		InboundNodeIDs: map[string][]string{
+			"tr-ge4":      {"ge4"},
+			"tr-ne1-dir":  {"ne1"},
+			"tr-ne1-warp": {"ne1"},
+		},
+		Body: map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"tag": "tr-ge4", "listen": "::1", "port": float64(2053), "protocol": "vless",
+					"streamSettings": map[string]any{
+						"network": "raw", "security": "reality",
+						"sockopt": map[string]any{"V6Only": true},
+						"realitySettings": map[string]any{
+							"target": "ge4.surverssss.pro:443", "serverNames": []any{"ge4.surverssss.pro"},
+							"shortIds": []any{"82f9a18dc918eccf"}, "privateKey": "<secret:reality_private_key>",
+						},
+					},
+				},
+				map[string]any{
+					"tag": "tr-ne1-dir", "listen": "2a05:541:176:3a::1", "port": float64(2053), "protocol": "vless",
+					"streamSettings": map[string]any{
+						"network": "raw", "security": "reality",
+						"sockopt": map[string]any{"V6Only": true},
+						"realitySettings": map[string]any{
+							"target": "[::1]:2053", "serverNames": []any{"ne1.hidenet.xyz"},
+							"shortIds": []any{"3aef47f09d948d62"}, "privateKey": "<secret:reality_private_key>",
+						},
+					},
+				},
+				map[string]any{
+					"tag": "tr-ne1-warp", "listen": "::1", "port": float64(2053), "protocol": "vless",
+					"streamSettings": map[string]any{
+						"network": "raw", "security": "reality",
+						"sockopt": map[string]any{"V6Only": true},
+						"realitySettings": map[string]any{
+							"target": "ne1.hidenet.xyz:443", "serverNames": []any{"ne1.hidenet.xyz"},
+							"shortIds": []any{"2d6a74b813f8fc8e"}, "privateKey": "<secret:reality_private_key>",
+						},
+					},
+				},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+				map[string]any{"tag": "warp-abc", "protocol": "loopback"},
+				map[string]any{"tag": "warp-abc_cf", "protocol": "freedom"},
+			},
+			"routing": map[string]any{
+				"rules": []any{
+					map[string]any{"inboundTag": []any{"warp-abc_dispatch"}, "outboundTag": "warp-abc_cf"},
+					map[string]any{"inboundTag": []any{"tr-ge4"}, "outboundTag": "DIRECT"},
+					map[string]any{"inboundTag": []any{"tr-ne1-dir"}, "outboundTag": "DIRECT"},
+					map[string]any{"inboundTag": []any{"tr-ne1-warp"}, "outboundTag": "warp-abc"},
+				},
+			},
+		},
+	}
+
+	// 1. GE-4: orphaned ::1:2053 must be promoted to dual-stack "::" with V6Only cleared and NO warp outbounds.
+	geCfg, geLive, _, geOutTags, err := buildPerExitNodeConfig(
+		"ge4",
+		nodeMeta{ID: "ge4", Name: "GE-4", Domain: "ge4.surverssss.pro", IP: "194.87.24.221"},
+		transit,
+		nil,
+		[]activeTransitInbound{{NodeID: "ge4", Port: 2053, ShortID: "82f9a18dc918eccf", PrivateKey: priv1, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNoPlaceholders(geCfg); err != nil {
+		t.Fatalf("placeholder leaked in GE-4 config: %v", err)
+	}
+	geIn := geCfg["inbounds"].([]any)[0].(map[string]any)
+	if geIn["listen"] != "::" {
+		t.Fatalf("expected GE-4 listen promoted to '::', got %v", geIn["listen"])
+	}
+	if len(geLive) != 1 || geLive[0].PublicKey != pub1 || geLive[0].ClientUUID != "21b88467-4093-4dc4-a9e7-79557ee86c7b" {
+		t.Fatalf("GE-4 live credentials mismatch: %+v", geLive)
+	}
+	if len(geOutTags) != 1 || geOutTags[0] != "DIRECT" {
+		t.Fatalf("expected GE-4 to strip unused warp outbounds, got %v", geOutTags)
+	}
+
+	// 2. NE-1: dual role keeps public IPv6 + ::1 and includes warp-abc outbounds, and re-applying is idempotent.
+	neCfg, neLive, _, neOutTags, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		nil,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNoPlaceholders(neCfg); err != nil {
+		t.Fatalf("placeholder leaked in NE-1 config: %v", err)
+	}
+	if len(neLive) != 2 || len(neOutTags) != 3 {
+		t.Fatalf("expected 2 inbounds + 3 outbounds on NE-1, got in=%d out=%v", len(neLive), neOutTags)
+	}
+	// Re-building with existingCfg must reuse existing inbounds (still 2, exact same public keys!).
+	neCfg2, neLive2, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		neCfg,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(neCfg2["inbounds"].([]any)) != 2 || neLive2[0].PublicKey != neLive[0].PublicKey || neLive2[1].PublicKey != neLive[1].PublicKey {
+		t.Fatalf("expected idempotent reuse of NE-1 exit inbounds: before=%+v after=%+v", neLive, neLive2)
+	}
+}
