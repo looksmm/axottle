@@ -374,6 +374,18 @@ func (c *Client) recoverApply(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		if !stillApplying {
+			if c.ApplyFailure != nil && a.id != "" {
+				if fail, fErr := c.ApplyFailure(ctx, u.Project, a.flow, a.id); fErr == nil && fail != nil {
+					body, _ := json.Marshal(fail)
+					w.Header().Set(receiptHeader, "verified-failure")
+					w.Header().Set("Cache-Control", "private, no-store")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(fail.HTTPStatus)
+					_, _ = w.Write(body)
+					log.Printf("flow apply failure receipt: flow=%s editor=%s status=%d code=%s elapsed=%s", a.flow, a.mode, fail.HTTPStatus, fail.Code, time.Since(a.start).Round(time.Millisecond))
+					return true
+				}
+			}
 			idleChecks++
 			if idleChecks >= 3 {
 				break

@@ -311,3 +311,143 @@ func TestFastCommitReturnsEarlyWhenEngineStallsInPostChecks(t *testing.T) {
 		t.Fatalf("unexpected body: %s", w.Body.String())
 	}
 }
+
+func TestApplyRecoversConfirmedFailureOnEOF(t *testing.T) {
+	body := `{"expected_compile_plan_id":"p1","expected_compile_revision":"rev-1","force_apply":true}`
+	socket := shortSocket(t)
+	ln, err := ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotReqID atomic.Value
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/connection-units/f":
+			io.WriteString(w, `{"id":"f","project_id":"p","active_version_id":"","draft_version_id":"d1","state":{"applied":{"transition":"failed"}}}`)
+		case "/api/v1/connection-units/f/apply":
+			gotReqID.Store(r.Header.Get("X-Request-ID"))
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		default:
+			w.WriteHeader(404)
+		}
+	})}
+	go srv.Serve(ln)
+	defer func() { srv.Close(); ln.Close() }()
+
+	c, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ApplyReceipt = func(context.Context, string, string, string, string) (*applyreceipt.Result, error) {
+		return nil, nil
+	}
+	c.ApplyFailure = func(_ context.Context, project, flow, reqID string) (*applyreceipt.Failure, error) {
+		if project != "p" || flow != "f" || reqID == "" {
+			return nil, nil
+		}
+		return &applyreceipt.Failure{
+			HTTPStatus:    400,
+			Code:          "flow.apply_failed",
+			Message:       "NODE_LISTENER_CONFLICT",
+			CorrelationID: reqID,
+		}, nil
+	}
+
+	in := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/f/apply", strings.NewReader(body))
+	in = in.WithContext(WithVerifiedLocalApply(in.Context()))
+	in.Header.Set("Origin", "https://panel.test")
+	in.Header.Set("Sec-Fetch-Site", "same-origin")
+	in.Header.Set("Cookie", "session=local")
+	in.Header.Set(receiptHeader, "2")
+	w := httptest.NewRecorder()
+	c.Proxy().ServeHTTP(w, in)
+	if w.Code != 400 || w.Header().Get(receiptHeader) != "verified-failure" {
+		t.Fatalf("expected recovered 400 failure, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "NODE_LISTENER_CONFLICT") {
+		t.Fatalf("expected failure details in body, got %s", w.Body.String())
+	}
+}
+
+func TestApplyFastCommitUsesActiveVersionProbe(t *testing.T) {
+	origDelay, origPoll, origGrace := fastCommitInitialDelay, fastCommitPollInterval, fastCommitGracePeriod
+	fastCommitInitialDelay = 20 * time.Millisecond
+	fastCommitPollInterval = 20 * time.Millisecond
+	fastCommitGracePeriod = 20 * time.Millisecond
+	defer func() {
+		fastCommitInitialDelay, fastCommitPollInterval, fastCommitGracePeriod = origDelay, origPoll, origGrace
+	}()
+
+	body := `{"expected_compile_plan_id":"p1","expected_compile_revision":"rev-1","force_apply":true}`
+	socket := shortSocket(t)
+	ln, err := ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unitGets atomic.Int32
+	var activeVersion atomic.Value
+	activeVersion.Store("v37")
+	releaseEngine := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/connection-units/f":
+			unitGets.Add(1)
+			v := activeVersion.Load().(string)
+			io.WriteString(w, `{"id":"f","project_id":"p","active_version_id":"`+v+`","draft_version_id":"d1","state":{"applied":{"transition":"applying"}}}`)
+		case "/api/v1/connection-units/f/versions/v38":
+			io.WriteString(w, `{"id":"v38","bundle_id":"f","version_number":38,"compile_plan_id":"p1","status":"applied","created_by":"admin","applied_at":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","normalized_model":{"compile_revision":"rev-1","source_draft_version_id":"d1"}}`)
+		case "/api/v1/auth/me":
+			io.WriteString(w, `{"username":"admin"}`)
+		case "/api/v1/connection-units/f/apply":
+			time.Sleep(100 * time.Millisecond)
+			activeVersion.Store("v38")
+			<-releaseEngine
+			w.WriteHeader(200)
+			io.WriteString(w, `{"status":"applied"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})}
+	go srv.Serve(ln)
+	defer func() { close(releaseEngine); srv.Close(); ln.Close() }()
+
+	c, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ApplyReceipt = func(context.Context, string, string, string, string) (*applyreceipt.Result, error) {
+		return nil, nil
+	}
+	var dbProbes atomic.Int32
+	c.ActiveVersion = func(_ context.Context, project, flow string) (string, bool) {
+		if project == "p" && flow == "f" {
+			dbProbes.Add(1)
+			return activeVersion.Load().(string), true
+		}
+		return "", false
+	}
+
+	in := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/f/apply", strings.NewReader(body))
+	in = in.WithContext(WithVerifiedLocalApply(in.Context()))
+	in.Header.Set("Origin", "https://panel.test")
+	in.Header.Set("Sec-Fetch-Site", "same-origin")
+	in.Header.Set("Cookie", "session=local")
+	in.Header.Set(receiptHeader, "2")
+	w := httptest.NewRecorder()
+	c.Proxy().ServeHTTP(w, in)
+	if w.Code != 200 || w.Header().Get(receiptHeader) != "verified" {
+		t.Fatalf("expected fast-commit 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if dbProbes.Load() < 2 {
+		t.Fatalf("expected DB probes to run, got %d", dbProbes.Load())
+	}
+	// Only 2 HTTP GET /connection-units/f calls should happen: before apply + final verification after DB detected change.
+	if got := unitGets.Load(); got > 2 {
+		t.Fatalf("expected at most 2 HTTP unit reads with DB probe active, got %d", got)
+	}
+}

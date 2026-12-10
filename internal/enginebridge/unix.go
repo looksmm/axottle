@@ -84,6 +84,8 @@ type Client struct {
 	applyMu        sync.Mutex
 	activeApplies  map[string]*applyGroup
 	ApplyReceipt   applyreceipt.Reader
+	ApplyFailure   applyreceipt.FailureReader
+	ActiveVersion  applyreceipt.ActiveVersionReader
 	transport      *http.Transport
 	applyTransport *http.Transport
 	identity       *http.Client

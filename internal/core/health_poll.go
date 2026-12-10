@@ -99,8 +99,8 @@ func (s *Server) serveHealthPoll(w http.ResponseWriter, r *http.Request) {
 				if entry.header == nil {
 					delete(polls.entries, key)
 				} else {
-					entry.until = time.Now().Add(5 * time.Second)
-					time.AfterFunc(5*time.Second, func() {
+					entry.until = time.Now().Add(25 * time.Second)
+					time.AfterFunc(25*time.Second, func() {
 						polls.mu.Lock()
 						if polls.entries[key] == entry {
 							delete(polls.entries, key)

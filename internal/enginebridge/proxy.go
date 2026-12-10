@@ -216,9 +216,10 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 				}()
 				apply.ServeHTTP(gw, engineReq)
 			}()
+			initialDelay, pollInterval, gracePeriod := fastCommitInitialDelay, fastCommitPollInterval, fastCommitGracePeriod
 			go func() {
 				defer close(watchDone)
-				timer := time.NewTimer(fastCommitInitialDelay)
+				timer := time.NewTimer(initialDelay)
 				defer timer.Stop()
 				for {
 					select {
@@ -229,12 +230,23 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 					case <-timer.C:
 					}
 					probeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-					probeReq := readerRequest(r, probeCtx)
-					u, ok := slot.readFlow(c, probeReq)
-					if ok && u.Active != "" && u.Active != slot.before.Active {
+					var (
+						u       flowState
+						changed bool
+					)
+					if c.ActiveVersion != nil && slot.before.Project != "" {
+						active, ok := c.ActiveVersion(probeCtx, slot.before.Project, slot.flow)
+						changed = ok && active != "" && active != slot.before.Active
+					} else {
+						probeReq := readerRequest(r, probeCtx)
+						var ok bool
+						u, ok = slot.readFlow(c, probeReq)
+						changed = ok && u.Active != "" && u.Active != slot.before.Active
+					}
+					if changed {
 						// Give Engine a brief grace period to return its native reply.
 						cancel()
-						grace := time.NewTimer(fastCommitGracePeriod)
+						grace := time.NewTimer(gracePeriod)
 						select {
 						case <-proxyDone:
 							grace.Stop()
@@ -266,11 +278,12 @@ func (c *Client) ProjectedProxy(project func(*http.Response) error) http.Handler
 					} else {
 						cancel()
 					}
-					timer.Reset(fastCommitPollInterval)
+					timer.Reset(pollInterval)
 				}
 			}()
 			select {
 			case <-proxyDone:
+				<-watchDone
 				log.Printf("flow apply finished: flow=%s elapsed=%s", slot.flow, time.Since(started).Round(time.Millisecond))
 			case <-watchDone:
 				// If watcher exited without claiming (e.g. client canceled), wait for proxy or return.

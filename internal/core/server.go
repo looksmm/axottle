@@ -100,6 +100,8 @@ func New(cfg Config) (*Server, error) {
 			s.localReality.Database = s.database
 			s.pointJSON = pointjson.New(s.database)
 			client.ApplyReceipt = applyreceipt.Store(s.database)
+			client.ApplyFailure = applyreceipt.FailureStore(s.database)
+			client.ActiveVersion = applyreceipt.ActiveVersionStore(s.database)
 		}
 	}
 	return s, nil

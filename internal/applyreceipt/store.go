@@ -19,7 +19,71 @@ type Result struct {
 	Issues  []string `json:"issues,omitempty"`
 }
 
+type Failure struct {
+	HTTPStatus    int    `json:"-"`
+	Code          string `json:"code"`
+	Message       string `json:"message"`
+	CorrelationID string `json:"correlation_id,omitempty"`
+}
+
 type Reader func(ctx context.Context, project, flow, requestID, version string) (*Result, error)
+type FailureReader func(ctx context.Context, project, flow, requestID string) (*Failure, error)
+type ActiveVersionReader func(ctx context.Context, project, flow string) (string, bool)
+
+// ActiveVersionStore performs a lightweight primary-key lookup so Core can
+// detect a newly committed Flow version without polling Engine over HTTP.
+func ActiveVersionStore(db *sql.DB) ActiveVersionReader {
+	return func(ctx context.Context, project, flow string) (string, bool) {
+		if project == "" || flow == "" {
+			return "", false
+		}
+		var active string
+		err := db.QueryRowContext(ctx,
+			`SELECT coalesce(active_version_id,'') FROM connection_bundles WHERE id=$1 AND project_id=$2`,
+			flow, project,
+		).Scan(&active)
+		if err != nil {
+			return "", false
+		}
+		return active, true
+	}
+}
+
+// FailureStore reads a confirmed apply rejection recorded by Engine in
+// audit_log so Core returns the real 4xx failure instead of a misleading 503
+// when Engine closes the socket after its write timeout.
+func FailureStore(db *sql.DB) FailureReader {
+	return func(ctx context.Context, project, flow, requestID string) (*Failure, error) {
+		if project == "" || flow == "" || requestID == "" {
+			return nil, nil
+		}
+		var f Failure
+		err := db.QueryRowContext(ctx, `
+			SELECT coalesce(NULLIF(a.metadata_json->>'http_status','')::int, 400),
+			       coalesce(NULLIF(a.metadata_json->>'issue_code',''), NULLIF(a.metadata_json->>'reason_code',''), 'flow.apply_failed'),
+			       coalesce(NULLIF(a.summary,''), 'Применение Flow завершилось ошибкой')
+			FROM audit_log a
+			JOIN connection_bundles b ON b.id=a.resource_id AND b.project_id=$1
+			WHERE a.action='connection_units.apply' AND a.status='failed'
+			  AND a.resource_id=$2 AND a.request_id=$3
+			  AND a.metadata_json->>'project_id'=$1
+			  AND a.created_at>=now()-interval '15 minutes'
+			ORDER BY a.created_at DESC LIMIT 1`,
+			project, flow, requestID,
+		).Scan(&f.HTTPStatus, &f.Code, &f.Message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if f.HTTPStatus < 400 || f.HTTPStatus >= 600 || f.HTTPStatus == 503 {
+			f.HTTPStatus = 400
+		}
+		f.CorrelationID = requestID
+		return &f, nil
+	}
+}
 
 func Store(db *sql.DB) Reader {
 	return func(ctx context.Context, project, flow, requestID, version string) (*Result, error) {
