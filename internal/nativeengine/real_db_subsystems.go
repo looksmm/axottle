@@ -537,13 +537,28 @@ func (a *APIPlane) handleGetAbusePolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	pol := map[string]any{
-		"mode":                     "monitor",
-		"evidence_retention_days":  30,
-		"telegram_alerts_enabled":  false,
-		"signal_collector":         map[string]any{"enabled": false},
-		"smtp_lockdown":            map[string]any{"enabled": false, "blocked_ports": []int{25, 465, 587, 2525}},
-		"port_scan_detection":      map[string]any{"enabled": false},
-		"amplification_protection": map[string]any{"enabled": false},
+		"mode":                                       "require_confirmation",
+		"gc_idle_sec":                                14400,
+		"evidence_retention_days":                    30,
+		"telegram_alerts_enabled":                    false,
+		"auto_limit_enabled":                         false,
+		"auto_quarantine_enabled":                    false,
+		"auto_disable_user_enabled":                  false,
+		"max_auto_slowdown_minutes":                  240,
+		"min_allowed_rate_kbps":                      512,
+		"detector_interval_sec":                      86400,
+		"e_agent_report_enabled":                     false,
+		"require_confirmation_for_destructive_actions": true,
+		"forbidden_actions":                          []string{"disable_user", "revoke_subscription"},
+		"require_confirmation":                       []string{"temporary_slowdown", "soft_quarantine"},
+		"bandwidth_thresholds":                       map[string]any{"spike_bps": 200000000, "window_sec": 300, "sustained_bps": 800000000},
+		"conntrack_thresholds":                       map[string]any{"count": 5000},
+		"signal_collector":                           map[string]any{"enabled": false, "privacy_mode": true, "evidence_retention_days": 30, "collection_window_seconds": 300, "max_unique_ports_per_window": 100, "max_new_connections_per_minute": 600, "max_unique_destinations_per_window": 250},
+		"smtp_lockdown":                              map[string]any{"scope": "all_users", "action": "block", "enabled": false, "blocked_ports": []int{25, 465, 587, 2525}, "exceptions_users": []string{}, "exceptions_squads": []string{}},
+		"port_scan_detection":                        map[string]any{"action": "temporary_slowdown", "enabled": false, "window_seconds": 300, "severity_threshold": "high", "unique_ips_threshold": 250, "unique_ports_threshold": 100, "new_connections_threshold": 600},
+		"amplification_protection":                   map[string]any{"action": "temporary_slowdown", "enabled": false, "blocked_udp_ports": []int{19, 53, 123, 1900, 11211}, "udp_fanout_threshold": 300, "packet_rate_threshold": 10000, "unique_destination_threshold": 500},
+		"botnet_detection":                           map[string]any{"action": "temporary_slowdown", "enabled": false, "score_threshold": 75, "threat_categories": []string{"mining_pool", "beacon", "malware_c2"}, "suspicious_port_patterns": []int{3333, 4444, 5555, 7777, 14444}, "suspicious_domain_patterns": []string{}},
+		"proxy_resale_detection":                     map[string]any{"action": "request_e_report", "enabled": false, "max_asn_per_day": 6, "max_devices_per_user": 5, "max_countries_per_day": 4, "max_concurrent_ips_per_user": 8, "traffic_pattern_score_threshold": 80},
 	}
 	var raw []byte
 	if err := a.db.QueryRowContext(r.Context(), `SELECT policy_json FROM abuse_policy ORDER BY id ASC LIMIT 1`).Scan(&raw); err == nil {
