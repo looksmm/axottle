@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -27,28 +26,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	case r.Method == http.MethodPost && p == "/api/v1/auth/change-password":
 		a.handleChangePassword(w, r)
 		return true
-	case r.Method == http.MethodGet && p == "/api/v1/auth/accounts":
-		a.handleListAccounts(w, r)
-		return true
-	case r.Method == http.MethodPost && p == "/api/v1/auth/accounts":
-		a.handleCreateAccount(w, r)
-		return true
-	case strings.HasPrefix(p, "/api/v1/auth/accounts/"):
-		id := strings.TrimPrefix(p, "/api/v1/auth/accounts/")
-		if !strings.Contains(id, "/") && agentIDPattern.MatchString(id) {
-			if r.Method == http.MethodGet {
-				a.handleGetAccount(w, r, id)
-				return true
-			}
-			if r.Method == http.MethodPatch {
-				a.handleUpdateAccount(w, r, id)
-				return true
-			}
-			if r.Method == http.MethodDelete {
-				a.handleDeleteAccount(w, r, id)
-				return true
-			}
-		}
 	case strings.HasPrefix(p, "/api/v1/auth/totp"):
 		op, ok := a.requireOperator(w, r)
 		if !ok {
@@ -443,7 +420,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 			return true
 		}
 		perms := op.Permissions
-		if op.IsAdmin || op.IsBootstrapSuperuser || len(perms) == 0 {
+		if op.IsAdmin {
 			perms = []string{"*", "support.view", "support.manage", "support.operate", "support.settings", "support.ai"}
 		}
 		w.Header().Set("X-Axottle-Engine", "native-go")
@@ -464,7 +441,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		strings.HasPrefix(p, "/api/v1/decoy/") ||
 		strings.HasPrefix(p, "/api/v1/geo-assets/") ||
 		strings.HasPrefix(p, "/api/v1/integrations/cloudflare") ||
-		strings.HasPrefix(p, "/api/v1/setup/") ||
 		strings.HasPrefix(p, "/api/v1/settings/") ||
 		strings.HasPrefix(p, "/api/v1/security-profiles") ||
 		strings.HasPrefix(p, "/api/v1/transit-pool-policies") ||
@@ -533,190 +509,6 @@ func (a *APIPlane) handleChangePassword(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password changed"})
-}
-
-func (a *APIPlane) handleListAccounts(w http.ResponseWriter, r *http.Request) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("accounts.manage") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
-		return
-	}
-	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT id, username, coalesce(display_name,''), coalesce(role,'operator'), coalesce(status,'active'),
-		       coalesce(is_bootstrap_superuser,false), coalesce(global_projects,false),
-		       coalesce(permissions::text,'[]'), created_at, last_login_at
-		FROM admins ORDER BY created_at ASC`)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "accounts unavailable"})
-		return
-	}
-	defer rows.Close()
-	list := make([]map[string]any, 0)
-	for rows.Next() {
-		var id, user, disp, role, st, permsRaw string
-		var super, global bool
-		var created time.Time
-		var lastLogin sql.NullTime
-		if rows.Scan(&id, &user, &disp, &role, &st, &super, &global, &permsRaw, &created, &lastLogin) == nil {
-			perms := []string{}
-			_ = json.Unmarshal([]byte(permsRaw), &perms)
-			item := map[string]any{
-				"id": id, "username": user, "display_name": disp, "role": role, "status": st,
-				"is_bootstrap_superuser": super, "global_projects": global, "permissions": perms, "created_at": created,
-			}
-			if lastLogin.Valid {
-				item["last_login_at"] = lastLogin.Time
-			}
-			list = append(list, item)
-		}
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": list, "items": list})
-}
-
-func (a *APIPlane) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("accounts.manage") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
-		return
-	}
-	var req struct {
-		Username       string   `json:"username"`
-		Password       string   `json:"password"`
-		DisplayName    string   `json:"display_name"`
-		Role           string   `json:"role"`
-		GlobalProjects bool     `json:"global_projects"`
-		Permissions    []string `json:"permissions"`
-	}
-	if err := decodeJSONLimit(r, &req, 16<<10); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Password) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password (min 8 chars) are required"})
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
-		return
-	}
-	role := strings.TrimSpace(req.Role)
-	if role == "" {
-		role = "operator"
-	}
-	perms := req.Permissions
-	if perms == nil {
-		perms = []string{}
-	}
-	permsJSON, _ := json.Marshal(perms)
-	id := "adm_" + randomHex(12)
-	_, err = a.db.ExecContext(r.Context(), `
-		INSERT INTO admins (id, username, password_hash, role, display_name, status, is_bootstrap_superuser, global_projects, permissions, created_at)
-		VALUES ($1, $2, $3, $4, $5, 'active', false, $6, $7::jsonb, now())`,
-		id, strings.TrimSpace(req.Username), string(hash), role, strings.TrimSpace(req.DisplayName), req.GlobalProjects, string(permsJSON),
-	)
-	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "account already exists"})
-		return
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "username": strings.TrimSpace(req.Username), "role": role})
-}
-
-func (a *APIPlane) handleGetAccount(w http.ResponseWriter, r *http.Request, id string) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("accounts.manage") && op.ID != id {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
-		return
-	}
-	var user, disp, role, st, permsRaw string
-	var super, global bool
-	var created time.Time
-	var lastLogin sql.NullTime
-	err := a.db.QueryRowContext(r.Context(), `
-		SELECT username, coalesce(display_name,''), coalesce(role,'operator'), coalesce(status,'active'),
-		       coalesce(is_bootstrap_superuser,false), coalesce(global_projects,false),
-		       coalesce(permissions::text,'[]'), created_at, last_login_at
-		FROM admins WHERE id = $1`, id,
-	).Scan(&user, &disp, &role, &st, &super, &global, &permsRaw, &created, &lastLogin)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "account not found"})
-		return
-	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "account lookup failed"})
-		return
-	}
-	perms := []string{}
-	_ = json.Unmarshal([]byte(permsRaw), &perms)
-	item := map[string]any{
-		"id": id, "username": user, "display_name": disp, "role": role, "status": st,
-		"is_bootstrap_superuser": super, "global_projects": global, "permissions": perms, "created_at": created,
-	}
-	if lastLogin.Valid {
-		item["last_login_at"] = lastLogin.Time
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, item)
-}
-
-func (a *APIPlane) handleUpdateAccount(w http.ResponseWriter, r *http.Request, id string) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("accounts.manage") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
-		return
-	}
-	var body map[string]any
-	if err := decodeJSONLimit(r, &body, 16<<10); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
-		return
-	}
-	var permsRaw string
-	if p, ok := body["permissions"].([]any); ok {
-		b, _ := json.Marshal(p)
-		permsRaw = string(b)
-	}
-	_, err := a.db.ExecContext(r.Context(), `
-		UPDATE admins
-		SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END,
-		    role = CASE WHEN $4 <> '' THEN $4 ELSE role END,
-		    status = CASE WHEN $5 <> '' THEN $5 ELSE status END,
-		    permissions = CASE WHEN $6 <> '' THEN $6::jsonb ELSE permissions END
-		WHERE id = $1`,
-		id, hasKey(body, "display_name"), strField(body, "display_name"), strField(body, "role"), strField(body, "status"), permsRaw,
-	)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
-		return
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
-}
-
-func (a *APIPlane) handleDeleteAccount(w http.ResponseWriter, r *http.Request, id string) {
-	op, ok := a.requireOperator(w, r)
-	if !ok {
-		return
-	}
-	if !op.Can("accounts.manage") || id == op.ID {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cannot delete account"})
-		return
-	}
-	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM admins WHERE id = $1 AND NOT is_bootstrap_superuser`, id); err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "delete refused"})
-		return
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
 func (a *APIPlane) handleCreateProject(w http.ResponseWriter, r *http.Request) {

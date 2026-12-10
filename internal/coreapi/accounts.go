@@ -67,7 +67,7 @@ func (s *Server) accountView(r *http.Request, a auth.Admin) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	if actor := auth.AdminFromContext(r.Context()); actor != nil && !actor.IsBootstrapSuperuser {
+	if actor := auth.AdminFromContext(r.Context()); actor != nil && !actor.IsBootstrapSuperuser && projects.ID(r.Context()) != "" {
 		v["project_ids"] = []string{projects.ID(r.Context())}
 		delete(v, "last_login_at")
 		delete(v, "has_password")
@@ -76,6 +76,37 @@ func (s *Server) accountView(r *http.Request, a auth.Admin) (map[string]any, err
 	v["project_ids"] = ids
 	v["auth_methods"] = map[string]bool{"password": a.HasPassword, "totp": totp.Enabled}
 	return v, nil
+}
+
+func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
+	actor := auth.AdminFromContext(r.Context())
+	id := r.PathValue("id")
+	if actor.ID != id {
+		if !actor.Can(auth.PermAccountsManage) {
+			failure(w, 403, "permission required")
+			return
+		}
+		var ok bool
+		r, ok = s.accountWorkspace(w, r)
+		if !ok {
+			return
+		}
+		if err := projects.RequireAccount(r.Context(), s.db.DB, id); err != nil {
+			accountError(w, err)
+			return
+		}
+	}
+	a, err := s.auth.GetAccount(r.Context(), id)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	view, err := s.accountView(r, *a)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	respond(w, 200, view)
 }
 
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {

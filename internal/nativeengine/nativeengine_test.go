@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 func TestAgentPlaneNotifyAndTaskDoneWakeup(t *testing.T) {
@@ -71,7 +73,7 @@ func TestAgentPlaneRejectsUnauthorizedRequests(t *testing.T) {
 }
 
 func TestOperatorPermissionsAndProjectAccess(t *testing.T) {
-	super := &Operator{ID: "adm_1", Role: "admin", IsBootstrapSuperuser: true}
+	super := &Operator{ID: "adm_1", Role: "admin", IsBootstrapSuperuser: true, Permissions: []string{"*"}}
 	if !super.Can("nodes.operate") || !super.CanAccessProject("project_any") {
 		t.Fatal("bootstrap superuser should have full access")
 	}
@@ -87,6 +89,19 @@ func TestOperatorPermissionsAndProjectAccess(t *testing.T) {
 	}
 	if !scoped.CanAccessProject("proj_a") || scoped.CanAccessProject("proj_b") {
 		t.Fatal("scoped operator project check failed")
+	}
+}
+
+func TestNativePermissionModel(t *testing.T) {
+	for _, op := range []Operator{{Role: "admin"}, {Permissions: []string{"*"}}, {Permissions: []string{"global.admin"}}, {IsBootstrapSuperuser: true, Permissions: []string{"*"}}} {
+		a := auth.Admin{Permissions: op.Permissions, IsBootstrapSuperuser: op.IsBootstrapSuperuser}
+		for _, group := range auth.PermissionRegistry() {
+			for _, p := range group.Permissions {
+				if op.Can(string(p)) != a.Can(p) {
+					t.Fatalf("role %s grants %v: %s", op.Role, op.Permissions, p)
+				}
+			}
+		}
 	}
 }
 
@@ -187,7 +202,7 @@ func TestAPIPlaneHandlesTargetRoutesOnly(t *testing.T) {
 		{http.MethodGet, "/api/v1/backups/restore-status", true},
 		{http.MethodGet, "/api/v1/auth/totp", true},
 		{http.MethodGet, "/api/v1/auth/telegram", true},
-		{http.MethodGet, "/api/v1/auth/accounts", true},
+		{http.MethodGet, "/api/v1/auth/accounts", false},
 		{http.MethodGet, "/api/v1/search", true},
 		{http.MethodGet, "/api/v1/panel/version", true},
 		{http.MethodGet, "/api/v1/panel/check", true},

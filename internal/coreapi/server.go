@@ -156,6 +156,7 @@ func (s *Server) routes() {
 	private.HandleFunc("GET /api/v1/auth/permissions", s.permissions)
 	private.HandleFunc("GET /api/v1/auth/accounts", s.guard(auth.PermAccountsManage, s.listAccounts))
 	private.HandleFunc("POST /api/v1/auth/accounts", s.guard(auth.PermAccountsManage, s.createAccount))
+	private.HandleFunc("GET /api/v1/auth/accounts/{id}", s.getAccount)
 	private.HandleFunc("PATCH /api/v1/auth/accounts/{id}", s.guard(auth.PermAccountsManage, s.updateAccount))
 	private.HandleFunc("DELETE /api/v1/auth/accounts/{id}", s.guard(auth.PermAccountsManage, s.deleteAccount))
 	private.HandleFunc("POST /api/v1/auth/logout", s.sessions.Logout)

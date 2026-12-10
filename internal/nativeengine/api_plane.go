@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 const (
@@ -48,10 +50,8 @@ func (o *Operator) Can(perm string) bool {
 	if o == nil {
 		return false
 	}
-	if o.IsBootstrapSuperuser || o.IsAdmin || o.Role == "admin" || o.Role == "owner" || o.Role == "superadmin" {
-		return true
-	}
-	return slices.Contains(o.Permissions, perm) || slices.Contains(o.Permissions, "*")
+	admin := auth.Admin{Permissions: o.Permissions, IsBootstrapSuperuser: o.IsBootstrapSuperuser}
+	return admin.Can(auth.Permission(perm))
 }
 
 func (o *Operator) CanAccessProject(projectID string) bool {
@@ -64,21 +64,12 @@ func (o *Operator) CanAccessProject(projectID string) bool {
 	return slices.Contains(o.ProjectIDs, projectID)
 }
 
-type cachedSession struct {
-	op         *Operator
-	expiresAt  time.Time
-	verifiedAt time.Time
-}
-
 // APIPlane natively serves high-frequency panel API endpoints directly from
 // Postgres (auth/me, projects, node agent, task queue async/sync, metrics, services)
 // so core requests no longer depend on the closed Axottle Engine.
 type APIPlane struct {
 	db     *sql.DB
 	agents *AgentPlane
-
-	mu       sync.RWMutex
-	sessions map[[32]byte]cachedSession
 
 	regionMu        sync.Mutex
 	pendingRegions  map[string]*RegionCheckJob
@@ -95,9 +86,8 @@ func NewAPIPlane(db *sql.DB, agents *AgentPlane) *APIPlane {
 		return nil
 	}
 	return &APIPlane{
-		db:       db,
-		agents:   agents,
-		sessions: make(map[[32]byte]cachedSession),
+		db:     db,
+		agents: agents,
 	}
 }
 
@@ -307,22 +297,13 @@ func sameOriginWrite(r *http.Request) bool {
 	return false
 }
 
-// AuthenticateOperator validates the session token against Postgres (cached 30s).
+// AuthenticateOperator validates the session token against Postgres.
 func (a *APIPlane) AuthenticateOperator(r *http.Request) (*Operator, bool, bool) {
 	token, viaCookie := extractOperatorToken(r)
 	if token == "" {
 		return nil, false, false
 	}
 	sum := sha256.Sum256([]byte(token))
-	now := time.Now()
-
-	a.mu.RLock()
-	cached, found := a.sessions[sum]
-	a.mu.RUnlock()
-	if found && now.Before(cached.expiresAt) && now.Sub(cached.verifiedAt) < 30*time.Second {
-		return cached.op, viaCookie, true
-	}
-
 	tokHash := hex.EncodeToString(sum[:])
 	ctx := r.Context()
 	var op Operator
@@ -332,7 +313,7 @@ func (a *APIPlane) AuthenticateOperator(r *http.Request) (*Operator, bool, bool)
 	err := a.db.QueryRowContext(ctx, `
 		SELECT a.id, a.username, coalesce(a.display_name,''), coalesce(a.role,'admin'),
 		       coalesce(a.status,'active'), coalesce(a.is_bootstrap_superuser,false),
-		       coalesce(a.global_projects,true), coalesce(a.permissions::text,'[]'),
+		       coalesce(a.global_projects,false), coalesce(a.permissions::text,'[]'),
 		       coalesce(a.password_hash,''), a.created_at, a.last_login_at, s.expires_at,
 		       EXISTS(SELECT 1 FROM admin_totp t WHERE t.admin_id = a.id AND t.confirmed_at IS NOT NULL)
 		FROM sessions s
@@ -355,9 +336,11 @@ func (a *APIPlane) AuthenticateOperator(r *http.Request) (*Operator, bool, bool)
 		op.LastLoginAt = &t
 	}
 	op.HasPassword = pwdHash != ""
-	op.IsAdmin = op.IsBootstrapSuperuser || op.Role == "admin" || op.Role == "owner" || op.Role == "superadmin"
 	op.Permissions = []string{}
-	_ = json.Unmarshal([]byte(permsRaw), &op.Permissions)
+	if json.Unmarshal([]byte(permsRaw), &op.Permissions) != nil {
+		return nil, false, false
+	}
+	op.IsAdmin = (&auth.Admin{Permissions: op.Permissions, IsBootstrapSuperuser: op.IsBootstrapSuperuser}).FullAccess()
 
 	op.ProjectIDs = []string{}
 	rows, err := a.db.QueryContext(ctx, `SELECT project_id FROM admin_projects WHERE admin_id = $1 ORDER BY project_id`, op.ID)
@@ -371,12 +354,6 @@ func (a *APIPlane) AuthenticateOperator(r *http.Request) (*Operator, bool, bool)
 		_ = rows.Close()
 	}
 
-	a.mu.Lock()
-	if len(a.sessions) > 1024 {
-		clear(a.sessions)
-	}
-	a.sessions[sum] = cachedSession{op: &op, expiresAt: expiresAt, verifiedAt: now}
-	a.mu.Unlock()
 	return &op, viaCookie, true
 }
 
@@ -412,9 +389,6 @@ func (a *APIPlane) handleLogout(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256([]byte(token))
 		tokHash := hex.EncodeToString(sum[:])
 		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE token_hash = $1`, tokHash)
-		a.mu.Lock()
-		delete(a.sessions, sum)
-		a.mu.Unlock()
 	}
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	for _, name := range []string{sessionCookieName, authFlagCookieName} {
