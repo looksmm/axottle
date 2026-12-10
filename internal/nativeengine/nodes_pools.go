@@ -126,18 +126,41 @@ func (a *APIPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
 		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
-		       coalesce(n.node_type,''), coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.traffic_status,''), coalesce(n.source,'manual'), coalesce(n.management_mode,'managed'),
+		       coalesce(n.runtime_mode,''), coalesce(n.node_type,''),
+		       coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.location_json::text,'{}'),
+		       coalesce(n.ssh_port,22), coalesce(n.ssh_user,'root'), coalesce(n.ssh_auth_mode,'key'),
+		       coalesce(n.node_port,2222), coalesce(n.config_profile_uuid,''),
+		       coalesce(n.dns_mode,'manual'), coalesce(n.cert_mode,'none'), coalesce(n.domain_source,''),
+		       coalesce(n.domain_config_json::text,'{}'),
+		       coalesce(n.security_profile_id,''),
+		       coalesce(n.monitoring_config_json::text,'{}'), coalesce(n.recovery_config_json::text,'{}'),
+		       coalesce(n.custom_geo_files::text,'[]'),
+		       coalesce(n.weight,100), coalesce(n.priority,0), coalesce(n.uplink_mbps,0),
+		       coalesce(n.provider_plugin_id,''), coalesce(n.provider_instance_id,''),
+		       coalesce(n.provisioning_mode,'manual'), coalesce(n.provider_bundle_id,''),
+		       coalesce(n.provider_account_id,''), coalesce(n.provider_resource_id,''), coalesce(n.provider_plan_code,''),
 		       coalesce(n.notes,''), coalesce(n.tags_json::text,'[]'), coalesce(n.pools_json::text,'[]'),
 		       coalesce(n.cert_issuer,''), n.cert_not_after, coalesce(n.cert_days_left, 0), coalesce(n.cert_source,''),
+		       n.cert_checked_at, coalesce(n.cert_last_error,''),
+		       coalesce(n.last_security_check_status,''), coalesce(n.last_security_check_error,''),
+		       coalesce(n.last_security_services_overall,''), coalesce(n.last_security_services_report_json::text,'{}'),
 		       coalesce(n.project_id,''), n.created_at, n.updated_at,
-		       coalesce(a.status, ncs.agent_status, 'not_installed') AS ag_status,
+		       coalesce(a.status, ncs.agent_status, n.agent_status, 'not_installed') AS ag_status,
 		       coalesce(a.agent_version, '') AS ag_version,
+		       coalesce(a.os_family, n.os_family, '') AS os_family,
 		       coalesce(a.os_distro, n.os_distro, '') AS os_distro,
+		       coalesce(a.os_version, n.os_version, '') AS os_version,
+		       coalesce(a.kernel_version, n.kernel_version, '') AS kernel_version,
 		       coalesce(a.arch, n.arch, '') AS arch,
+		       coalesce(a.capabilities_json::text, n.capabilities_json::text, '{}') AS caps_json,
 		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
+		       coalesce(ncs.remnawave_status, '') AS rw_status,
+		       coalesce(ncs.services_json::text, '{}') AS svcs_json,
 		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
 		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
-		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at)
+		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at, n.last_seen_at)
 		FROM nodes n
 		LEFT JOIN agents a ON a.node_id = n.id
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
@@ -174,18 +197,41 @@ func (a *APIPlane) handleGetNode(w http.ResponseWriter, r *http.Request, nodeID 
 	row := a.db.QueryRowContext(r.Context(), `
 		SELECT n.id, n.name, coalesce(n.display_name,''), coalesce(n.ip,''), coalesce(n.domain,''),
 		       coalesce(n.remnawave_node_id,''), coalesce(n.connection_id,''), coalesce(n.status,'active'),
-		       coalesce(n.node_type,''), coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.traffic_status,''), coalesce(n.source,'manual'), coalesce(n.management_mode,'managed'),
+		       coalesce(n.runtime_mode,''), coalesce(n.node_type,''),
+		       coalesce(n.country_code,''), coalesce(n.country_name,''), coalesce(n.city,''),
+		       coalesce(n.location_json::text,'{}'),
+		       coalesce(n.ssh_port,22), coalesce(n.ssh_user,'root'), coalesce(n.ssh_auth_mode,'key'),
+		       coalesce(n.node_port,2222), coalesce(n.config_profile_uuid,''),
+		       coalesce(n.dns_mode,'manual'), coalesce(n.cert_mode,'none'), coalesce(n.domain_source,''),
+		       coalesce(n.domain_config_json::text,'{}'),
+		       coalesce(n.security_profile_id,''),
+		       coalesce(n.monitoring_config_json::text,'{}'), coalesce(n.recovery_config_json::text,'{}'),
+		       coalesce(n.custom_geo_files::text,'[]'),
+		       coalesce(n.weight,100), coalesce(n.priority,0), coalesce(n.uplink_mbps,0),
+		       coalesce(n.provider_plugin_id,''), coalesce(n.provider_instance_id,''),
+		       coalesce(n.provisioning_mode,'manual'), coalesce(n.provider_bundle_id,''),
+		       coalesce(n.provider_account_id,''), coalesce(n.provider_resource_id,''), coalesce(n.provider_plan_code,''),
 		       coalesce(n.notes,''), coalesce(n.tags_json::text,'[]'), coalesce(n.pools_json::text,'[]'),
 		       coalesce(n.cert_issuer,''), n.cert_not_after, coalesce(n.cert_days_left, 0), coalesce(n.cert_source,''),
+		       n.cert_checked_at, coalesce(n.cert_last_error,''),
+		       coalesce(n.last_security_check_status,''), coalesce(n.last_security_check_error,''),
+		       coalesce(n.last_security_services_overall,''), coalesce(n.last_security_services_report_json::text,'{}'),
 		       coalesce(n.project_id,''), n.created_at, n.updated_at,
-		       coalesce(a.status, ncs.agent_status, 'not_installed') AS ag_status,
+		       coalesce(a.status, ncs.agent_status, n.agent_status, 'not_installed') AS ag_status,
 		       coalesce(a.agent_version, '') AS ag_version,
+		       coalesce(a.os_family, n.os_family, '') AS os_family,
 		       coalesce(a.os_distro, n.os_distro, '') AS os_distro,
+		       coalesce(a.os_version, n.os_version, '') AS os_version,
+		       coalesce(a.kernel_version, n.kernel_version, '') AS kernel_version,
 		       coalesce(a.arch, n.arch, '') AS arch,
+		       coalesce(a.capabilities_json::text, n.capabilities_json::text, '{}') AS caps_json,
 		       coalesce(ncs.health_status, n.health_status, 'unknown') AS health_st,
+		       coalesce(ncs.remnawave_status, '') AS rw_status,
+		       coalesce(ncs.services_json::text, '{}') AS svcs_json,
 		       coalesce(ncs.cpu_percent, 0), coalesce(ncs.mem_percent, 0), coalesce(ncs.disk_percent, 0),
 		       coalesce(ncs.load_avg_1, 0), coalesce(ncs.uptime_seconds, 0),
-		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at)
+		       coalesce(a.last_heartbeat_at, ncs.last_heartbeat_at, n.last_seen_at)
 		FROM nodes n
 		LEFT JOIN agents a ON a.node_id = n.id
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
@@ -199,19 +245,43 @@ func (a *APIPlane) handleGetNode(w http.ResponseWriter, r *http.Request, nodeID 
 	writeJSON(w, http.StatusOK, item)
 }
 
+func countryCodeToFlag(cc string) string {
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
+		return ""
+	}
+	return string([]rune{rune(0x1F1E6 + int(cc[0]-'A')), rune(0x1F1E6 + int(cc[1]-'A'))})
+}
+
 func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
-	var id, name, displayName, ip, domain, rwID, connID, status, nodeType, cc, cn, city, notes string
-	var tagsRaw, poolsRaw, certIssuer, certSource, projID, agStatus, agVer, osDistro, arch, healthSt string
-	var certDays int
-	var certNotAfter, lastHB sql.NullTime
+	var id, name, displayName, ip, domain, rwID, connID, status string
+	var trafficSt, source, mgmtMode, runtimeMode, nodeType, cc, cn, city, locRaw string
+	var sshPort, nodePort, weight, priority, uplinkMbps, certDays int
+	var sshUser, sshAuthMode, cfgProfUUID, dnsMode, certMode, domSource, domCfgRaw string
+	var secProfID, monCfgRaw, recCfgRaw, geoFilesRaw string
+	var provPluginID, provInstID, provMode, provBundleID, provAcctID, provResID, provPlanCode string
+	var notes, tagsRaw, poolsRaw, certIssuer, certSource, certLastErr string
+	var lastSecSt, lastSecErr, lastSecSvcOverall, lastSecSvcRepRaw, projID string
+	var agStatus, agVer, osFamily, osDistro, osVersion, kernelVer, arch, capsRaw, healthSt, rwStatus, svcsRaw string
+	var certNotAfter, certCheckedAt, lastHB sql.NullTime
 	var createdAt, updatedAt time.Time
 	var cpu, mem, disk, l1 float64
 	var up int64
 	err := s.Scan(
-		&id, &name, &displayName, &ip, &domain, &rwID, &connID, &status, &nodeType,
-		&cc, &cn, &city, &notes, &tagsRaw, &poolsRaw, &certIssuer, &certNotAfter,
-		&certDays, &certSource, &projID, &createdAt, &updatedAt,
-		&agStatus, &agVer, &osDistro, &arch, &healthSt,
+		&id, &name, &displayName, &ip, &domain, &rwID, &connID, &status,
+		&trafficSt, &source, &mgmtMode, &runtimeMode, &nodeType,
+		&cc, &cn, &city, &locRaw,
+		&sshPort, &sshUser, &sshAuthMode, &nodePort, &cfgProfUUID,
+		&dnsMode, &certMode, &domSource, &domCfgRaw,
+		&secProfID, &monCfgRaw, &recCfgRaw, &geoFilesRaw,
+		&weight, &priority, &uplinkMbps,
+		&provPluginID, &provInstID, &provMode, &provBundleID, &provAcctID, &provResID, &provPlanCode,
+		&notes, &tagsRaw, &poolsRaw,
+		&certIssuer, &certNotAfter, &certDays, &certSource, &certCheckedAt, &certLastErr,
+		&lastSecSt, &lastSecErr, &lastSecSvcOverall, &lastSecSvcRepRaw,
+		&projID, &createdAt, &updatedAt,
+		&agStatus, &agVer, &osFamily, &osDistro, &osVersion, &kernelVer, &arch, &capsRaw,
+		&healthSt, &rwStatus, &svcsRaw,
 		&cpu, &mem, &disk, &l1, &up, &lastHB,
 	)
 	if err != nil {
@@ -219,43 +289,127 @@ func scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	}
 	tags := []any{}
 	pools := []any{}
+	geoFiles := []any{}
+	loc := map[string]any{}
+	domCfg := map[string]any{}
+	monCfg := map[string]any{}
+	recCfg := map[string]any{}
+	caps := map[string]any{}
+	svcs := map[string]any{}
+	secRep := map[string]any{}
 	_ = json.Unmarshal([]byte(tagsRaw), &tags)
 	_ = json.Unmarshal([]byte(poolsRaw), &pools)
+	_ = json.Unmarshal([]byte(geoFilesRaw), &geoFiles)
+	_ = json.Unmarshal([]byte(locRaw), &loc)
+	_ = json.Unmarshal([]byte(domCfgRaw), &domCfg)
+	_ = json.Unmarshal([]byte(monCfgRaw), &monCfg)
+	_ = json.Unmarshal([]byte(recCfgRaw), &recCfg)
+	_ = json.Unmarshal([]byte(capsRaw), &caps)
+	_ = json.Unmarshal([]byte(svcsRaw), &svcs)
+	_ = json.Unmarshal([]byte(lastSecSvcRepRaw), &secRep)
+
+	// Reconcile country_code between column and location_json so flag icons always appear.
+	if cc == "" {
+		if v, ok := loc["country_code"].(string); ok && v != "" {
+			cc = v
+		} else if v, ok := loc["country"].(string); ok && len(strings.TrimSpace(v)) == 2 {
+			cc = strings.ToUpper(strings.TrimSpace(v))
+		}
+	}
+	if cc != "" {
+		if _, ok := loc["country_code"]; !ok {
+			loc["country_code"] = cc
+		}
+		if _, ok := loc["country"]; !ok {
+			loc["country"] = cc
+		}
+	}
+	if city != "" {
+		if _, ok := loc["city"]; !ok {
+			loc["city"] = city
+		}
+	}
+	flag := countryCodeToFlag(cc)
+
 	item := map[string]any{
-		"id":                id,
-		"name":              name,
-		"display_name":      displayName,
-		"ip":                ip,
-		"domain":            domain,
-		"remnawave_node_id": rwID,
-		"connection_id":     connID,
-		"status":            status,
-		"node_type":         nodeType,
-		"country_code":      cc,
-		"country_name":      cn,
-		"city":              city,
-		"notes":             notes,
-		"tags":              tags,
-		"pools":             pools,
-		"cert_issuer":       certIssuer,
-		"cert_days_left":    certDays,
-		"cert_source":       certSource,
-		"project_id":        projID,
-		"agent_status":      agStatus,
-		"agent_version":     agVer,
-		"os_distro":         osDistro,
-		"arch":              arch,
-		"health_status":     healthSt,
-		"cpu_percent":       cpu,
-		"mem_percent":       mem,
-		"disk_percent":      disk,
-		"load_avg_1":        l1,
-		"uptime_seconds":    up,
-		"created_at":        createdAt,
-		"updated_at":        updatedAt,
+		"id":                             id,
+		"name":                           name,
+		"display_name":                   displayName,
+		"ip":                             ip,
+		"domain":                         domain,
+		"remnawave_node_id":              rwID,
+		"connection_id":                  connID,
+		"status":                         status,
+		"traffic_status":                 trafficSt,
+		"source":                         source,
+		"management_mode":                mgmtMode,
+		"runtime_mode":                   runtimeMode,
+		"node_type":                      nodeType,
+		"country":                        cc,
+		"country_code":                   cc,
+		"country_name":                   cn,
+		"country_flag":                   flag,
+		"city":                           city,
+		"location":                       loc,
+		"ssh_port":                       sshPort,
+		"ssh_user":                       sshUser,
+		"ssh_auth_mode":                  sshAuthMode,
+		"node_port":                      nodePort,
+		"config_profile_uuid":            cfgProfUUID,
+		"dns_mode":                       dnsMode,
+		"cert_mode":                      certMode,
+		"domain_source":                  domSource,
+		"domain_config":                  domCfg,
+		"security_profile_id":            secProfID,
+		"monitoring_config":              monCfg,
+		"recovery_config":                recCfg,
+		"custom_geo_files":               geoFiles,
+		"weight":                         weight,
+		"priority":                       priority,
+		"uplink_mbps":                    uplinkMbps,
+		"provider_plugin_id":             provPluginID,
+		"provider_instance_id":           provInstID,
+		"provisioning_mode":              provMode,
+		"provider_bundle_id":             provBundleID,
+		"provider_account_id":            provAcctID,
+		"provider_resource_id":           provResID,
+		"provider_plan_code":             provPlanCode,
+		"notes":                          notes,
+		"tags":                           tags,
+		"pools":                          pools,
+		"cert_issuer":                    certIssuer,
+		"cert_days_left":                 certDays,
+		"cert_source":                    certSource,
+		"cert_last_error":                certLastErr,
+		"last_security_check_status":     lastSecSt,
+		"last_security_check_error":      lastSecErr,
+		"last_security_services_overall": lastSecSvcOverall,
+		"last_security_services_report":  secRep,
+		"project_id":                     projID,
+		"agent_status":                   agStatus,
+		"agent_version":                  agVer,
+		"os_family":                      osFamily,
+		"os_distro":                      osDistro,
+		"os_version":                     osVersion,
+		"kernel_version":                 kernelVer,
+		"arch":                           arch,
+		"capabilities":                   caps,
+		"health_status":                  healthSt,
+		"remnawave_status":               rwStatus,
+		"services":                       svcs,
+		"cpu_percent":                    cpu,
+		"mem_percent":                    mem,
+		"disk_percent":                   disk,
+		"load_avg_1":                     l1,
+		"uptime_seconds":                 up,
+		"created_at":                     createdAt,
+		"updated_at":                     updatedAt,
 	}
 	if certNotAfter.Valid {
 		item["cert_not_after"] = certNotAfter.Time
+	}
+	if certCheckedAt.Valid {
+		item["cert_checked_at"] = certCheckedAt.Time
 	}
 	if lastHB.Valid {
 		item["last_heartbeat_at"] = lastHB.Time
@@ -282,6 +436,27 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
+	var tagsRaw, locRaw string
+	if t, ok := body["tags"].([]any); ok {
+		if b, err := json.Marshal(t); err == nil {
+			tagsRaw = string(b)
+		}
+	}
+	if l, ok := body["location"].(map[string]any); ok {
+		if b, err := json.Marshal(l); err == nil {
+			locRaw = string(b)
+		}
+	}
+	intVal := func(k string) (int, bool) {
+		v, ok := body[k].(float64)
+		return int(v), ok
+	}
+	sshPort, hasSSHPort := intVal("ssh_port")
+	nodePort, hasNodePort := intVal("node_port")
+	uplinkMbps, hasUplink := intVal("uplink_mbps")
+	weight, hasWeight := intVal("weight")
+	priority, hasPriority := intVal("priority")
+
 	_, err := a.db.ExecContext(r.Context(), `
 		UPDATE nodes
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
@@ -291,6 +466,18 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		    country_code = CASE WHEN $9 THEN $10 ELSE country_code END,
 		    country_name = CASE WHEN $11 THEN $12 ELSE country_name END,
 		    city = CASE WHEN $13 THEN $14 ELSE city END,
+		    ssh_port = CASE WHEN $15 THEN $16 ELSE ssh_port END,
+		    ssh_user = CASE WHEN $17 <> '' THEN $17 ELSE ssh_user END,
+		    ssh_auth_mode = CASE WHEN $18 <> '' THEN $18 ELSE ssh_auth_mode END,
+		    node_port = CASE WHEN $19 THEN $20 ELSE node_port END,
+		    uplink_mbps = CASE WHEN $21 THEN $22 ELSE uplink_mbps END,
+		    weight = CASE WHEN $23 THEN $24 ELSE weight END,
+		    priority = CASE WHEN $25 THEN $26 ELSE priority END,
+		    management_mode = CASE WHEN $27 <> '' THEN $27 ELSE management_mode END,
+		    dns_mode = CASE WHEN $28 <> '' THEN $28 ELSE dns_mode END,
+		    cert_mode = CASE WHEN $29 <> '' THEN $29 ELSE cert_mode END,
+		    tags_json = CASE WHEN $30 <> '' THEN $30::jsonb ELSE tags_json END,
+		    location_json = CASE WHEN $31 <> '' THEN $31::jsonb ELSE location_json END,
 		    updated_at = now()
 		WHERE id = $1`,
 		nodeID,
@@ -301,6 +488,17 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 		hasKey(body, "country_code"), strField(body, "country_code"),
 		hasKey(body, "country_name"), strField(body, "country_name"),
 		hasKey(body, "city"), strField(body, "city"),
+		hasSSHPort, sshPort,
+		strField(body, "ssh_user"),
+		strField(body, "ssh_auth_mode"),
+		hasNodePort, nodePort,
+		hasUplink, uplinkMbps,
+		hasWeight, weight,
+		hasPriority, priority,
+		strField(body, "management_mode"),
+		strField(body, "dns_mode"),
+		strField(body, "cert_mode"),
+		tagsRaw, locRaw,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
@@ -396,6 +594,13 @@ func (a *APIPlane) buildNodeNetworkDoc(ctx context.Context, nodeID string) map[s
 		"primary_ip":   primaryIP,
 		"checked_at":   latest,
 		"addresses":    addrs,
+		"interfaces":   []any{},
+		"rules":        []any{},
+		"routes":       []any{},
+		"apply": map[string]any{
+			"status": "idle",
+			"reason": "",
+		},
 	}
 }
 

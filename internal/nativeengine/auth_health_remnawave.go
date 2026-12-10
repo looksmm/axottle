@@ -399,22 +399,85 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	incidentsCount := degradedNodes + degradedUnits
 
+	nodesSummary := map[string]any{
+		"total":    totalNodes,
+		"online":   onlineNodes,
+		"offline":  offlineNodes,
+		"healthy":  healthyNodes,
+		"degraded": degradedNodes,
+		"critical": 0,
+		"unknown":  max(0, totalNodes-healthyNodes-degradedNodes),
+	}
+	agentsSummary := map[string]any{
+		"total":    totalNodes,
+		"healthy":  onlineNodes,
+		"online":   onlineNodes,
+		"offline":  offlineNodes,
+		"degraded": 0,
+		"critical": offlineNodes,
+		"unknown":  0,
+	}
+	unitsSummary := map[string]any{
+		"total":    totalUnits,
+		"healthy":  healthyUnits,
+		"degraded": degradedUnits,
+		"critical": 0,
+		"unknown":  max(0, totalUnits-healthyUnits-degradedUnits),
+	}
+	warpSummary := map[string]any{
+		"total":    0,
+		"healthy":  0,
+		"degraded": 0,
+		"critical": 0,
+		"unknown":  0,
+	}
+	score := 100
+	if totalNodes > 0 {
+		score = (onlineNodes * 100) / totalNodes
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"overall_status":     overall,
-		"status":             overall,
-		"active_incidents":   incidentsCount,
-		"incidents_count":    incidentsCount,
-		"open_incidents":     incidentsCount,
-		"nodes_total":        totalNodes,
-		"nodes_online":       onlineNodes,
-		"nodes_offline":      offlineNodes,
-		"nodes_healthy":      healthyNodes,
-		"nodes_degraded":     degradedNodes,
-		"units_total":        totalUnits,
-		"units_healthy":      healthyUnits,
-		"units_degraded":     degradedUnits,
-		"checked_at":         time.Now().UTC().Format(time.RFC3339),
+		"overall_status":   overall,
+		"status":           overall,
+		"score":            score,
+		"active_incidents": incidentsCount,
+		"incidents_count":  incidentsCount,
+		"open_incidents":   incidentsCount,
+		"nodes":            nodesSummary,
+		"agents":           agentsSummary,
+		"routes":           unitsSummary,
+		"warp":             warpSummary,
+		"connection_units": unitsSummary,
+		"nodes_total":      totalNodes,
+		"nodes_online":     onlineNodes,
+		"nodes_offline":    offlineNodes,
+		"nodes_healthy":    healthyNodes,
+		"nodes_degraded":   degradedNodes,
+		"units_total":      totalUnits,
+		"units_healthy":    healthyUnits,
+		"units_degraded":   degradedUnits,
+		"summary": map[string]any{
+			"overall_status":     overall,
+			"score":              score,
+			"open_incidents":     incidentsCount,
+			"active_incidents":   incidentsCount,
+			"critical_incidents": 0,
+			"warning_incidents":  incidentsCount,
+			"nodes":              nodesSummary,
+			"agents":             agentsSummary,
+			"routes":             unitsSummary,
+			"warp":               warpSummary,
+			"connection_units":   unitsSummary,
+			"nodes_total":        totalNodes,
+			"nodes_online":       onlineNodes,
+			"nodes_offline":      offlineNodes,
+			"nodes_healthy":      healthyNodes,
+			"nodes_degraded":     degradedNodes,
+			"units_total":        totalUnits,
+			"units_healthy":      healthyUnits,
+			"units_degraded":     degradedUnits,
+		},
+		"checked_at": time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
@@ -694,7 +757,18 @@ func (a *APIPlane) handleHealthDestinationFailures(w http.ResponseWriter, r *htt
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"failures": []any{}, "items": []any{}})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"flows":    []any{},
+		"failures": []any{},
+		"items":    []any{},
+		"total":    0,
+		"totals": map[string]any{
+			"affected_flows":      0,
+			"visible_failures":    0,
+			"suppressed_failures": 0,
+			"total_failures":      0,
+		},
+	})
 }
 
 func (a *APIPlane) handleListRemnawaveConnections(w http.ResponseWriter, r *http.Request) {

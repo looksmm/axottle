@@ -51,7 +51,7 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 			return true
 		}
 		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"proxies": []any{}, "items": []any{}})
+		writeJSON(w, http.StatusOK, []any{})
 		return true
 	case r.Method == http.MethodGet && p == "/api/v1/telepurte/inventory/status":
 		if _, ok := a.requireOperator(w, r); !ok {
@@ -81,7 +81,41 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "profiles": []any{}, "policies": []any{}, "incidents": []any{}, "overrides": []any{}, "scans": []any{}, "candidates": []any{}})
 		return true
-	case r.Method == http.MethodGet && (p == "/api/v1/integrations/cloudflare" || p == "/api/v1/health/settings" || p == "/api/v1/abuse/policy" || p == "/api/v1/agent/cloud-init-campaign" || p == "/api/v1/agent/fleet-enrollment"):
+	case p == "/api/v1/health/settings":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":                    true,
+			"scheduler_enabled":          true,
+			"node_reachability_interval": 60,
+			"node_service_interval":      120,
+			"unit_synthetic_interval":    300,
+			"ai_trigger_policy":          "disabled",
+			"metrics_retention_days":     7,
+			"notification_channels":      []any{},
+		})
+		return true
+	case p == "/api/v1/abuse/policy":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":                  false,
+			"configured":               false,
+			"mode":                     "monitor",
+			"evidence_retention_days":  14,
+			"telegram_alerts_enabled":  false,
+			"signal_collector":         map[string]any{"enabled": false},
+			"smtp_lockdown":            map[string]any{"enabled": false, "blocked_ports": []int{}},
+			"port_scan_detection":      map[string]any{"enabled": false},
+			"amplification_protection": map[string]any{"enabled": false},
+			"detectors":                map[string]any{},
+		})
+		return true
+	case r.Method == http.MethodGet && (p == "/api/v1/integrations/cloudflare" || p == "/api/v1/agent/cloud-init-campaign" || p == "/api/v1/agent/fleet-enrollment"):
 		if _, ok := a.requireOperator(w, r); !ok {
 			return true
 		}

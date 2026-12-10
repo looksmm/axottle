@@ -96,6 +96,18 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 	if nodeCount == 0 && appliedNodes > 0 {
 		nodeCount = appliedNodes
 	}
+	observedStatus := "unknown"
+	var husStatus string
+	var husChecked sql.NullTime
+	if err := a.db.QueryRowContext(ctx, `SELECT coalesce(overall_status,''), last_checked_at FROM health_unit_status WHERE connection_unit_id = $1`, flowID).Scan(&husStatus, &husChecked); err == nil && husStatus != "" {
+		observedStatus = husStatus
+	} else if status == "applied" || appliedNodes > 0 {
+		observedStatus = "healthy"
+	}
+	freshness := "fresh"
+	if husChecked.Valid && time.Since(husChecked.Time) > 15*time.Minute {
+		freshness = "stale"
+	}
 
 	return map[string]any{
 		"id":                 flowID,
@@ -116,7 +128,7 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 		"node_count":         nodeCount,
 		"nodes_count":        nodeCount,
 		"applied_nodes":      appliedNodes,
-		"routes_healthy":     status == "applied" || appliedNodes > 0,
+		"routes_healthy":     observedStatus == "healthy" || status == "applied" || appliedNodes > 0,
 		"state": map[string]any{
 			"applied": map[string]any{
 				"transition": "idle",
@@ -125,6 +137,10 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 			"desired": map[string]any{
 				"version_id":            draftVer,
 				"has_unapplied_changes": hasUnapplied,
+			},
+			"observed": map[string]any{
+				"status":    observedStatus,
+				"freshness": freshness,
 			},
 		},
 		"created_at": created,

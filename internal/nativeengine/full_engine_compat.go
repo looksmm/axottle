@@ -99,7 +99,18 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 			})
 		case "/api/v1/panel/update-config":
 			writeJSON(w, http.StatusOK, map[string]any{
-				"channel": "fork", "auto_check": false, "repository": "looksmm/axottle",
+				"config": map[string]any{
+					"mode":         "fork",
+					"github_owner": "looksmm",
+					"github_repo":  "axottle",
+					"channel":      "fork",
+					"auto_check":   false,
+				},
+				"source_unpinned": false,
+				"has_token":       false,
+				"channel":         "fork",
+				"auto_check":      false,
+				"repository":      "looksmm/axottle",
 			})
 		case "/api/v1/panel/upgrade/status":
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -234,6 +245,46 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{"actions": []any{}, "items": []any{}})
 		return true
+	case strings.HasPrefix(p, "/api/v1/health/connection-units/"):
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		if strings.HasSuffix(p, "/recovery/autonomy") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"version": 1,
+				"policy": map[string]any{
+					"mode":              "manual",
+					"allowed_actions":   []any{},
+					"plan_versions":     map[string]any{},
+					"route_rules":       []any{},
+					"confirmations":     2,
+					"cooldown_seconds":  300,
+					"max_runs_per_hour": 3,
+				},
+				"runtime": map[string]any{
+					"paused":         false,
+					"runs_last_hour": 0,
+				},
+				"safe_actions":             []any{},
+				"eligible_actions":         []any{},
+				"route_options":            []any{},
+				"execution_blocked_reason": "",
+			})
+			return true
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sources":  []any{},
+			"events":   []any{},
+			"items":    []any{},
+			"plans":    []any{},
+			"runs":     []any{},
+			"reports":  []any{},
+			"flows":    []any{},
+			"failures": []any{},
+			"totals":   map[string]any{"affected_flows": 0, "visible_failures": 0, "suppressed_failures": 0, "total_failures": 0},
+		})
+		return true
 	case strings.HasPrefix(p, "/api/v1/health/external-providers"):
 		if _, ok := a.requireOperator(w, r); !ok {
 			return true
@@ -291,7 +342,28 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 				return true
 			}
 			w.Header().Set("X-Axottle-Engine", "native-go")
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "connection_unit_id": parts[0], "status": "idle", "items": []any{}, "checks": []any{}})
+			if parts[1] == "subscription" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":                 true,
+					"connection_unit_id": parts[0],
+					"rule": map[string]any{
+						"version":      1,
+						"enabled":      true,
+						"mode":         "default",
+						"display_name": "",
+						"description":  "",
+						"squads":       []any{},
+					},
+					"events":  []any{},
+					"history": []any{},
+					"items":   []any{},
+				})
+				return true
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "connection_unit_id": parts[0], "status": "idle",
+				"scenarios": []any{}, "items": []any{}, "checks": []any{}, "events": []any{},
+			})
 			return true
 		}
 	}
@@ -356,6 +428,45 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 			"identities": []any{}, "items": []any{}, "summary": map[string]any{"open": 0, "total": 0},
 		})
 		return true
+	case p == "/api/v1/telepurte/setup" || strings.HasPrefix(p, "/api/v1/telepurte/"):
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled": false, "configured": false, "installed": false, "status": "not_installed",
+			"installation": map[string]any{"status": "not_installed"},
+			"nodes": []any{}, "cloudflare_zones": []any{}, "items": []any{},
+		})
+		return true
+	case p == "/api/v1/support/channels" || p == "/api/v1/support/account-channels" || p == "/api/v1/support/forum/rejections":
+		if _, ok := a.requireOperator(w, r); !ok {
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, []any{})
+		return true
+	case p == "/api/v1/support/meta":
+		op, ok := a.requireOperator(w, r)
+		if !ok {
+			return true
+		}
+		perms := op.Permissions
+		if op.IsAdmin || op.IsBootstrapSuperuser || len(perms) == 0 {
+			perms = []string{"*", "support.view", "support.manage", "support.operate", "support.settings", "support.ai"}
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled": false, "configured": false, "status": "not_configured",
+			"me": map[string]any{
+				"id":          op.ID,
+				"username":    op.Username,
+				"role":        op.Role,
+				"permissions": perms,
+			},
+			"counters": map[string]any{"open": 0, "pending": 0, "total": 0},
+		})
+		return true
 	case p == "/api/v1/performance-profiles" || p == "/api/v1/openflux" ||
 		strings.HasPrefix(p, "/api/v1/cdn-provider") ||
 		strings.HasPrefix(p, "/api/v1/censor-check/") ||
@@ -374,8 +485,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		strings.HasPrefix(p, "/api/v1/statuspage/") ||
 		strings.HasPrefix(p, "/api/v1/subscription-page") ||
 		p == "/api/v1/subscription-presentation" ||
-		strings.HasPrefix(p, "/api/v1/support/") ||
-		strings.HasPrefix(p, "/api/v1/telepurte/"):
+		strings.HasPrefix(p, "/api/v1/support/"):
 		if _, ok := a.requireOperator(w, r); !ok {
 			return true
 		}
@@ -1008,13 +1118,15 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
+		"flows":   units,
 		"units":   units,
 		"items":   units,
 		"routes":  []any{},
 		"samples": []any{},
 		"summary": map[string]any{
-			"units_total":   len(units),
-			"units_healthy": healthy,
+			"units_total":    len(units),
+			"units_healthy":  healthy,
+			"open_incidents": 0,
 		},
 	})
 }
