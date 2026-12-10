@@ -55,6 +55,12 @@ func (a *APIPlane) handleNodesAndPools(w http.ResponseWriter, r *http.Request) b
 		case len(parts) == 2 && parts[1] == "graph" && r.Method == http.MethodPut:
 			a.handleUpdateNodeGroupGraph(w, r, gid)
 			return true
+		case len(parts) == 2 && parts[1] == "geo" && r.Method == http.MethodGet:
+			a.handleGetNodeGroupGeo(w, r, gid)
+			return true
+		case len(parts) == 3 && parts[1] == "geo" && parts[2] == "check" && r.Method == http.MethodPost:
+			a.handleCheckNodeGroupGeo(w, r, gid)
+			return true
 		}
 		return false
 	}

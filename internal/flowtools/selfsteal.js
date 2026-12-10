@@ -26,43 +26,6 @@ async function query(path, method, headers = {}, body, signal) {
   if (!r.ok) throw Error(({401:'войдите в панель заново',403:'недостаточно прав',404:'данные не найдены',429:'проверки заняты, повторите позже'})[r.status] || 'панель вернула HTTP '+r.status);
   return r.json();
 }
-async function probePort(node,port,scope,progress=()=>{}) {
-  const path = '/api/v1/node-diagnostics/nodes/'+encodeURIComponent(node)+'/listeners';
-  async function request(url,method,headers,body){
-    if(!scope.controller)return query(url,method,headers,body);
-    const signal=scope.controller.signal,controller=new AbortController();
-    const abort=()=>controller.abort();
-    signal.addEventListener('abort',abort,{once:true});
-    if(signal.aborted)abort();
-    const timer=setTimeout(()=>controller.abort(new DOMException('Истекло время проверки','TimeoutError')),12000);
-    try{return await query(url,method,headers,body,controller.signal);}
-    finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
-  }
-  let task = await request(path,'POST',{'Content-Type':'application/json'},JSON.stringify({port}));
-  const id=task.id,deadline=Date.now()+45000;
-  for(let i=0;i<35&&Date.now()<deadline;i++) {
-    if (!current(scope)) return '';
-    if (task.status==='succeeded') {
-      const t=task.result?.targets?.find(t=>t.port===port && t.protocol==='tcp');
-      if(!t?.supported || typeof t.free!=='boolean') throw Error('Агент не определил состояние');
-      if(t.free) return 'свободен';
-      const owners=(t.owners||[]).map(o=>[o.process||'процесс',o.pid?'PID '+o.pid:'',o.container?'контейнер '+o.container:''].filter(Boolean).join(' '));
-      const sockets=(t.sockets||[]).map(s=>{
-        const addr=s.local_addr||'',last=addr.lastIndexOf(':');
-        if(last>0 && addr.slice(0,last).includes(':') && !addr.startsWith('['))return '['+addr.slice(0,last)+']:'+addr.slice(last+1);
-        return addr;
-      }).filter(Boolean);
-      return ['слушает '+(owners.join(', ')||'неизвестный процесс'),...new Set(sockets)].join(' · ');
-    }
-    if(!['queued','pending','leased','running','dispatched','assigned','in_progress','sent','processing','claimed'].includes(task.status)) throw Error('Задача агента: '+(task.status||'неизвестно'));
-    if(!id)throw Error('Агент не вернул идентификатор проверки.');
-    progress(['queued','pending'].includes(task.status)?'В очереди':'Проверяется агентом…');
-    await pause(1200);
-    if(!current(scope))return '';
-    task=await request(path+'/'+encodeURIComponent(id),'GET');
-  }
-  throw Error('Агент не ответил вовремя');
-}
 const siteLabels={
   verified:'отдаёт опубликованный index.html · SHA-256 совпал',
   different_content:'отдаёт другую страницу · SHA-256 отличается',
@@ -307,87 +270,6 @@ document.addEventListener('axottle-site-install',event=>{
   }
 });
 
-async function flowPorts(flow,read=api) {
-  const get=cachedRead(read);
-  const [reply,names]=await Promise.all([get('/api/v1/connection-units/'+encodeURIComponent(flow)+'/graph'),flowNodeNames(get)]);
-  const g=reply.graph||reply;
-  const targets=new Map(),unresolved=[];
-  function add(block,outer,allowed) {
-    if(!transitNode(block))return;
-    const data=block.data,parent=outer.data,ids=transitIDs(block).filter(id=>!allowed||allowed.has(id));
-    const transport=[data.transport||parent.transport,data.protocol||parent.protocol];
-    if(transport.some(v=>['udp','quic','hysteria','hysteria2','kcp','mkcp','tuic','wireguard'].includes(String(v).toLowerCase())))return;
-    const raw=data.advanced?.port??data.port??parent.advanced?.port??parent.port;
-    const port=Number(raw),listen=data.advanced?.listen||parent.advanced?.listen||'';
-    for(const node of ids){
-      if(!names.has(node)){unresolved.push('Назначенная нода отсутствует в проекте.');continue;}
-      if(!Number.isInteger(port)||port<1||port>65535){unresolved.push(names.get(node)+' · не задан TCP-порт в графе');continue;}
-      const key=node+'/'+port;
-      if(!targets.has(key))targets.set(key,{node,port,name:names.get(node),binds:new Set()});
-      if(listen)targets.get(key).binds.add(listen);
-    }
-  }
-  const parents=(g.blocks||[]).filter(transitNode);
-  const groups=new Map();
-  await Promise.all([...new Set(parents.map(b=>b.data.node_group_id).filter(Boolean))].map(async id=>{
-    try{groups.set(id,await get(poolPath(id)));}
-    catch(e){unresolved.push('Не удалось прочитать пул '+id+' · '+e.message);}
-  }));
-  for(const b of parents){
-    if(!b.data.node_group_id){add(b,b);continue;}
-    const group=groups.get(b.data.node_group_id);
-    if(!group)continue;
-    const allowed=new Set((group.members||[]).filter(m=>m.enabled&&!m.drained).map(m=>m.node_id));
-    for(const part of group.graph?.blocks||[])add(part,b,allowed);
-  }
-  return {targets:[...targets.values()],unresolved:[...new Set(unresolved)]};
-}
-async function showPorts(button,flow) {
-  const {dialog}=flowDialog('TCP-порты маршрута',button);
-  const box=element('div','','axo-port-list'),status=element('p','','axo-transit-status');
-  status.setAttribute('role','status');dialog.append(status,box);
-  const controller=new AbortController();
-  const scope={url:location.pathname,project:project(),box,button,controller};
-  activeChecks.set(button,scope);
-  dialog.addEventListener('close',()=>{controller.abort();activeChecks.delete(button);},{once:true});
-  async function check(){
-    flowBusy(button,true);
-    status.dataset.state='busy';status.textContent='Загружаем ноды и порты…';box.replaceChildren();
-    try{
-      if(!scope.project)throw Error('Выберите проект в панели.');
-      const {targets,unresolved}=await flowPorts(flow,path=>readTransit(path,scope.project,()=>current(scope)));
-      if(!current(scope))return;
-      for(const reason of unresolved)box.append(element('p',reason,diagText));
-      let finished=0,failed=0;
-      const progress=()=>{
-        status.textContent=targets.length?'Проверено '+finished+' из '+targets.length+(failed?' · без результата '+failed:''):'В маршруте не найдены назначенные TCP-порты.';
-      };
-      progress();
-      const queue=targets.map(t=>{
-        const row=element('div','','axo-port-row'),label=element('strong',t.name+' · TCP '+t.port);
-        const value=element('span','В очереди',diagText);
-        if(t.binds.size)label.title=[...t.binds].join(', ');
-        row.append(label,value);box.append(row);
-        return {t,value};
-      });
-      async function next(){
-        while(queue.length&&current(scope)){
-          const {t,value}=queue.shift();
-          try{value.textContent=await probePort(t.node,t.port,scope,text=>{value.textContent=text;});}
-          catch(e){failed++;if(current(scope))value.textContent=e.name==='TimeoutError'?'Истекло время проверки':e.message;}
-          if(current(scope)){finished++;progress();}
-        }
-      }
-      await Promise.all([next(),next()]);
-    }catch(e){if(current(scope))status.textContent=e.message;}
-    finally{if(current(scope)){
-      delete status.dataset.state;flowBusy(button,false);
-      const retry=flowButton('Проверить ещё раз','ghost');retry.onclick=check;box.append(retry);
-    }}
-  }
-  dialog.addEventListener('close',()=>flowBusy(button,false),{once:true});
-  await check();
-}
 function diagnosticControls() {
   if(location.pathname==='/new/selfsteal')siteRows();
   const node=location.pathname.match(/^\/new\/nodes\/([\w-]+)\/?$/)?.[1];
@@ -400,13 +282,12 @@ function diagnosticControls() {
     }
   }
   const flow=location.pathname.match(flowPath)?.[1];
-  if(flow){
+  if(flow && !isTransitPoolView()){
     const apply=[...document.querySelectorAll('main button')].find(b=>
       !b.closest('dialog,[role=dialog]')&&[b.textContent,b.getAttribute('aria-label'),b.title].some(label=>
         /^(Применить изменения|Apply changes)$/i.test(label?.trim())));
-    if(apply){
-      const button=mountButton(apply.parentElement,'ports','Проверить порты',b=>showPorts(b,flow),apply);
-      if(flowLinksEnabled)transitControls(button,flow);
+    if(apply && flowLinksEnabled){
+      transitControls(apply,flow);
     }
   }
 }

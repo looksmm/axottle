@@ -394,6 +394,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hasBackend && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
+		if s.apiPlane != nil && s.apiPlane.HandleRegionAgent(w, request) {
+			return
+		}
 		s.regionChecks.Agent(w, request, flowtools.RegionVerifier(s.database))
 		return
 	}
@@ -407,6 +410,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasBackend && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
 		return
+	}
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/connection-units/") {
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/connection-units/"); ok {
+			parts := strings.Split(rest, "/")
+			if len(parts) >= 2 && len(parts) <= 3 && parts[1] == "xray-json" {
+				rewritten := request.Clone(request.Context())
+				u := *request.URL
+				if len(parts) == 2 {
+					u.Path = "/api/v1/flow-tools/xray-json/" + parts[0]
+				} else {
+					u.Path = "/api/v1/flow-tools/xray-json/" + parts[0] + "/" + parts[2]
+				}
+				rewritten.URL = &u
+				flowtools.PointJSON(w, rewritten, s.readJSON, s.pointJSON)
+				return
+			}
+		}
 	}
 	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
 		if r.URL.Path == "/api/v1/flow-tools/node-directory" {

@@ -47,6 +47,15 @@ func (a *APIPlane) handleFlows(w http.ResponseWriter, r *http.Request) bool {
 	case len(parts) == 1 && r.Method == http.MethodDelete:
 		a.handleDeleteFlow(w, r, flowID)
 		return true
+	case len(parts) == 2 && parts[1] == "ipv6-cascades" && r.Method == http.MethodGet:
+		a.handleGetFlowIPv6Cascades(w, r, flowID)
+		return true
+	case len(parts) == 2 && parts[1] == "ipv6-cascades" && r.Method == http.MethodPut:
+		a.handleUpdateFlowIPv6Cascades(w, r, flowID)
+		return true
+	case len(parts) == 2 && parts[1] == "configurator" && (r.Method == http.MethodGet || r.Method == http.MethodPut):
+		a.HandleFlowConfigurator(w, r, flowID)
+		return true
 	case len(parts) == 2 && parts[1] == "graph" && r.Method == http.MethodGet:
 		a.handleGetFlowGraph(w, r, flowID)
 		return true

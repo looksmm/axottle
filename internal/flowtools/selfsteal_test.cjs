@@ -10,28 +10,12 @@ function load(fetch) {
   const context = vm.createContext({
     fetch, Response, flowPath:/^\/new\/connection-units\/([\w-]+)/, setTimeout: resolve => resolve(), project: () => 'project',
     document: {body:{}, addEventListener() {}}, location: {pathname:'/'},
+    isTransitPoolView: () => false,
     IntersectionObserver: Observer, MutationObserver: Observer
   });
   vm.runInContext(script, context);
   return context;
 }
-
-test('leased port tasks are polled until the agent returns the listener result',async () => {
-  const calls = [];
-  const path = '/api/v1/node-diagnostics/nodes/n1/listeners';
-  const context = load(async (url,options) => {
-    calls.push([options.method,url]);
-    const status = ['pending','leased','running','succeeded'][calls.length-1];
-    return Response.json({id:'job',status,result:{targets:[{port:443,protocol:'tcp',supported:true,free:true}]}});
-  });
-  const result = await vm.runInContext(`(async () => {
-    const scope = {box:{isConnected:true},button:{},url:'/',project:'project'};
-    activeChecks.set(scope.button,scope);
-    return probePort('n1',443,scope);
-  })()`,context);
-  assert.equal(result,'свободен');
-  assert.deepEqual(calls,[['POST',path],...Array.from({length:3},()=>['GET',path+'/job'])]);
-});
 
 test('DNS diagnostic identifies the gateway and suggests an address of the same family', () => {
   const context=load();
@@ -80,24 +64,16 @@ test('install wrapper leaves verification, deletion and foreign requests alone',
   }
 });
 
-test('TCP checks use both forms of assignment and check a shared node/port only once',async()=>{
-  const c=load();vm.runInContext(readFileSync(join(__dirname,'ipv6.js'),'utf8'),c);
-  const block=(id,data)=>({type:'transit_node',id,data});
-  const parents=[block('entry',{assigned_node_id:'ru',port:'443'}),block('a',{node_group_id:'a',advanced:{port:2053}}),
-    block('b',{node_group_id:'b',port:'2053'}),block('udp',{assigned_node_id:'ru',transport:'quic',port:8081}),
-    block('unbound',{assigned_node_ids:['pl']})];
-  const group={members:[{node_id:'ne',enabled:true},{node_id:'pl',enabled:true,drained:true}],
-    graph:{blocks:[block('one',{assigned_node_ids:['ne'],advanced:{listen:'::1'}}),block('two',{assigned_node_ids:['pl']})]}};
-  const result=await c.flowPorts('f',async p=>p.endsWith('/graph')?{graph:{blocks:parents}}:
-    p.endsWith('/nodes')?{nodes:['ru','ne','pl'].map(id=>({id,name:id.toUpperCase()}))}:group);
-  assert.deepEqual(Array.from(result.targets,t=>[t.name,t.port]),[['RU',443],['NE',2053]]);
-  assert.deepEqual(Array.from(result.targets[1].binds),['::1']);
-  assert.deepEqual(Array.from(result.unresolved),['PL · не задан TCP-порт в графе']);
-});
-
 test('a verified family and an unreachable panel route have distinct installation and network status',()=>{
   const lib=load(),checks=[{address:'2001:db8::1',state:'panel_no_route'},{address:'192.0.2.1',state:'verified'}];
   assert.match(lib.siteMessage({state:'verification_limited',checks}),/Сайт установлен.*IPv4 проверен.*нет маршрута.*IPv6/);
   checks[0].state='different_content';
   assert.doesNotMatch(lib.siteMessage({state:'external_check_failed',checks}),/Сайт установлен/);
+});
+
+test('port checking helpers are removed from selfsteal.js',()=>{
+  const c=load();
+  assert.equal(typeof c.probePort,'undefined');
+  assert.equal(typeof c.flowPorts,'undefined');
+  assert.equal(typeof c.showPorts,'undefined');
 });

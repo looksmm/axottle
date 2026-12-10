@@ -4,7 +4,7 @@ const vm=require('node:vm');
 const assert=require('node:assert/strict');
 const test=require('node:test');
 
-test('configurator script exposes 3 modes and calls configurator API on GET/PUT',async()=>{
+test('configurator script exposes 3 modes and calls native configurator API on GET/PUT',async()=>{
   const calls=[];
   const ui=vm.createContext({
     project:()=>'proj-1',
@@ -20,11 +20,11 @@ test('configurator script exposes 3 modes and calls configurator API on GET/PUT'
 
   const got=await ui.cfgApi('flow-1');
   assert.equal(got.mode,'server_balancer');
-  assert.equal(calls[0].url,'/api/v1/flow-tools/configurator/flow-1');
+  assert.equal(calls[0].url,'/api/v1/connection-units/flow-1/configurator');
   assert.equal(calls[0].opt.method,undefined);
 
   await ui.cfgApi('flow-1',{mode:'inject_hosts'});
+  assert.equal(calls[1].url,'/api/v1/connection-units/flow-1/configurator');
   assert.equal(calls[1].opt.method,'PUT');
-  assert.equal(calls[1].opt.headers['X-Axottle-Action'],'flow-tools');
   assert.equal(calls[1].opt.body,JSON.stringify({mode:'inject_hosts'}));
 });

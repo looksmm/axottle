@@ -73,7 +73,9 @@ function xjField(parent,title) { const wrap=element('label','','xj-field');wrap.
 async function xjApi(path,body) {
   const opt={headers:{'X-Axottle-Project':project()},cache:'no-store'};
   if(body){opt.method='PUT';opt.headers['Content-Type']='application/json';opt.headers['X-Axottle-Action']='flow-tools';opt.body=JSON.stringify(body);}
-  const r=await fetch('/api/v1/flow-tools/xray-json/'+path,opt),d=await r.json().catch(()=>({}));
+  const slash=String(path).indexOf('/');
+  const url=slash<0?'/api/v1/connection-units/'+encodeURIComponent(path)+'/xray-json':'/api/v1/connection-units/'+encodeURIComponent(path.slice(0,slash))+'/xray-json/'+path.slice(slash+1);
+  const r=await fetch(url,opt),d=await r.json().catch(()=>({}));
   if(!r.ok)throw Error(d.error||({403:'Недостаточно прав для управления шаблонами.',401:'Войдите в панель заново.'})[r.status]||'Панель вернула HTTP '+r.status+'.');
   return d;
 }

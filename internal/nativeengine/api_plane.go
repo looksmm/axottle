@@ -79,6 +79,14 @@ type APIPlane struct {
 
 	mu       sync.RWMutex
 	sessions map[[32]byte]cachedSession
+
+	regionMu        sync.Mutex
+	pendingRegions  map[string]*RegionCheckJob
+	regionLastPoll  map[string]time.Time
+	regionTableOnce sync.Once
+	regionTableErr  error
+	cfgTableOnce    sync.Once
+	cfgTableErr     error
 }
 
 // NewAPIPlane creates a native Postgres-backed panel API handler.
@@ -186,6 +194,9 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 		if len(parts) >= 2 && agentIDPattern.MatchString(parts[0]) {
 			nodeID := parts[0]
 			switch {
+			case len(parts) == 2 && parts[1] == "egress-region":
+				a.HandleNodeEgressRegion(w, r, nodeID)
+				return true
 			case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "agent":
 				a.handleGetNodeAgent(w, r, nodeID)
 				return true
@@ -215,6 +226,15 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 				}
 			}
 		}
+	}
+
+	if rest, ok := strings.CutPrefix(p, "/api/v1/flow-tools/region/"); ok && agentIDPattern.MatchString(rest) {
+		a.HandleNodeEgressRegion(w, r, rest)
+		return true
+	}
+	if rest, ok := strings.CutPrefix(p, "/api/v1/flow-tools/configurator/"); ok && agentIDPattern.MatchString(rest) {
+		a.HandleFlowConfigurator(w, r, rest)
+		return true
 	}
 
 	if a.handleNodeOperations(w, r) {

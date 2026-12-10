@@ -511,7 +511,7 @@ function opsControls(){
       document.querySelector('[data-ops-kind=configurator]')?.remove();
       document.querySelector('[data-ops-kind=xrayjson]')?.remove();
     }else{
-      mountTransitListeners(flow);mountConfiguratorMode(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow);
+      mountConfiguratorMode(flow);mountPointJSON(flow);
     }
   }else{
     mountPoolGeoTab('');
@@ -542,22 +542,43 @@ function opsControls(){
   }
   if(url==='/new/health'){
     const target=location.hash.match(/^#(?:flow|resource)-([\w-]+)$/)?.[1];
-    const parent=document.querySelector('main h1')?.closest('main')?.firstElementChild;
-    opsMount(parent,'health:'+(target||''),box=>opsIncidentPanel(box,target),true);
+    if(target){
+      const parent=document.querySelector('main h1')?.closest('main')?.firstElementChild;
+      opsMount(parent,'health:'+target,box=>opsIncidentPanel(box,target),true);
+    }else{
+      document.querySelector('[data-ops-kind=health]')?.remove();
+    }
   }
   const node=url.match(/^\/new\/nodes\/([\w-]+)\/?$/)?.[1];
   const tab=document.querySelector('main [role=tab][aria-selected=true]');
   const container=tab?.closest('[role=tablist]')?.parentElement?.nextElementSibling;
   const tabName=tab?.textContent.trim();
-  if(node&&container&&tabName==='Сервисы'){mountWarpHistory(container,node);mountRegionCheck(container,node);}
-  if(node&&container&&tabName==='Агент'){
+  if(node&&container&&['Сервисы','Services'].includes(tabName)){mountWarpHistory(container,node);mountRegionCheck(container,node);}
+  if(node&&container&&['Агент','Agent'].includes(tabName)){
     const native=[...container.querySelectorAll('div[class*="rounded-"]')].find(card=>
       card.firstElementChild?.textContent.trim().startsWith('Обновление агента')&&
       card.textContent.includes('Управление версией Axottle Agent'));
     if(native){native.dataset.forkAgentCard='';opsMount(native,'agent:'+node,box=>opsAgentPanel(box,node));}
-  }else if(node&&tabName==='Установка'&&container){
+  }else if(node&&['Установка','Install','Setup'].includes(tabName)&&container){
     opsMount(container,'agent:'+node,box=>opsAgentPanel(box,node),true);
   }else document.querySelector('[data-ops-kind=agent]')?.remove();
+}
+// Keep fetch interception strictly to read-deduplication, WARP async status
+// polling, and SelfSteal site publication notification. Flow compile/apply
+// runs natively in the Go engine with zero client-side interception.
+function watchNativeRequests(){
+  if(typeof window==='undefined'||typeof window.fetch!=='function')return;
+  const rawFetch=window.fetch.bind(window);
+  const send=typeof panelReads==='function'?panelReads(rawFetch):rawFetch;
+  window.fetch=function(input,init={}){
+    try{
+      const warp=typeof nativeWarpStatus==='function'?nativeWarpStatus(input,init):null;
+      if(warp)return waitWarpStatus(send,init,warp);
+      const site=typeof nativeSiteInstall==='function'?nativeSiteInstall(input,init):null;
+      if(site)return handleSiteInstall(site,input,init,send);
+    }catch{}
+    return send(input,init);
+  };
 }
 watchNativeRequests();
 let opsFrame=0;
