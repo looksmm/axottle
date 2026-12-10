@@ -147,8 +147,18 @@ func scanHealthAction(s taskScanner) (map[string]any, error) {
 	return item, nil
 }
 
+const healthActionInProject = `EXISTS (
+	SELECT 1 FROM nodes n WHERE health_actions.target_type='node' AND n.id=health_actions.target_id AND n.project_id=$1
+	UNION ALL SELECT 1 FROM connection_bundles b WHERE health_actions.target_type IN ('flow','connection_unit','bundle') AND b.id=health_actions.target_id AND b.project_id=$1
+)`
+
 func (a *APIPlane) handleListHealthActions(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
 		return
 	}
 	q := r.URL.Query()
@@ -163,10 +173,10 @@ func (a *APIPlane) handleListHealthActions(w http.ResponseWriter, r *http.Reques
 		       coalesce(error_message,''), coalesce(created_by,''),
 		       created_at, updated_at, executed_at
 		FROM health_actions
-		WHERE ($1 = '' OR target_type = $1)
-		  AND ($2 = '' OR target_id = $2)
-		  AND ($3 = '' OR $3 = 'all' OR status = $3)
-		ORDER BY created_at DESC LIMIT 100`, tType, tID, st)
+		WHERE `+healthActionInProject+` AND ($2 = '' OR target_type = $2)
+		  AND ($3 = '' OR target_id = $3)
+		  AND ($4 = '' OR $4 = 'all' OR status = $4)
+		ORDER BY created_at DESC LIMIT 100`, pid, tType, tID, st)
 	list := make([]map[string]any, 0)
 	if err == nil {
 		for rows.Next() {
@@ -181,7 +191,12 @@ func (a *APIPlane) handleListHealthActions(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *APIPlane) handleGetHealthAction(w http.ResponseWriter, r *http.Request, actID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
 		return
 	}
 	row := a.db.QueryRowContext(r.Context(), `
@@ -191,7 +206,7 @@ func (a *APIPlane) handleGetHealthAction(w http.ResponseWriter, r *http.Request,
 		       coalesce(metadata_json::text,'{}'), coalesce(linked_task_id,''),
 		       coalesce(error_message,''), coalesce(created_by,''),
 		       created_at, updated_at, executed_at
-		FROM health_actions WHERE id = $1`, actID)
+		FROM health_actions WHERE id = $2 AND `+healthActionInProject, pid, actID)
 	item, err := scanHealthAction(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "health action not found"})
@@ -214,8 +229,12 @@ func (a *APIPlane) handleDismissHealthAction(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	res, err := a.db.ExecContext(r.Context(), `
-		UPDATE health_actions SET status = 'dismissed', updated_at = now() WHERE id = $1`, actID)
+		UPDATE health_actions SET status = 'dismissed', updated_at = now() WHERE id = $2 AND `+healthActionInProject, pid, actID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "dismiss failed"})
 		return
@@ -237,10 +256,14 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	var targetType, targetID, actionType string
 	err := a.db.QueryRowContext(r.Context(), `
 		SELECT coalesce(target_type,''), coalesce(target_id,''), coalesce(action_type,'')
-		FROM health_actions WHERE id = $1`, actID,
+		FROM health_actions WHERE id = $2 AND `+healthActionInProject, pid, actID,
 	).Scan(&targetType, &targetID, &actionType)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "health action not found"})
@@ -282,16 +305,16 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 		}
 	case "drain_node":
 		if targetID != "" {
-			_, _ = a.db.ExecContext(r.Context(), `UPDATE node_group_members SET drained = true WHERE node_id = $1`, targetID)
+			_, _ = a.db.ExecContext(r.Context(), `UPDATE node_group_members SET drained = true WHERE node_id = $1 AND node_id IN (SELECT id FROM nodes WHERE project_id=$2)`, targetID, pid)
 		}
 	case "recheck":
-		a.refreshAgentFreshness(r.Context())
+		a.refreshAgentFreshness(r.Context(), pid)
 	}
 
 	_, _ = a.db.ExecContext(r.Context(), `
 		UPDATE health_actions
-		SET status = $2, linked_task_id = NULLIF($3,''), error_message = $4, executed_at = now(), updated_at = now()
-		WHERE id = $1`, actID, finalStatus, linkedTask, execErr)
+		SET status = $3, linked_task_id = NULLIF($4,''), error_message = $5, executed_at = now(), updated_at = now()
+		WHERE id = $2 AND `+healthActionInProject, pid, actID, finalStatus, linkedTask, execErr)
 	a.recordAudit(r.Context(), op, "health.action.execute", targetType, targetID, actionType, "Выполнено действие восстановления: "+actionType, finalStatus == "succeeded")
 
 	w.Header().Set("X-Axottle-Engine", "native-go")
@@ -306,15 +329,15 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (a *APIPlane) refreshAgentFreshness(ctx context.Context) {
+func (a *APIPlane) refreshAgentFreshness(ctx context.Context, pid string) {
 	_, _ = a.db.ExecContext(ctx, `
 		UPDATE agents
 		SET status = 'offline', updated_at = now()
-		WHERE status = 'online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < now() - interval '120 seconds'`)
+		WHERE status = 'online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < now() - interval '120 seconds' AND node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid)
 	_, _ = a.db.ExecContext(ctx, `
 		UPDATE node_current_status ncs
 		SET agent_status = coalesce(ag.status, 'offline'), updated_at = now()
-		FROM agents ag WHERE ag.node_id = ncs.node_id`)
+		FROM agents ag WHERE ag.node_id = ncs.node_id AND ag.node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid)
 }
 
 func (a *APIPlane) handleHealthRecheck(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +345,11 @@ func (a *APIPlane) handleHealthRecheck(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	a.refreshAgentFreshness(r.Context())
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
+	a.refreshAgentFreshness(r.Context(), pid)
 	a.recordAudit(r.Context(), op, "health.recheck", "health", "global", "Health Recheck", "Запущена перепроверка состояния нод", true)
 	a.handleHealthSummary(w, r)
 }
@@ -469,8 +496,25 @@ func (a *APIPlane) handleRealDestinationFailures(w http.ResponseWriter, r *http.
 	})
 }
 
+func (a *APIPlane) requireFlowRead(w http.ResponseWriter, r *http.Request, id string) bool {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return false
+	}
+	if !op.Can("connection_units.view") {
+		writeJSON(w, 403, map[string]string{"error": "permission required"})
+		return false
+	}
+	var projectID string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(project_id,'') FROM connection_bundles WHERE id=$1`, id).Scan(&projectID); err != nil || !op.allowsResource(r, projectID) {
+		writeJSON(w, 404, map[string]string{"error": "flow unavailable"})
+		return false
+	}
+	return true
+}
+
 func (a *APIPlane) handleUnitDiagnostics(w http.ResponseWriter, r *http.Request, unitID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireFlowRead(w, r, unitID) {
 		return
 	}
 	ctx := r.Context()
@@ -593,7 +637,7 @@ func (a *APIPlane) loadRecentProbes(ctx context.Context, unitID string, limit in
 }
 
 func (a *APIPlane) handleUnitTimeline(w http.ResponseWriter, r *http.Request, unitID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireFlowRead(w, r, unitID) {
 		return
 	}
 	sinceDur := parseSinceDuration(r.URL.Query().Get("since"), 7*24*time.Hour)
@@ -692,7 +736,7 @@ func (a *APIPlane) handleUnitTimeline(w http.ResponseWriter, r *http.Request, un
 }
 
 func (a *APIPlane) handleUnitBSCheckReports(w http.ResponseWriter, r *http.Request, unitID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireFlowRead(w, r, unitID) {
 		return
 	}
 	var overall, compRaw string
@@ -727,7 +771,7 @@ func (a *APIPlane) handleUnitBSCheckReports(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *APIPlane) handleGetUnitComponents(w http.ResponseWriter, r *http.Request, unitID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireFlowRead(w, r, unitID) {
 		return
 	}
 	ctx := r.Context()
@@ -822,9 +866,18 @@ func (a *APIPlane) handleGetUnitComponents(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, versionID, workState string) error {
+func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, versionID, workState, projectID string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM connection_bundles WHERE id=$1 AND project_id=$2 FOR UPDATE`, unitID, projectID).Scan(&lockedID); err != nil {
+		return err
+	}
 	var snapRaw string
-	err := a.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT coalesce(graph_snapshot_json::text,'')
 		FROM connection_bundle_versions
 		WHERE bundle_id = $1 AND id = $2`, unitID, versionID,
@@ -856,17 +909,11 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 	}
 
 	var graphID string
-	if err := a.db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT id FROM flow_graphs WHERE bundle_id = $1 ORDER BY updated_at DESC LIMIT 1`, unitID,
 	).Scan(&graphID); err != nil {
 		return errors.New("draft graph not found")
 	}
-
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM flow_edges WHERE graph_id = $1`, graphID); err != nil {
 		return err
@@ -931,9 +978,13 @@ func (a *APIPlane) handleDiscardUnitDraft(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	var activeVerID, name string
 	err := a.db.QueryRowContext(r.Context(), `
-		SELECT coalesce(active_version_id,''), coalesce(name,'') FROM connection_bundles WHERE id = $1`, unitID,
+		SELECT coalesce(active_version_id,''), coalesce(name,'') FROM connection_bundles WHERE id = $1 AND project_id=$2`, unitID, pid,
 	).Scan(&activeVerID, &name)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
@@ -943,7 +994,7 @@ func (a *APIPlane) handleDiscardUnitDraft(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "flow has no applied version to restore"})
 		return
 	}
-	if err := a.restoreBundleGraphFromVersion(r.Context(), unitID, activeVerID, "clean"); err != nil {
+	if err := a.restoreBundleGraphFromVersion(r.Context(), unitID, activeVerID, "clean", pid); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -960,6 +1011,10 @@ func (a *APIPlane) handleRollbackUnitVersion(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	var req struct {
 		VersionID string `json:"version_id"`
 	}
@@ -967,7 +1022,7 @@ func (a *APIPlane) handleRollbackUnitVersion(w http.ResponseWriter, r *http.Requ
 	verID := strings.TrimSpace(req.VersionID)
 	var name, activeVer string
 	if err := a.db.QueryRowContext(r.Context(), `
-		SELECT coalesce(name,''), coalesce(active_version_id,'') FROM connection_bundles WHERE id = $1`, unitID,
+		SELECT coalesce(name,''), coalesce(active_version_id,'') FROM connection_bundles WHERE id = $1 AND project_id=$2`, unitID, pid,
 	).Scan(&name, &activeVer); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
@@ -984,7 +1039,7 @@ func (a *APIPlane) handleRollbackUnitVersion(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no target version available for rollback"})
 		return
 	}
-	if err := a.restoreBundleGraphFromVersion(r.Context(), unitID, verID, "dirty"); err != nil {
+	if err := a.restoreBundleGraphFromVersion(r.Context(), unitID, verID, "dirty", pid); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1001,7 +1056,10 @@ func (a *APIPlane) handleRemnawaveSync(w http.ResponseWriter, r *http.Request, c
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	pid, _ := a.requestProjectID(r.Context(), op, r)
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	cid, apiURL, token, err := a.resolveRemnawaveConn(r.Context(), pid, connID)
 	if err != nil || apiURL == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "connection not found"})

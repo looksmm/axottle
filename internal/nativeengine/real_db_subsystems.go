@@ -190,7 +190,8 @@ func (a *APIPlane) handleCreateSecurityProfile(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	pid, _ := a.requestProjectID(r.Context(), op, r)
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed { return }
 	var req struct {
 		Name        string         `json:"name"`
 		Description string         `json:"description"`
@@ -421,7 +422,8 @@ func (a *APIPlane) handleCreateCloudflareIntegration(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	pid, _ := a.requestProjectID(r.Context(), op, r)
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed { return }
 	var req struct {
 		Name       string `json:"name"`
 		RootDomain string `json:"root_domain"`

@@ -119,17 +119,20 @@ func (a *APIPlane) handleRemnawaveFull(w http.ResponseWriter, r *http.Request) b
 }
 
 func (a *APIPlane) resolveRemnawaveConn(ctx context.Context, projectID, connID string) (id, apiURL, token string, err error) {
-	if connID != "" && agentIDPattern.MatchString(connID) {
+	if connID != "" {
+		if !agentIDPattern.MatchString(connID) {
+			return "", "", "", sql.ErrNoRows
+		}
 		err = a.db.QueryRowContext(ctx, `
 			SELECT id, api_url, api_token_encrypted
 			FROM remnawave_connections
-			WHERE id = $1 AND ($2 = '' OR project_id = $2)`, connID, projectID,
+			WHERE id = $1 AND project_id = $2`, connID, projectID,
 		).Scan(&id, &apiURL, &token)
 	} else {
 		err = a.db.QueryRowContext(ctx, `
 			SELECT id, api_url, api_token_encrypted
 			FROM remnawave_connections
-			WHERE ($1 = '' OR project_id = $1)
+			WHERE project_id = $1
 			ORDER BY created_at ASC LIMIT 1`, projectID,
 		).Scan(&id, &apiURL, &token)
 	}
@@ -305,7 +308,10 @@ func (a *APIPlane) handleRemnawaveTest(w http.ResponseWriter, r *http.Request, c
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	pid, _ := a.requestProjectID(r.Context(), op, r)
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	var req struct {
 		ConnectionID string `json:"connection_id"`
 		APIURL       string `json:"api_url"`
@@ -332,7 +338,7 @@ func (a *APIPlane) handleRemnawaveTest(w http.ResponseWriter, r *http.Request, c
 		if okTest {
 			st = "connected"
 		}
-		_, _ = a.db.ExecContext(r.Context(), `UPDATE remnawave_connections SET status = $2, last_test_at = now() WHERE id = $1`, connID, st)
+		_, _ = a.db.ExecContext(r.Context(), `UPDATE remnawave_connections SET status = $2, last_test_at = now() WHERE id = $1 AND project_id = $3`, connID, st, pid)
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	if !okTest {
@@ -391,6 +397,10 @@ func (a *APIPlane) handleUpdateRemnawaveConnection(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
 	var req struct {
 		Name     string `json:"name"`
 		APIURL   string `json:"api_url"`
@@ -400,14 +410,19 @@ func (a *APIPlane) handleUpdateRemnawaveConnection(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	_, err := a.db.ExecContext(r.Context(), `
+	res, err := a.db.ExecContext(r.Context(), `
 		UPDATE remnawave_connections
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		    api_url = CASE WHEN $3 <> '' THEN $3 ELSE api_url END,
 		    api_token_encrypted = CASE WHEN $4 <> '' THEN $4 ELSE api_token_encrypted END
-		WHERE id = $1`,
-		connID, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), strings.TrimSpace(req.APIToken),
+		WHERE id = $1 AND project_id = $5`,
+		connID, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), strings.TrimSpace(req.APIToken), pid,
 	)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			err = sql.ErrNoRows
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "connection not found"})
 		return
@@ -428,7 +443,17 @@ func (a *APIPlane) handleDeleteRemnawaveConnection(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	_, err := a.db.ExecContext(r.Context(), `DELETE FROM remnawave_connections WHERE id = $1`, connID)
+	pid, allowed := a.requireProject(w, r, op)
+	if !allowed {
+		return
+	}
+	res, err := a.db.ExecContext(r.Context(), `DELETE FROM remnawave_connections WHERE id = $1 AND project_id=$2`, connID, pid)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			writeJSON(w, 404, map[string]string{"error": "connection not found"})
+			return
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
 		return

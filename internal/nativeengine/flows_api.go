@@ -218,7 +218,7 @@ func (a *APIPlane) handleGetFlow(w http.ResponseWriter, r *http.Request, flowID 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "flow lookup failed"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -338,7 +338,7 @@ func (a *APIPlane) handleUpdateFlow(w http.ResponseWriter, r *http.Request, flow
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -393,7 +393,7 @@ func (a *APIPlane) handleDeleteFlow(w http.ResponseWriter, r *http.Request, flow
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -419,7 +419,7 @@ func (a *APIPlane) handleGetFlowGraph(w http.ResponseWriter, r *http.Request, fl
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -527,7 +527,7 @@ func (a *APIPlane) handlePutFlowGraph(w http.ResponseWriter, r *http.Request, fl
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -658,7 +658,7 @@ func (a *APIPlane) handleListFlowVersions(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -701,7 +701,7 @@ func (a *APIPlane) handleGetFlowVersion(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}

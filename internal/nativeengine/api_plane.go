@@ -477,6 +477,15 @@ func (a *APIPlane) handleGetProject(w http.ResponseWriter, r *http.Request, id s
 	})
 }
 
+func (o *Operator) allowsResource(r *http.Request, projectID string) bool {
+	for _, selected := range []string{r.Header.Get("X-Axottle-Project"), r.URL.Query().Get("project_id")} {
+		if selected != "" && selected != projectID {
+			return false
+		}
+	}
+	return o.CanAccessProject(projectID) || projectID == "" && o.IsBootstrapSuperuser
+}
+
 func (a *APIPlane) verifyNodeAccess(ctx context.Context, op *Operator, r *http.Request, nodeID string) (string, int) {
 	var projectID string
 	err := a.db.QueryRowContext(ctx, `SELECT coalesce(project_id,'') FROM nodes WHERE id = $1 AND status <> 'removed'`, nodeID).Scan(&projectID)
@@ -486,10 +495,7 @@ func (a *APIPlane) verifyNodeAccess(ctx context.Context, op *Operator, r *http.R
 	if err != nil {
 		return "", http.StatusInternalServerError
 	}
-	if reqProject := strings.TrimSpace(r.Header.Get("X-Axottle-Project")); reqProject != "" && projectID != "" && reqProject != projectID {
-		return "", http.StatusForbidden
-	}
-	if projectID != "" && !op.CanAccessProject(projectID) {
+	if !op.allowsResource(r, projectID) {
 		return "", http.StatusForbidden
 	}
 	return projectID, http.StatusOK

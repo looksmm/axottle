@@ -159,8 +159,9 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		if !ok {
 			return true
 		}
-		pid, _ := a.requestProjectID(r.Context(), op, r)
-		a.refreshAgentFreshness(r.Context())
+		pid, allowed := a.requireProject(w, r, op)
+	if !allowed { return true }
+		a.refreshAgentFreshness(r.Context(),pid)
 		synced := a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{

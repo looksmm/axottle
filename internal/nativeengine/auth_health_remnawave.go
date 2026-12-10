@@ -381,14 +381,23 @@ func (a *APIPlane) requestProjectID(ctx context.Context, op *Operator, r *http.R
 		}
 		return pid, true
 	}
-	// Fallback to first accessible project if none sent.
-	var first string
 	if op.IsBootstrapSuperuser || op.GlobalProjects {
-		_ = a.db.QueryRowContext(ctx, `SELECT id FROM projects ORDER BY created_at ASC LIMIT 1`).Scan(&first)
-	} else if len(op.ProjectIDs) > 0 {
-		first = op.ProjectIDs[0]
+		var first string
+		err := a.db.QueryRowContext(ctx, `SELECT id FROM projects ORDER BY created_at, id LIMIT 1`).Scan(&first)
+		return first, err == nil
 	}
-	return first, true
+	if len(op.ProjectIDs) > 0 {
+		return op.ProjectIDs[0], true
+	}
+	return "", false
+}
+
+func (a *APIPlane) requireProject(w http.ResponseWriter, r *http.Request, op *Operator) (string, bool) {
+	pid, ok := a.requestProjectID(r.Context(), op, r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
+	}
+	return pid, ok
 }
 
 func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
@@ -891,7 +900,7 @@ func (a *APIPlane) handleGetRemnawaveConnection(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "connection lookup failed"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -913,8 +922,24 @@ func (a *APIPlane) handleGetRemnawaveConnection(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (a *APIPlane) requireConnectionRead(w http.ResponseWriter, r *http.Request, id string) bool {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return false
+	}
+	if !op.Can("remnawave.view") {
+		writeJSON(w, 403, map[string]string{"error": "permission required"})
+		return false
+	}
+	var projectID string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(project_id,'') FROM remnawave_connections WHERE id=$1`, id).Scan(&projectID); err != nil || !op.allowsResource(r, projectID) {
+		writeJSON(w, 404, map[string]string{"error": "connection unavailable"})
+		return false
+	}
+	return true
+}
 func (a *APIPlane) handleRemnawaveRuntime(w http.ResponseWriter, r *http.Request, connID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireConnectionRead(w, r, connID) {
 		return
 	}
 	var execMode, st, composeFile, projDir, projName, pgCont, pgDB, pgUser, pgHost, dbSrc, appRaw, lastErr string
@@ -963,7 +988,7 @@ func (a *APIPlane) handleRemnawaveRuntime(w http.ResponseWriter, r *http.Request
 }
 
 func (a *APIPlane) handleRemnawaveUserSync(w http.ResponseWriter, r *http.Request, connID string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	if !a.requireConnectionRead(w, r, connID) {
 		return
 	}
 	var fullInt, actInt, totalUsers, activeUsers int

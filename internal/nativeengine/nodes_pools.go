@@ -1347,7 +1347,7 @@ func (a *APIPlane) handleGetNodeGroup(w http.ResponseWriter, r *http.Request, gi
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pool lookup failed"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -1439,7 +1439,7 @@ func (a *APIPlane) handleUpdateNodeGroup(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -1493,7 +1493,7 @@ func (a *APIPlane) handleUpdateNodeGroupGraph(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
@@ -1529,7 +1529,7 @@ func (a *APIPlane) handleDeleteNodeGroup(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pool not found"})
 		return
 	}
-	if projID != "" && !op.CanAccessProject(projID) {
+	if !op.allowsResource(r, projID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
