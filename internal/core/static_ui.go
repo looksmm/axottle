@@ -2,18 +2,29 @@ package core
 
 import (
 	"bytes"
+	"encoding/json"
 	"mime"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/looksmm/axottle/internal/flowtools"
 )
 
+var (
+	nextFPushRe  = regexp.MustCompile(`self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)`)
+	rscDynamicID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+)
+
 type staticUIHandler struct {
 	root string
+
+	rscMu    sync.RWMutex
+	rscCache map[string][]byte
 }
 
 func newStaticUIHandler(dir string) *staticUIHandler {
@@ -28,7 +39,10 @@ func newStaticUIHandler(dir string) *staticUIHandler {
 	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
 		return nil
 	}
-	return &staticUIHandler{root: abs}
+	return &staticUIHandler{
+		root:     abs,
+		rscCache: make(map[string][]byte),
+	}
 }
 
 func (h *staticUIHandler) resolvePath(rel string) (string, os.FileInfo, bool) {
@@ -72,19 +86,21 @@ func (h *staticUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Dynamic Next.js RSC payload (.txt) fallback for /new/connection-units/<id>.txt and /new/nodes/<id>.txt
-	if strings.HasSuffix(reqPath, ".txt") {
-		if strings.HasPrefix(reqPath, "/new/connection-units/") {
-			if full, _, ok := h.resolvePath("/new/connection-units/_.txt"); ok {
-				h.serveFile(w, r, full, reqPath)
-				return
+	// 2. Next.js App Router RSC Flight payload (.txt):
+	// Static export embeds the exact Flight stream inside every page's HTML
+	// via self.__next_f.push([1,"..."]). Synthesizing .txt on demand (cached
+	// in memory) makes client-side prefetching & soft navigation return 200 OK
+	// across all 62 static routes and dynamic [id]/[section] routes with zero 404s.
+	if strings.HasSuffix(reqPath, ".txt") && reqPath != "/robots.txt" && !strings.HasPrefix(reqPath, "/_next/") && !strings.HasPrefix(reqPath, "/api/") {
+		if payload, ok := h.resolveRSC(reqPath); ok {
+			w.Header().Set("Content-Type", "text/x-component; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Vary", "RSC, Next-Router-State-Tree, Next-Router-Prefetch")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(payload)
 			}
-		}
-		if strings.HasPrefix(reqPath, "/new/nodes/") {
-			if full, _, ok := h.resolvePath("/new/nodes/_.txt"); ok {
-				h.serveFile(w, r, full, reqPath)
-				return
-			}
+			return
 		}
 		http.NotFound(w, r)
 		return
@@ -177,4 +193,90 @@ func (h *staticUIHandler) serveHTML(w http.ResponseWriter, r *http.Request, full
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(raw)
 	}
+}
+
+func (h *staticUIHandler) resolveRSC(reqPath string) ([]byte, bool) {
+	base := strings.TrimSuffix(reqPath, ".txt")
+	base = strings.TrimSuffix(base, "/index")
+	if base == "" {
+		base = "/"
+	}
+
+	var candidates []string
+	var dynID string
+	if base == "/" {
+		candidates = append(candidates, "/index.html")
+	} else {
+		trimmed := strings.TrimSuffix(base, "/")
+		candidates = append(candidates, trimmed+".html", trimmed+"/index.html")
+		if id, ok := strings.CutPrefix(trimmed, "/new/connection-units/"); ok && !strings.Contains(id, "/") && rscDynamicID.MatchString(id) {
+			candidates = append(candidates, "/new/connection-units/_.html")
+			dynID = id
+		} else if id, ok := strings.CutPrefix(trimmed, "/new/nodes/"); ok && !strings.Contains(id, "/") && rscDynamicID.MatchString(id) {
+			candidates = append(candidates, "/new/nodes/_.html")
+			dynID = id
+		} else if sec, ok := strings.CutPrefix(trimmed, "/new/support/"); ok && !strings.Contains(sec, "/") && rscDynamicID.MatchString(sec) {
+			candidates = append(candidates, "/new/support/tickets.html")
+		}
+	}
+
+	for _, cand := range candidates {
+		full, _, ok := h.resolvePath(cand)
+		if !ok {
+			continue
+		}
+		payload, ok := h.extractRSCFromHTML(full)
+		if !ok {
+			continue
+		}
+		if dynID != "" && strings.HasSuffix(cand, "/_.html") {
+			// Replace only the JSON segment tokens "placeholder" after row 0:
+			// so length-prefixed T<hex> chunks before row 0 are never modified.
+			if idx := bytes.Index(payload, []byte(`0:{"P":`)); idx >= 0 {
+				tail := bytes.ReplaceAll(payload[idx:], []byte(`"placeholder"`), []byte(`"`+dynID+`"`))
+				out := make([]byte, 0, idx+len(tail))
+				out = append(out, payload[:idx]...)
+				out = append(out, tail...)
+				return out, true
+			}
+		}
+		return payload, true
+	}
+	return nil, false
+}
+
+func (h *staticUIHandler) extractRSCFromHTML(full string) ([]byte, bool) {
+	h.rscMu.RLock()
+	cached, found := h.rscCache[full]
+	h.rscMu.RUnlock()
+	if found {
+		return cached, len(cached) > 0
+	}
+
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return nil, false
+	}
+	matches := nextFPushRe.FindAllSubmatch(raw, -1)
+	if len(matches) == 0 {
+		h.rscMu.Lock()
+		h.rscCache[full] = nil
+		h.rscMu.Unlock()
+		return nil, false
+	}
+	var buf bytes.Buffer
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		var chunk string
+		if err := json.Unmarshal(m[1], &chunk); err == nil {
+			buf.WriteString(chunk)
+		}
+	}
+	out := buf.Bytes()
+	h.rscMu.Lock()
+	h.rscCache[full] = out
+	h.rscMu.Unlock()
+	return out, len(out) > 0
 }
