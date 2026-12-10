@@ -218,6 +218,9 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 
+	if a.handleExtraReads(w, r) {
+		return true
+	}
 	return false
 }
 
