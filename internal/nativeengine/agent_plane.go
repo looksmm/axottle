@@ -789,8 +789,11 @@ func (p *AgentPlane) syncNodeIPInventory(nodeID, resJSON string) {
 			Scope     string `json:"scope"`
 			IsPrimary bool   `json:"is_primary"`
 		} `json:"addresses"`
+		Interfaces json.RawMessage `json:"interfaces"`
+		Routes     json.RawMessage `json:"routes"`
+		Rules      json.RawMessage `json:"rules"`
 	}
-	if json.Unmarshal([]byte(resJSON), &parsed) != nil || len(parsed.Addresses) == 0 {
+	if json.Unmarshal([]byte(resJSON), &parsed) != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -819,6 +822,32 @@ func (p *AgentPlane) syncNodeIPInventory(nodeID, resJSON string) {
 				last_seen_at = now(),
 				updated_at = now()`,
 			nodeID, ip, fam, a.Interface, a.IsPrimary,
+		)
+	}
+	if len(parsed.Interfaces) > 0 || len(parsed.Routes) > 0 || len(parsed.Rules) > 0 {
+		ifaces := "[]"
+		if len(parsed.Interfaces) > 0 && json.Valid(parsed.Interfaces) {
+			ifaces = string(parsed.Interfaces)
+		}
+		routes := "[]"
+		if len(parsed.Routes) > 0 && json.Valid(parsed.Routes) {
+			routes = string(parsed.Routes)
+		}
+		rules := "[]"
+		if len(parsed.Rules) > 0 && json.Valid(parsed.Rules) {
+			rules = string(parsed.Rules)
+		}
+		_, _ = p.db.ExecContext(ctx, `
+			INSERT INTO node_network_state (node_id, status, reason, interfaces_json, routes_json, rules_json, checked_at)
+			VALUES ($1, 'ok', '', $2::jsonb, $3::jsonb, $4::jsonb, now())
+			ON CONFLICT (node_id) DO UPDATE SET
+				status = 'ok',
+				reason = '',
+				interfaces_json = CASE WHEN $2 <> '[]' THEN $2::jsonb ELSE node_network_state.interfaces_json END,
+				routes_json = CASE WHEN $3 <> '[]' THEN $3::jsonb ELSE node_network_state.routes_json END,
+				rules_json = CASE WHEN $4 <> '[]' THEN $4::jsonb ELSE node_network_state.rules_json END,
+				checked_at = now()`,
+			nodeID, ifaces, routes, rules,
 		)
 	}
 }

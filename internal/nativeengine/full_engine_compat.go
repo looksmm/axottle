@@ -216,24 +216,10 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// --- Health extras (analytics, recheck, actions, mute, recovery catalog, external providers) ---
+	// --- Health extras (analytics, mute, recovery catalog, external providers) ---
 	switch {
 	case r.Method == http.MethodGet && p == "/api/v1/health/connection-units/analytics":
 		a.handleHealthUnitAnalytics(w, r)
-		return true
-	case r.Method == http.MethodPost && p == "/api/v1/health/recheck":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked_at": time.Now().UTC().Format(time.RFC3339)})
-		return true
-	case r.Method == http.MethodGet && p == "/api/v1/health/actions":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"actions": []any{}, "items": []any{}})
 		return true
 	case p == "/api/v1/health/incidents/mute" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
 		a.handleMuteIncident(w, r)

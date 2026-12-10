@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,9 +56,6 @@ func (a *APIPlane) handleAuthHealthRemnawave(w http.ResponseWriter, r *http.Requ
 			a.handleHealthConnectionUnitOne(w, r, id)
 			return true
 		}
-	case r.Method == http.MethodGet && p == "/api/v1/health/destination-failures":
-		a.handleHealthDestinationFailures(w, r)
-		return true
 	case r.Method == http.MethodGet && p == "/api/v1/remnawave/connections":
 		a.handleListRemnawaveConnections(w, r)
 		return true
@@ -268,14 +266,69 @@ func (a *APIPlane) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
+	q := r.URL.Query()
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = min(n, 300)
+		}
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	category := strings.TrimSpace(q.Get("category"))
+	if category == "all" {
+		category = ""
+	}
+	resTypeFilter := strings.TrimSpace(q.Get("resource_type"))
+	resIDFilter := strings.TrimSpace(q.Get("resource_id"))
+	if resIDFilter == "" {
+		resIDFilter = strings.TrimSpace(q.Get("node_id"))
+	}
+	statusFilter := strings.TrimSpace(q.Get("status"))
+	if statusFilter == "all" {
+		statusFilter = ""
+	}
+	search := strings.TrimSpace(q.Get("q"))
+	if search == "" {
+		search = strings.TrimSpace(q.Get("search"))
+	}
+	searchLike := ""
+	if search != "" {
+		searchLike = "%" + search + "%"
+	}
+	isGlobal := op.IsBootstrapSuperuser || op.GlobalProjects
+
+	var total int
+	_ = a.db.QueryRowContext(r.Context(), `
+		SELECT count(*)
+		FROM audit_log
+		WHERE ($1 OR metadata_json->>'project_id' IN (SELECT project_id FROM admin_projects WHERE admin_id = $2))
+		  AND ($3 = '' OR coalesce(category,'') = $3)
+		  AND ($4 = '' OR coalesce(resource_type,'') = $4)
+		  AND ($5 = '' OR coalesce(resource_id,'') = $5)
+		  AND ($6 = '' OR coalesce(status,'ok') = $6)
+		  AND ($7 = '' OR coalesce(action,'') ILIKE $7 OR coalesce(summary,'') ILIKE $7 OR coalesce(resource_name,'') ILIKE $7 OR coalesce(actor_id,'') ILIKE $7)`,
+		isGlobal, op.ID, category, resTypeFilter, resIDFilter, statusFilter, searchLike,
+	).Scan(&total)
+
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT id, coalesce(actor_type,''), coalesce(actor_id,''), coalesce(action,''),
-		       coalesce(resource_type,''), coalesce(resource_id,''), coalesce(resource_name,''),
-		       coalesce(summary,''), coalesce(status,'ok'), created_at
+		       coalesce(category,''), coalesce(resource_type,''), coalesce(resource_id,''),
+		       coalesce(resource_name,''), coalesce(summary,''), coalesce(status,'ok'),
+		       coalesce(method,''), coalesce(path,''), coalesce(ip,''), created_at
 		FROM audit_log
-		WHERE $1 OR metadata_json->>'project_id' IN (SELECT project_id FROM admin_projects WHERE admin_id = $2)
-		ORDER BY id DESC LIMIT 100`,
-		op.IsBootstrapSuperuser || op.GlobalProjects, op.ID,
+		WHERE ($1 OR metadata_json->>'project_id' IN (SELECT project_id FROM admin_projects WHERE admin_id = $2))
+		  AND ($3 = '' OR coalesce(category,'') = $3)
+		  AND ($4 = '' OR coalesce(resource_type,'') = $4)
+		  AND ($5 = '' OR coalesce(resource_id,'') = $5)
+		  AND ($6 = '' OR coalesce(status,'ok') = $6)
+		  AND ($7 = '' OR coalesce(action,'') ILIKE $7 OR coalesce(summary,'') ILIKE $7 OR coalesce(resource_name,'') ILIKE $7 OR coalesce(actor_id,'') ILIKE $7)
+		ORDER BY id DESC LIMIT $8 OFFSET $9`,
+		isGlobal, op.ID, category, resTypeFilter, resIDFilter, statusFilter, searchLike, limit, offset,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit unavailable"})
@@ -285,25 +338,36 @@ func (a *APIPlane) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	entries := make([]map[string]any, 0)
 	for rows.Next() {
 		var id int64
-		var actorType, actorID, action, resType, resID, resName, summary, status string
+		var actorType, actorID, action, cat, resType, resID, resName, summary, status, method, path, ip string
 		var created time.Time
-		if rows.Scan(&id, &actorType, &actorID, &action, &resType, &resID, &resName, &summary, &status, &created) == nil {
+		if rows.Scan(&id, &actorType, &actorID, &action, &cat, &resType, &resID, &resName, &summary, &status, &method, &path, &ip, &created) == nil {
 			entries = append(entries, map[string]any{
 				"id":            id,
 				"actor_type":    actorType,
 				"actor_id":      actorID,
 				"action":        action,
+				"category":      cat,
 				"resource_type": resType,
 				"resource_id":   resID,
 				"resource_name": resName,
 				"summary":       summary,
 				"status":        status,
+				"method":        method,
+				"path":          path,
+				"ip":            ip,
 				"created_at":    created,
 			})
 		}
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "items": entries})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries":  entries,
+		"items":    entries,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+		"has_more": offset+len(entries) < total,
+	})
 }
 
 func (a *APIPlane) requestProjectID(ctx context.Context, op *Operator, r *http.Request) (string, bool) {
@@ -752,25 +816,6 @@ func (a *APIPlane) handleHealthConnectionUnitOne(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (a *APIPlane) handleHealthDestinationFailures(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireOperator(w, r); !ok {
-		return
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"flows":    []any{},
-		"failures": []any{},
-		"items":    []any{},
-		"total":    0,
-		"totals": map[string]any{
-			"affected_flows":      0,
-			"visible_failures":    0,
-			"suppressed_failures": 0,
-			"total_failures":      0,
-		},
-	})
-}
-
 func (a *APIPlane) handleListRemnawaveConnections(w http.ResponseWriter, r *http.Request) {
 	op, ok := a.requireOperator(w, r)
 	if !ok {
@@ -872,23 +917,100 @@ func (a *APIPlane) handleRemnawaveRuntime(w http.ResponseWriter, r *http.Request
 	if _, ok := a.requireOperator(w, r); !ok {
 		return
 	}
+	var execMode, st, composeFile, projDir, projName, pgCont, pgDB, pgUser, pgHost, dbSrc, appRaw, lastErr string
+	var pgPort int
+	var discAt sql.NullTime
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT coalesce(execution_mode,''), coalesce(status,'unknown'), coalesce(compose_file,''),
+		       coalesce(project_dir,''), coalesce(project_name,''), coalesce(postgres_container,''),
+		       coalesce(postgres_database,''), coalesce(postgres_username,''), coalesce(postgres_host,''),
+		       coalesce(postgres_port,5432), coalesce(database_source_container,''),
+		       coalesce(app_containers_json::text,'[]'), discovered_at, coalesce(last_error,'')
+		FROM remnawave_runtimes WHERE connection_id = $1`, connID,
+	).Scan(&execMode, &st, &composeFile, &projDir, &projName, &pgCont, &pgDB, &pgUser, &pgHost, &pgPort, &dbSrc, &appRaw, &discAt, &lastErr)
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"connection_id": connID,
-		"status":        "connected",
-	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connection_id":  connID,
+			"status":         "connected",
+			"execution_mode": "api",
+			"app_containers": []any{},
+		})
+		return
+	}
+	apps := []any{}
+	_ = json.Unmarshal([]byte(appRaw), &apps)
+	out := map[string]any{
+		"connection_id":             connID,
+		"execution_mode":            execMode,
+		"status":                    st,
+		"compose_file":              composeFile,
+		"project_dir":               projDir,
+		"project_name":              projName,
+		"postgres_container":        pgCont,
+		"postgres_database":         pgDB,
+		"postgres_username":         pgUser,
+		"postgres_host":             pgHost,
+		"postgres_port":             pgPort,
+		"database_source_container": dbSrc,
+		"app_containers":            apps,
+		"last_error":                lastErr,
+	}
+	if discAt.Valid {
+		out["discovered_at"] = discAt.Time
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *APIPlane) handleRemnawaveUserSync(w http.ResponseWriter, r *http.Request, connID string) {
 	if _, ok := a.requireOperator(w, r); !ok {
 		return
 	}
-	var usersCount int
-	_ = a.db.QueryRowContext(r.Context(), `SELECT count(*) FROM remnawave_users_snapshot WHERE connection_id = $1`, connID).Scan(&usersCount)
+	var fullInt, actInt, totalUsers, activeUsers int
+	var partialEn bool
+	var totAt, actAt, listAt, attAt sql.NullTime
+	var lastErr string
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT full_interval_hours, partial_enabled, active_interval_hours,
+		       total_users, active_users, total_synced_at, active_synced_at,
+		       list_synced_at, coalesce(last_error,''), last_attempt_at
+		FROM remnawave_user_sync WHERE connection_id = $1`, connID,
+	).Scan(&fullInt, &partialEn, &actInt, &totalUsers, &activeUsers, &totAt, &actAt, &listAt, &lastErr, &attAt)
+	if err != nil {
+		_ = a.db.QueryRowContext(r.Context(), `SELECT count(*) FROM remnawave_users_snapshot WHERE connection_id = $1`, connID).Scan(&totalUsers)
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connection_id": connID,
+			"total_users":   totalUsers,
+			"users_count":   totalUsers,
+			"active_users":  0,
+			"status":        "idle",
+		})
+		return
+	}
+	out := map[string]any{
+		"connection_id":         connID,
+		"full_interval_hours":   fullInt,
+		"partial_enabled":       partialEn,
+		"active_interval_hours": actInt,
+		"total_users":           totalUsers,
+		"users_count":           totalUsers,
+		"active_users":          activeUsers,
+		"last_error":            lastErr,
+		"status":                "idle",
+	}
+	if totAt.Valid {
+		out["total_synced_at"] = totAt.Time
+	}
+	if actAt.Valid {
+		out["active_synced_at"] = actAt.Time
+	}
+	if listAt.Valid {
+		out["list_synced_at"] = listAt.Time
+	}
+	if attAt.Valid {
+		out["last_attempt_at"] = attAt.Time
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"connection_id": connID,
-		"users_count":   usersCount,
-		"status":        "idle",
-	})
+	writeJSON(w, http.StatusOK, out)
 }

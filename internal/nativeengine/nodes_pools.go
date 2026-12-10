@@ -587,20 +587,68 @@ func (a *APIPlane) buildNodeNetworkDoc(ctx context.Context, nodeID string) map[s
 		}
 		_ = rows.Close()
 	}
+	// Real interfaces, routes, rules from node_network_state
+	netStatus := "ok"
+	netReason := ""
+	interfaces := []any{}
+	routes := []any{}
+	rules := []any{}
+	var ifaceRaw, routeRaw, ruleRaw string
+	var netChecked sql.NullTime
+	if err := a.db.QueryRowContext(ctx, `
+		SELECT coalesce(status,'ok'), coalesce(reason,''),
+		       coalesce(interfaces_json::text,'[]'), coalesce(routes_json::text,'[]'),
+		       coalesce(rules_json::text,'[]'), checked_at
+		FROM node_network_state WHERE node_id = $1`, nodeID,
+	).Scan(&netStatus, &netReason, &ifaceRaw, &routeRaw, &ruleRaw, &netChecked); err == nil {
+		_ = json.Unmarshal([]byte(ifaceRaw), &interfaces)
+		_ = json.Unmarshal([]byte(routeRaw), &routes)
+		_ = json.Unmarshal([]byte(ruleRaw), &rules)
+		if netChecked.Valid && netChecked.Time.After(latest) {
+			latest = netChecked.Time
+		}
+	}
+
+	// Real netaddr apply state from node_netaddr_state
+	applyState := map[string]any{
+		"status": "idle",
+		"reason": "",
+	}
+	var aStatus, aDesHash, aAppHash, aBackend, aReason string
+	var aVer int
+	var aPersist bool
+	var aChecked sql.NullTime
+	if err := a.db.QueryRowContext(ctx, `
+		SELECT coalesce(status,'idle'), coalesce(desired_hash,''), coalesce(applied_hash,''),
+		       coalesce(version,0), coalesce(backend,''), persistent, coalesce(reason,''), checked_at
+		FROM node_netaddr_state WHERE node_id = $1`, nodeID,
+	).Scan(&aStatus, &aDesHash, &aAppHash, &aVer, &aBackend, &aPersist, &aReason, &aChecked); err == nil {
+		applyState = map[string]any{
+			"status":       aStatus,
+			"desired_hash": aDesHash,
+			"applied_hash": aAppHash,
+			"version":      aVer,
+			"backend":      aBackend,
+			"persistent":   aPersist,
+			"reason":       aReason,
+		}
+		if aChecked.Valid {
+			applyState["checked_at"] = aChecked.Time
+		}
+	}
+
 	return map[string]any{
 		"node_id":      nodeID,
 		"availability": "ready",
-		"status":       "ok",
+		"status":       netStatus,
+		"reason":       netReason,
 		"primary_ip":   primaryIP,
 		"checked_at":   latest,
 		"addresses":    addrs,
-		"interfaces":   []any{},
-		"rules":        []any{},
-		"routes":       []any{},
-		"apply": map[string]any{
-			"status": "idle",
-			"reason": "",
-		},
+		"interfaces":   interfaces,
+		"rules":        rules,
+		"routes":       routes,
+		"apply":        applyState,
 	}
 }
 
@@ -657,7 +705,7 @@ func (a *APIPlane) handleGetNodeDomains(w http.ResponseWriter, r *http.Request, 
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT id, domain, managed, coalesce(dns_mode,''), coalesce(cert_mode,''),
 		       coalesce(cert_issuer,''), cert_not_after, cert_checked_at, coalesce(cert_last_error,''),
-		       dns_ready, coalesce(dns_addresses::text,'[]'), coalesce(dns_last_error,''), created_at, updated_at
+		       dns_ready, coalesce(dns_addresses::text,'[]'), coalesce(dns_last_error,''), dns_checked_at, created_at, updated_at
 		FROM node_domains WHERE node_id = $1 ORDER BY created_at ASC`, nodeID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "domains unavailable"})
@@ -668,9 +716,9 @@ func (a *APIPlane) handleGetNodeDomains(w http.ResponseWriter, r *http.Request, 
 	for rows.Next() {
 		var id, dom, dnsMode, certMode, issuer, certErr, dnsAddrsRaw, dnsErr string
 		var managed, dnsReady bool
-		var certAfter, certChecked sql.NullTime
+		var certAfter, certChecked, dnsChecked sql.NullTime
 		var created, updated time.Time
-		if rows.Scan(&id, &dom, &managed, &dnsMode, &certMode, &issuer, &certAfter, &certChecked, &certErr, &dnsReady, &dnsAddrsRaw, &dnsErr, &created, &updated) == nil {
+		if rows.Scan(&id, &dom, &managed, &dnsMode, &certMode, &issuer, &certAfter, &certChecked, &certErr, &dnsReady, &dnsAddrsRaw, &dnsErr, &dnsChecked, &created, &updated) == nil {
 			addrs := []any{}
 			_ = json.Unmarshal([]byte(dnsAddrsRaw), &addrs)
 			item := map[string]any{
@@ -693,6 +741,9 @@ func (a *APIPlane) handleGetNodeDomains(w http.ResponseWriter, r *http.Request, 
 			}
 			if certChecked.Valid {
 				item["cert_checked_at"] = certChecked.Time
+			}
+			if dnsChecked.Valid {
+				item["dns_checked_at"] = dnsChecked.Time
 			}
 			list = append(list, item)
 		}

@@ -217,6 +217,15 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 
+	if a.handleNodeOperations(w, r) {
+		return true
+	}
+	if a.handleRealDBSubsystems(w, r) {
+		return true
+	}
+	if a.handleRealHealthAndFlows(w, r) {
+		return true
+	}
 	if a.handleExtraReads(w, r) {
 		return true
 	}
@@ -819,13 +828,30 @@ func (a *APIPlane) handleGetNodeMetrics(w http.ResponseWriter, r *http.Request, 
 			limit = max(1, min(1000, n))
 		}
 	}
-	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT ts, cpu_percent, load_avg_1, load_avg_5, load_avg_15,
-		       mem_total_bytes, mem_used_bytes, swap_total_bytes, swap_used_bytes,
-		       disk_total_bytes, disk_used_bytes, net_rx_bytes, net_tx_bytes,
-		       net_rx_bps, net_tx_bps, uptime_seconds
-		FROM node_metrics WHERE node_id = $1
-		ORDER BY ts DESC LIMIT $2`, nodeID, limit)
+	sinceParam := strings.TrimSpace(r.URL.Query().Get("range"))
+	if sinceParam == "" {
+		sinceParam = strings.TrimSpace(r.URL.Query().Get("since"))
+	}
+	var rows *sql.Rows
+	var err error
+	if sinceParam != "" {
+		sinceTime := time.Now().UTC().Add(-parseSinceDuration(sinceParam, 24*time.Hour))
+		rows, err = a.db.QueryContext(r.Context(), `
+			SELECT ts, cpu_percent, load_avg_1, load_avg_5, load_avg_15,
+			       mem_total_bytes, mem_used_bytes, swap_total_bytes, swap_used_bytes,
+			       disk_total_bytes, disk_used_bytes, net_rx_bytes, net_tx_bytes,
+			       net_rx_bps, net_tx_bps, uptime_seconds
+			FROM node_metrics WHERE node_id = $1 AND ts >= $2
+			ORDER BY ts DESC LIMIT $3`, nodeID, sinceTime, limit)
+	} else {
+		rows, err = a.db.QueryContext(r.Context(), `
+			SELECT ts, cpu_percent, load_avg_1, load_avg_5, load_avg_15,
+			       mem_total_bytes, mem_used_bytes, swap_total_bytes, swap_used_bytes,
+			       disk_total_bytes, disk_used_bytes, net_rx_bytes, net_tx_bytes,
+			       net_rx_bps, net_tx_bps, uptime_seconds
+			FROM node_metrics WHERE node_id = $1
+			ORDER BY ts DESC LIMIT $2`, nodeID, limit)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "metrics unavailable"})
 		return

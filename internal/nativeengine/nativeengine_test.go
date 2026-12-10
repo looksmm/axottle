@@ -196,6 +196,55 @@ func TestAPIPlaneHandlesTargetRoutesOnly(t *testing.T) {
 		{http.MethodGet, "/api/v1/support/tickets", true},
 		{http.MethodGet, "/api/v1/telepurte/setup", true},
 		{http.MethodGet, "/api/v1/onboarding/subscription", true},
+		// flow-92 real DB / agent / Remnawave operational routes
+		{http.MethodGet, "/api/v1/projects/proj_1/nodes", true},
+		{http.MethodPost, "/api/v1/nodes/node1/events", true},
+		{http.MethodGet, "/api/v1/nodes/node1/geo-asset-state", true},
+		{http.MethodPost, "/api/v1/nodes/node1/geo-asset-sync", true},
+		{http.MethodPost, "/api/v1/nodes/node1/domains/dom1/check", true},
+		{http.MethodPost, "/api/v1/nodes/node1/domains/dom1/certificate/inspect", true},
+		{http.MethodPost, "/api/v1/nodes/node1/domains/dom1/certificate/issue", true},
+		{http.MethodPost, "/api/v1/nodes/node1/network/addresses", true},
+		{http.MethodGet, "/api/v1/nodes/node1/agent/enrollment-tokens", true},
+		{http.MethodGet, "/api/v1/nodes/node1/agent/queue", true},
+		{http.MethodGet, "/api/v1/nodes/node1/security-services/compliance", true},
+		{http.MethodPost, "/api/v1/nodes/node1/security-services/compliance", true},
+		{http.MethodPost, "/api/v1/nodes/node1/selfsteal/deploy", true},
+		{http.MethodPost, "/api/v1/decoy/deployments/dep1/verify", true},
+		{http.MethodDelete, "/api/v1/decoy/deployments/dep1", true},
+		{http.MethodGet, "/api/v1/security-profiles", true},
+		{http.MethodPost, "/api/v1/security-profiles", true},
+		{http.MethodGet, "/api/v1/security/detectors/status", true},
+		{http.MethodGet, "/api/v1/security/egress/status", true},
+		{http.MethodGet, "/api/v1/security/dangerous-ports/catalog", true},
+		{http.MethodGet, "/api/v1/integrations/cloudflare", true},
+		{http.MethodPost, "/api/v1/integrations/cloudflare", true},
+		{http.MethodGet, "/api/v1/health/settings", true},
+		{http.MethodPatch, "/api/v1/health/settings", true},
+		{http.MethodGet, "/api/v1/abuse/policy", true},
+		{http.MethodPut, "/api/v1/abuse/policy", true},
+		{http.MethodGet, "/api/v1/abuse/incidents", true},
+		{http.MethodGet, "/api/v1/abuse/incidents/inc1", true},
+		{http.MethodPost, "/api/v1/abuse/incidents/inc1/close", true},
+		{http.MethodGet, "/api/v1/abuse/signals", true},
+		{http.MethodGet, "/api/v1/abuse/service-identities", true},
+		{http.MethodGet, "/api/v1/abuse/summary", true},
+		{http.MethodGet, "/api/v1/providers/bundles", true},
+		{http.MethodGet, "/api/v1/agent/update-rollouts", true},
+		{http.MethodGet, "/api/v1/agent/update-rollouts/roll1", true},
+		{http.MethodGet, "/api/v1/support/settings", true},
+		{http.MethodGet, "/api/v1/health/actions/act1", true},
+		{http.MethodPost, "/api/v1/health/actions/act1/dismiss", true},
+		{http.MethodPost, "/api/v1/health/actions/act1/execute", true},
+		{http.MethodGet, "/api/v1/health/destination-failures", true},
+		{http.MethodGet, "/api/v1/health/connection-units/flow1/destination-failures", true},
+		{http.MethodGet, "/api/v1/health/connection-units/flow1/diagnostics", true},
+		{http.MethodGet, "/api/v1/health/connection-units/flow1/timeline", true},
+		{http.MethodGet, "/api/v1/health/connection-units/flow1/bscheck-reports", true},
+		{http.MethodGet, "/api/v1/connection-units/flow1/components", true},
+		{http.MethodPost, "/api/v1/connection-units/flow1/discard-draft", true},
+		{http.MethodPost, "/api/v1/connection-units/flow1/rollback", true},
+		{http.MethodPost, "/api/v1/remnawave/connections/rw1/sync", true},
 		// Compile & apply remain delegated to DirectCompile & SharedTransitApply.
 		{http.MethodPost, "/api/v1/connection-units/flow1/compile", false},
 		{http.MethodGet, "/api/v1/connection-units/flow1/compile-plan", false},
@@ -210,5 +259,20 @@ func TestAPIPlaneHandlesTargetRoutesOnly(t *testing.T) {
 		if got && rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s without session: got HTTP %d, want 401", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestParseSinceDuration(t *testing.T) {
+	if d := parseSinceDuration("24h", time.Hour); d != 24*time.Hour {
+		t.Fatalf("24h => %v", d)
+	}
+	if d := parseSinceDuration("7d", time.Hour); d != 7*24*time.Hour {
+		t.Fatalf("7d => %v", d)
+	}
+	if d := parseSinceDuration("365d", time.Hour); d != 90*24*time.Hour {
+		t.Fatalf("365d should cap at 90d, got %v", d)
+	}
+	if d := parseSinceDuration("invalid", 6*time.Hour); d != 6*time.Hour {
+		t.Fatalf("invalid should fallback to default, got %v", d)
 	}
 }
