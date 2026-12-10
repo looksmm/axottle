@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -514,6 +515,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		[]activeTransitInbound{{NodeID: "ge4", Port: 2053, ShortID: "82f9a18dc918eccf", PrivateKey: priv1, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		false,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -540,6 +542,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		false,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -558,11 +561,170 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		neCfg,
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		false,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(neCfg2["inbounds"].([]any)) != 2 || neLive2[0].PublicKey != neLive[0].PublicKey || neLive2[1].PublicKey != neLive[1].PublicKey {
 		t.Fatalf("expected idempotent reuse of NE-1 exit inbounds: before=%+v after=%+v", neLive, neLive2)
+	}
+
+	// 3. NE-1 in directClientAccess (inject_hosts) mode: outer direct inbound binds dual-stack "::":2053
+	//    and chains to inner WARP inbound on 127.0.0.1:12053, BOTH reporting external port 2053,
+	//    and re-applying stays 100% idempotent with zero duplicate inbounds.
+	neDirCfg, neDirLive, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		neCfg,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirInbounds := neDirCfg["inbounds"].([]any)
+	if len(dirInbounds) != 2 {
+		t.Fatalf("expected 2 inbounds in directClientAccess mode, got %d", len(dirInbounds))
+	}
+	var outerDirect, innerWarp map[string]any
+	for _, raw := range dirInbounds {
+		m := raw.(map[string]any)
+		if strings.HasSuffix(stringVal(m["tag"]), "-direct") {
+			outerDirect = m
+		} else if strings.HasSuffix(stringVal(m["tag"]), "-warp") {
+			innerWarp = m
+		}
+	}
+	if outerDirect == nil || innerWarp == nil {
+		t.Fatalf("missing direct or warp inbound: %v", dirInbounds)
+	}
+	if outerDirect["listen"] != "::" || intVal(outerDirect["port"]) != 2053 || realityTargetOf(outerDirect) != "127.0.0.1:12053" {
+		t.Fatalf("unexpected outer direct inbound: listen=%v port=%v target=%s", outerDirect["listen"], outerDirect["port"], realityTargetOf(outerDirect))
+	}
+	if innerWarp["listen"] != "127.0.0.1" || intVal(innerWarp["port"]) != 12053 || realityTargetOf(innerWarp) != "ne1.hidenet.xyz:443" {
+		t.Fatalf("unexpected inner warp inbound: listen=%v port=%v target=%s", innerWarp["listen"], innerWarp["port"], realityTargetOf(innerWarp))
+	}
+	for _, live := range neDirLive {
+		if live.Port != 2053 {
+			t.Fatalf("expected external Port=2053 for %s, got %d", live.Tag, live.Port)
+		}
+	}
+	// Re-apply again in directClientAccess mode: must stay 2 inbounds and keep exact keys!
+	neDirCfg2, neDirLive2, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		neDirCfg,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(neDirCfg2["inbounds"].([]any)) != 2 || neDirLive2[0].PublicKey != neDirLive[0].PublicKey || neDirLive2[1].PublicKey != neDirLive[1].PublicKey {
+		t.Fatalf("re-apply in directClientAccess mode duplicated or rotated keys: %+v", neDirLive2)
+	}
+}
+
+func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
+	entryProfile := &compiledProfile{
+		Role:    "entry",
+		NodeIDs: []string{"ru5"},
+		OutboundNodeIDs: map[string][]string{
+			"tr-ne1-warp": {"ne1"},
+			"tr-ne1-dir":  {"ne1"},
+			"tr-ge4-dir":  {"ge4"},
+		},
+	}
+	entryOutbounds := []any{
+		map[string]any{
+			"tag": "tr-ne1-warp", "protocol": "vless",
+			"settings":       map[string]any{"vnext": []any{map[string]any{"address": "ne1.hidenet.xyz", "port": float64(2053)}}},
+			"streamSettings": map[string]any{"realitySettings": map[string]any{"serverName": "ne1.hidenet.xyz", "shortId": "sid-warp"}},
+		},
+		map[string]any{
+			"tag": "tr-ne1-dir", "protocol": "vless",
+			"settings":       map[string]any{"vnext": []any{map[string]any{"address": "ne1.hidenet.xyz", "port": float64(2053)}}},
+			"streamSettings": map[string]any{"realitySettings": map[string]any{"serverName": "ne1.hidenet.xyz", "shortId": "sid-dir"}},
+		},
+		map[string]any{
+			"tag": "tr-ge4-dir", "protocol": "vless",
+			"settings":       map[string]any{"vnext": []any{map[string]any{"address": "ge4.surverssss.pro", "port": float64(2053)}}},
+			"streamSettings": map[string]any{"realitySettings": map[string]any{"serverName": "ge4.surverssss.pro", "shortId": "sid-ge4"}},
+		},
+	}
+	entryBalancers := []any{
+		map[string]any{"tag": "bal-ai", "selector": []any{"tr-ne1-warp"}},
+		map[string]any{"tag": "bal-main", "selector": []any{"tr-ne1-dir", "tr-ge4-dir"}},
+	}
+	entryRules := []any{
+		map[string]any{"type": "field", "inboundTag": []any{"entry-1"}, "domain": []any{"geosite:google-gemini", "domain:google.com"}, "balancerTag": "bal-ai"},
+		map[string]any{"type": "field", "inboundTag": []any{"entry-1"}, "network": "tcp,udp", "balancerTag": "bal-main"},
+	}
+	liveExits := map[string][]activeTransitInbound{
+		"ne1": {
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-w", Tag: "exit-NE-1-2053-warp", Port: 2053, ServerName: "ne1.hidenet.xyz", ShortID: "sid-warp", IsWarp: true},
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-d", Tag: "exit-NE-1-2053-direct", Port: 2053, ServerName: "ne1.hidenet.xyz", ShortID: "sid-dir", IsWarp: false},
+		},
+		"ge4": {
+			{NodeID: "ge4", ProfileUUID: "p-ge4", InboundUUID: "in-ge4-d", Tag: "exit-GE-4-2053-direct", Port: 2053, ServerName: "ge4.surverssss.pro", ShortID: "sid-ge4", IsWarp: false},
+		},
+	}
+	nodes := map[string]nodeMeta{
+		"ne1": {ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz"},
+		"ge4": {ID: "ge4", Name: "GE-4", Domain: "ge4.surverssss.pro"},
+	}
+	relays := []injectRelayTarget{
+		{NodeID: "ru5", NodeName: "RU-5", Address: "ru1.rubube.pro", Port: 443, SNI: "ru1.rubube.pro", Path: "/", ProfileUUID: "p-ru5", InboundUUID: "in-ru5", VlessRouteID: 61061},
+	}
+
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, liveExits, nodes, relays)
+	if len(topo.PrimaryExits) != 2 || len(topo.AIExits) != 1 || len(topo.AIDomains) != 2 || len(topo.Relays) != 1 {
+		t.Fatalf("unexpected topology: %+v", topo)
+	}
+	if !topo.AIExits[0].IsWarp || topo.AIExits[0].InboundUUID != "in-ne1-w" {
+		t.Fatalf("expected AI exit to be NE-1 WARP, got %+v", topo.AIExits[0])
+	}
+
+	// Full inject_hosts template: must contain D, R, AI_D, AI_R injectHosts + observatory + 4 balancers + loopback rules + RU DNS.
+	fullTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHosts, topo)
+	rw := fullTpl["remnawave"].(map[string]any)
+	inj := rw["injectHosts"].([]any)
+	if len(inj) != 4 {
+		t.Fatalf("expected 4 injectHosts groups (D, R, AI_D, AI_R), got %d", len(inj))
+	}
+	obs := fullTpl["observatory"].(map[string]any)
+	if len(obs["subjectSelector"].([]any)) != 4 {
+		t.Fatalf("expected 4 observatory selectors, got %v", obs["subjectSelector"])
+	}
+	routing := fullTpl["routing"].(map[string]any)
+	if len(routing["balancers"].([]any)) != 4 {
+		t.Fatalf("expected 4 balancers (primary, reserve, ai, ai-reserve), got %d", len(routing["balancers"].([]any)))
+	}
+
+	// Relays-only template: must inject only R group and use 1 balancer (axo-primary -> AXO_6EEC5DA2_R_).
+	relayTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHostsRelays, topo)
+	rInj := relayTpl["remnawave"].(map[string]any)["injectHosts"].([]any)
+	if len(rInj) != 1 {
+		t.Fatalf("expected 1 injectHosts group for relays-only mode, got %d", len(rInj))
+	}
+	rBals := relayTpl["routing"].(map[string]any)["balancers"].([]any)
+	if len(rBals) != 1 || rBals[0].(map[string]any)["tag"] != "axo-primary" {
+		t.Fatalf("expected 1 axo-primary balancer in relays-only mode, got %v", rBals)
+	}
+
+	// Server-balancer template: must have NO remnawave.injectHosts and MUST have catch-all outboundTag=proxy.
+	srvTpl := buildServerBalancerTemplate()
+	if _, hasRW := srvTpl["remnawave"]; hasRW {
+		t.Fatalf("server-balancer template must not include remnawave.injectHosts")
+	}
+	srvRules := srvTpl["routing"].(map[string]any)["rules"].([]any)
+	lastRule := srvRules[len(srvRules)-1].(map[string]any)
+	if lastRule["outboundTag"] != "proxy" || lastRule["network"] != "tcp,udp" {
+		t.Fatalf("server-balancer template missing catch-all proxy rule: %v", lastRule)
 	}
 }

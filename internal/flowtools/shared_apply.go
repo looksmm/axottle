@@ -112,17 +112,20 @@ type compiledProfile struct {
 }
 
 type activeTransitInbound struct {
-	BundleID   string
-	NodeID     string
-	Tag        string
-	Listen     string
-	Port       int
-	ServerName string
-	ShortID    string
-	PrivateKey string
-	PublicKey  string
-	ClientUUID string
-	ClientFlow string
+	BundleID    string
+	NodeID      string
+	ProfileUUID string
+	InboundUUID string
+	Tag         string
+	Listen      string
+	Port        int
+	ServerName  string
+	ShortID     string
+	PrivateKey  string
+	PublicKey   string
+	ClientUUID  string
+	ClientFlow  string
+	IsWarp      bool
 }
 
 type nodeMeta struct {
@@ -415,12 +418,21 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		transitClientUUID = generateUUIDv4()
 	}
 
+	// Load selected configurator mode for this Flow (default: inject_hosts).
+	configMode, _ := loadFlowConfiguratorMode(ctx, s.Database, flow)
+	directClientAccess := configMode == ConfiguratorModeInjectHosts
+
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
-	//    with real external listeners (never orphaned on ::1), preserved live credentials, and
-	//    all exit inbound UUIDs attached to the transit service squad so Remnawave populates clients.
+	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
+	//    connect directly), preserved live credentials, and exit inbound UUIDs attached to the
+	//    transit service squad (plus the Flow's user squad when directClientAccess is enabled).
 	var pushedExits []pushedExitRow
 	if transitProfile != nil && len(transitProfile.NodeIDs) > 0 {
-		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID)
+		extraSquads := []string{}
+		if directClientAccess && bundle.InternalSquadID != "" {
+			extraSquads = append(extraSquads, bundle.InternalSquadID)
+		}
+		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID, extraSquads, directClientAccess)
 		if err != nil {
 			return true, fmt.Errorf("configure exit nodes: %w", err)
 		}
@@ -436,8 +448,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		return true, err
 	}
 
-	// 1b. Ensure UFW on every referenced transit node allows traffic from every entry node.
-	if err := s.ensureSharedTransitUFW(r, read, entryProfile, entryOutbounds, nodesByID); err != nil {
+	// 1b. Ensure UFW on every referenced transit node allows traffic from every entry node
+	//     (and Anywhere when directClientAccess / inject_hosts mode is enabled).
+	if err := s.ensureSharedTransitUFW(r, read, entryProfile, entryOutbounds, nodesByID, directClientAccess); err != nil {
 		return true, err
 	}
 
@@ -448,6 +461,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	// 2. Push entry profile(s) to Remnawave for each entry node.
 	type pushedEntry struct {
 		NodeID       string
+		NodeName     string
 		RemnaNodeID  string
 		ProfileUUID  string
 		ProfileName  string
@@ -457,6 +471,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		HostRemark   string
 		HostAddress  string
 		HostPort     int
+		XHTTPPath    string
 		FragmentJSON []byte
 		InboundTags  []string
 		OutboundTags []string
@@ -624,7 +639,6 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			}
 		}
 
-		// Create or update Remnawave Host for clients with native vlessRouteId.
 		remark := strings.TrimSpace(bundle.DisplayName)
 		if remark == "" {
 			remark = bundle.Name
@@ -633,23 +647,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		if hostAddr == "" {
 			hostAddr = nm.IP
 		}
-		hostUUID, err := rw.upsertHost(ctx, prevHostByNode[entryNodeID], hostUpsertParams{
-			Remark:            remark,
-			Address:           hostAddr,
-			Port:              entryPort,
-			SNI:               hostAddr,
-			Path:              extractXHTTPPath(rawInbound),
-			Fingerprint:       "firefox",
-			ServerDescription: bundle.ServerDescription,
-			ProfileUUID:       profileUUID,
-			InboundUUID:       inboundUUID,
-			VlessRouteID:      routeID,
-			IncludeSquadID:    bundle.InternalSquadID,
-			AllSquadIDs:       allSquads,
-		})
-		if err != nil {
-			return true, fmt.Errorf("remnawave upsert host: %w", err)
-		}
+		xhttpPath := extractXHTTPPath(rawInbound)
 
 		fragBytes, _ := json.Marshal(nodeFragment)
 		outTags := make([]string, 0, len(entryOutbounds))
@@ -662,21 +660,73 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		}
 		pushed = append(pushed, pushedEntry{
 			NodeID:       entryNodeID,
+			NodeName:     nm.Name,
 			RemnaNodeID:  nm.RemnawaveNodeID,
 			ProfileUUID:  profileUUID,
 			ProfileName:  profileName,
 			InboundUUID:  inboundUUID,
 			InboundTag:   activeTag,
-			HostUUID:     hostUUID,
 			HostRemark:   remark,
 			HostAddress:  hostAddr,
 			HostPort:     entryPort,
+			XHTTPPath:    xhttpPath,
 			FragmentJSON: fragBytes,
 			InboundTags:  []string{activeTag},
 			OutboundTags: outTags,
 		})
 	}
 	_ = entryObsSelectors
+
+	// 2b. Reconcile hidden injectHosts targets & XRAY_JSON Subscription Template
+	//     according to the Flow's selected configurator mode, then upsert the
+	//     public visible Host(s) bound to that template.
+	relays := make([]injectRelayTarget, 0, len(pushed))
+	for _, pe := range pushed {
+		relays = append(relays, injectRelayTarget{
+			NodeID:       pe.NodeID,
+			NodeName:     pe.NodeName,
+			Address:      pe.HostAddress,
+			Port:         pe.HostPort,
+			SNI:          pe.HostAddress,
+			Path:         pe.XHTTPPath,
+			ProfileUUID:  pe.ProfileUUID,
+			InboundUUID:  pe.InboundUUID,
+			VlessRouteID: routeID,
+		})
+	}
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays)
+	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, allSquads, topo)
+	if err != nil {
+		return true, fmt.Errorf("configure client delivery (%s): %w", configMode, err)
+	}
+	for i := range pushed {
+		// In injectHosts modes, publish ONE clean public carrier Host for the Flow
+		// (all entry relays & direct exits are injected dynamically via hidden hosts).
+		if (configMode == ConfiguratorModeInjectHosts || configMode == ConfiguratorModeInjectHostsRelays) && i > 0 {
+			continue
+		}
+		pe := &pushed[i]
+		hostUUID, err := rw.upsertHost(ctx, prevHostByNode[pe.NodeID], hostUpsertParams{
+			Remark:               pe.HostRemark,
+			Address:              pe.HostAddress,
+			Port:                 pe.HostPort,
+			SNI:                  pe.HostAddress,
+			Path:                 pe.XHTTPPath,
+			Fingerprint:          "firefox",
+			ServerDescription:    bundle.ServerDescription,
+			ProfileUUID:          pe.ProfileUUID,
+			InboundUUID:          pe.InboundUUID,
+			VlessRouteID:         routeID,
+			IncludeSquadID:       bundle.InternalSquadID,
+			AllSquadIDs:          allSquads,
+			IsHidden:             false,
+			XrayJSONTemplateUUID: templateUUID,
+		})
+		if err != nil {
+			return true, fmt.Errorf("remnawave upsert host: %w", err)
+		}
+		pe.HostUUID = hostUUID
+	}
 
 	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied".
 	newVersionID, newVersionNum, err := commitSharedTransitApply(ctx, s.Database, commitParams{
@@ -696,20 +746,23 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		return true, fmt.Errorf("commit apply state: %w", err)
 	}
 
-	log.Printf("shared-transit apply succeeded: flow=%s version=%d (%s) entries=%d elapsed=%s",
-		flow, newVersionNum, newVersionID, len(pushed), time.Since(started).Round(time.Millisecond))
+	log.Printf("shared-transit apply succeeded: flow=%s mode=%s version=%d (%s) entries=%d hidden=%d tpl=%s elapsed=%s",
+		flow, configMode, newVersionNum, newVersionID, len(pushed), hiddenCount, templateUUID, time.Since(started).Round(time.Millisecond))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Axottle-Apply-Receipt", "verified")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":           "applied",
-		"apply_version_id": newVersionID,
-		"version_number":   newVersionNum,
-		"compile_plan_id":  planID,
-		"health":           "healthy",
-		"shared_transit":   true,
+		"status":            "applied",
+		"apply_version_id":  newVersionID,
+		"version_number":    newVersionNum,
+		"compile_plan_id":   planID,
+		"health":            "healthy",
+		"shared_transit":    true,
+		"configurator_mode": configMode,
+		"template_uuid":     templateUUID,
+		"hidden_hosts":      hiddenCount,
 	})
 	return true, nil
 }
@@ -2173,18 +2226,20 @@ func (c *remnawaveClient) getUserVlessUUID(ctx context.Context, username string)
 }
 
 type hostUpsertParams struct {
-	Remark            string
-	Address           string
-	Port              int
-	SNI               string
-	Path              string
-	Fingerprint       string
-	ServerDescription string
-	ProfileUUID       string
-	InboundUUID       string
-	VlessRouteID      int
-	IncludeSquadID    string
-	AllSquadIDs       []string
+	Remark               string
+	Address              string
+	Port                 int
+	SNI                  string
+	Path                 string
+	Fingerprint          string
+	ServerDescription    string
+	ProfileUUID          string
+	InboundUUID          string
+	VlessRouteID         int
+	IncludeSquadID       string
+	AllSquadIDs          []string
+	IsHidden             bool
+	XrayJSONTemplateUUID string
 }
 
 func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID string, p hostUpsertParams) (string, error) {
@@ -2192,18 +2247,28 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 		"remark":        p.Remark,
 		"address":       p.Address,
 		"port":          p.Port,
-		"path":          p.Path,
 		"sni":           p.SNI,
 		"fingerprint":   p.Fingerprint,
 		"securityLayer": "DEFAULT",
 		"isDisabled":    false,
+		"isHidden":      p.IsHidden,
 		"inbound": map[string]any{
 			"configProfileUuid":        p.ProfileUUID,
 			"configProfileInboundUuid": p.InboundUUID,
 		},
 	}
+	if p.Path != "" {
+		payload["path"] = p.Path
+	}
 	if p.VlessRouteID > 0 {
 		payload["vlessRouteId"] = p.VlessRouteID
+	} else {
+		payload["vlessRouteId"] = nil
+	}
+	if p.XrayJSONTemplateUUID != "" {
+		payload["xrayJsonTemplateUuid"] = p.XrayJSONTemplateUUID
+	} else if !p.IsHidden {
+		payload["xrayJsonTemplateUuid"] = nil
 	}
 	if p.ServerDescription != "" {
 		payload["serverDescription"] = p.ServerDescription
@@ -2229,10 +2294,11 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 			return existingHostUUID, nil
 		}
 	}
-	// Check if a host already exists for this exact inboundUUID + vlessRouteId (or remark).
+	// Check if a host already exists, strictly isolating hidden targets from public hosts.
 	var hosts []struct {
 		UUID         string `json:"uuid"`
 		Remark       string `json:"remark"`
+		IsHidden     bool   `json:"isHidden"`
 		VlessRouteID *int   `json:"vlessRouteId"`
 		Inbound      struct {
 			InboundUUID string `json:"configProfileInboundUuid"`
@@ -2240,7 +2306,20 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 	}
 	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err == nil {
 		for _, h := range hosts {
-			if h.Inbound.InboundUUID != p.InboundUUID {
+			if p.IsHidden {
+				if h.IsHidden && h.Remark == p.Remark {
+					payload["uuid"] = h.UUID
+					var res struct {
+						UUID string `json:"uuid"`
+					}
+					if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err != nil {
+						return "", err
+					}
+					return h.UUID, nil
+				}
+				continue
+			}
+			if h.IsHidden || h.Inbound.InboundUUID != p.InboundUUID {
 				continue
 			}
 			sameRoute := p.VlessRouteID > 0 && h.VlessRouteID != nil && *h.VlessRouteID == p.VlessRouteID
@@ -2375,7 +2454,56 @@ func ufwRulesAllowPort(rules []ufwRuleRow, port int, sourceIPs []string) bool {
 	return false
 }
 
-func (s *LocalReality) ensureSharedTransitUFW(r *http.Request, read Reader, entryProfile *compiledProfile, entryOutbounds []any, nodes map[string]nodeMeta) error {
+func isPortOpenAnywhereInUFW(ctx context.Context, db *sql.DB, nodeID string, port int) bool {
+	if db == nil || nodeID == "" || port <= 0 {
+		return false
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var raw string
+	err := db.QueryRowContext(qctx, `
+		SELECT result_json::text
+		FROM agent_tasks
+		WHERE node_id=$1 AND kind='ufw.status' AND status='succeeded' AND result_json IS NOT NULL
+		ORDER BY created_at DESC LIMIT 1`, nodeID,
+	).Scan(&raw)
+	if err != nil || raw == "" {
+		return false
+	}
+	var status struct {
+		Enabled *bool        `json:"enabled"`
+		Active  *bool        `json:"active"`
+		Rules   []ufwRuleRow `json:"rules"`
+	}
+	if json.Unmarshal([]byte(raw), &status) != nil {
+		return false
+	}
+	if (status.Enabled != nil && !*status.Enabled) || (status.Active != nil && !*status.Active) {
+		return true
+	}
+	wantPort := fmt.Sprintf("%d/tcp", port)
+	for _, r := range status.Rules {
+		if !strings.EqualFold(strings.TrimSpace(r.Action), "ALLOW IN") {
+			continue
+		}
+		toRaw := strings.TrimSpace(r.To)
+		fromRaw := strings.TrimSpace(r.From)
+		if strings.HasSuffix(toRaw, "(v6)") || strings.HasSuffix(fromRaw, "(v6)") {
+			continue
+		}
+		fields := strings.Fields(toRaw)
+		if len(fields) == 0 {
+			continue
+		}
+		portField := fields[len(fields)-1]
+		if (portField == wantPort || portField == fmt.Sprintf("%d", port)) && strings.EqualFold(fromRaw, "Anywhere") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *LocalReality) ensureSharedTransitUFW(r *http.Request, read Reader, entryProfile *compiledProfile, entryOutbounds []any, nodes map[string]nodeMeta, openAnywhere bool) error {
 	if s == nil || s.Database == nil || entryProfile == nil {
 		return nil
 	}
@@ -2428,13 +2556,37 @@ func (s *LocalReality) ensureSharedTransitUFW(r *http.Request, read Reader, entr
 	}
 
 	for pair, srcs := range need {
+		nm := nodes[pair.nodeID]
+		if openAnywhere {
+			if isPortOpenAnywhereInUFW(ctx, s.Database, pair.nodeID, pair.port) {
+				continue
+			}
+			if s.PostTask == nil {
+				continue
+			}
+			g := cascadeGrant{Node: pair.nodeID, Name: nm.Name, Port: pair.port}
+			payload := map[string]any{
+				"action":             "allow_port",
+				"direction":          "in",
+				"protocol":           "tcp",
+				"port":               pair.port,
+				"source":             "any",
+				"destination":        "any",
+				"protected_ports":    []int{22},
+				"confirmed":          true,
+				"enhanced_confirmed": false,
+			}
+			if err := s.ufwTask(r, read, g, "apply_rule", payload, nil); err != nil {
+				log.Printf("shared-transit ufw auto-open-any warning on %s (%d/tcp): %v", nm.Name, pair.port, err)
+			}
+			continue
+		}
 		if isPortOpenInUFW(ctx, s.Database, pair.nodeID, pair.port, srcs) {
 			continue
 		}
 		if s.PostTask == nil || len(srcs) == 0 {
 			continue
 		}
-		nm := nodes[pair.nodeID]
 		// Open port on transit node for each source IP via agent ufw.apply_rule.
 		for _, src := range srcs {
 			ip, err := netip.ParseAddr(strings.TrimSpace(src))
@@ -2605,7 +2757,7 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	return out, nil
 }
 
-func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string) (map[string][]activeTransitInbound, []pushedExitRow, error) {
+func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string, extraSquadUUIDs []string, directClientAccess bool) (map[string][]activeTransitInbound, []pushedExitRow, error) {
 	liveByNode := map[string][]activeTransitInbound{}
 	var rows []pushedExitRow
 	var allExitInboundUUIDs []string
@@ -2624,7 +2776,7 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 			}
 		}
 
-		exitCfg, activeList, inTags, outTags, err := buildPerExitNodeConfig(nodeID, nm, transitProfile, existingCfg, existingActive[nodeID], transitClientUUID)
+		exitCfg, activeList, inTags, outTags, err := buildPerExitNodeConfig(nodeID, nm, transitProfile, existingCfg, existingActive[nodeID], transitClientUUID, directClientAccess)
 		if err != nil {
 			return nil, nil, fmt.Errorf("build exit config for %s: %w", nm.Name, err)
 		}
@@ -2663,6 +2815,10 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 				allExitInboundUUIDs = append(allExitInboundUUIDs, id)
 			}
 		}
+		for i := range activeList {
+			activeList[i].ProfileUUID = profResp.UUID
+			activeList[i].InboundUUID = findInboundUUID(profResp.Inbounds, activeList[i].Tag)
+		}
 
 		liveByNode[nodeID] = activeList
 		fragBytes, _ := json.Marshal(exitCfg)
@@ -2678,21 +2834,50 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 	}
 	// Attach every exit inbound UUID to the Remnawave transit service squad so
 	// Remnawave populates settings.clients with the transit service VLESS UUID
-	// on every exit node (otherwise Remnawave wipes clients to []!).
-	if transitSquadUUID != "" && len(allExitInboundUUIDs) > 0 {
-		if err := rw.addInboundsToSquad(ctx, transitSquadUUID, allExitInboundUUIDs); err != nil {
-			return nil, nil, fmt.Errorf("remnawave attach exit inbounds to transit squad: %w", err)
+	// on every exit node (and also attach to the Flow's user squad in inject_hosts
+	// mode so clients can dial direct exit nodes seamlessly).
+	squadsToAttach := []string{}
+	if transitSquadUUID != "" {
+		squadsToAttach = append(squadsToAttach, transitSquadUUID)
+	}
+	for _, sq := range extraSquadUUIDs {
+		if sq != "" && !slices.Contains(squadsToAttach, sq) {
+			squadsToAttach = append(squadsToAttach, sq)
+		}
+	}
+	for _, sq := range squadsToAttach {
+		if len(allExitInboundUUIDs) > 0 {
+			if err := rw.addInboundsToSquad(ctx, sq, allExitInboundUUIDs); err != nil {
+				return nil, nil, fmt.Errorf("remnawave attach exit inbounds to squad %s: %w", sq, err)
+			}
 		}
 	}
 	return liveByNode, rows, nil
 }
 
+func externalPortOfExitInbound(in map[string]any) int {
+	p := intVal(in["port"])
+	l := normalizeListen(stringVal(in["listen"]))
+	// Recognize internal chained loopback port (10000 + externalPort) on multi-role exit nodes.
+	if ip, err := netip.ParseAddr(l); err == nil && ip.IsLoopback() && p > 10000 && p < 30000 {
+		tag := stringVal(in["tag"])
+		for _, part := range strings.Split(tag, "-") {
+			var parsed int
+			if _, sErr := fmt.Sscanf(part, "%d", &parsed); sErr == nil && parsed > 0 && parsed < 10000 && p >= 10000+parsed && p < 10000+parsed+10 {
+				return parsed
+			}
+		}
+		return p - 10000
+	}
+	return p
+}
+
 // buildPerExitNodeConfig constructs a clean standalone Xray config for one exit
 // node (axottle-exit-<NAME>), merging with any existing live config on that
 // exit profile, preserving existing REALITY credentials, ensuring every port has
-// a real external listener (never orphaned on loopback ::1 alone), and keeping
-// only routing rules and outbounds actually used by this node's inbounds.
-func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiledProfile, existingCfg map[string]any, liveList []activeTransitInbound, transitClientUUID string) (cfg map[string]any, activeOut []activeTransitInbound, inboundTags []string, outboundTags []string, err error) {
+// a real external listener (dual-stack "::" when directClientAccess is enabled),
+// and keeping only routing rules and outbounds actually used by this node's inbounds.
+func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiledProfile, existingCfg map[string]any, liveList []activeTransitInbound, transitClientUUID string, directClientAccess bool) (cfg map[string]any, activeOut []activeTransitInbound, inboundTags []string, outboundTags []string, err error) {
 	// Start from existing inbounds/rules/outbounds if this exit profile already exists.
 	var finalInbounds []map[string]any
 	existingByPortShort := map[string]map[string]any{}
@@ -2733,7 +2918,7 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 	}
 
 	for _, ex := range finalInbounds {
-		port := intVal(ex["port"])
+		port := externalPortOfExitInbound(ex)
 		sids := inboundShortIDs(ex)
 		if len(sids) > 0 {
 			existingByPortShort[fmt.Sprintf("%d|%s", port, sids[0])] = ex
@@ -2831,41 +3016,75 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		ensureTransitInboundCredentials(in, nil, transitClientUUID, nm.Domain)
 	}
 
-	// Fix orphaned loopback-only exit listeners (e.g. NE-2 & GE-4 on ::1:2053):
-	// When a port has only 1 inbound on an exit node, bind "::" (dual-stack IPv4+IPv6)
-	// so any IPv4 or IPv6 entry server can connect directly.
+	// Ensure every exit port accepts BOTH IPv4 and IPv6 seamlessly when
+	// directClientAccess (inject_hosts) is enabled, and never leaves a port
+	// orphaned on loopback ::1 alone in any mode.
 	byPort := map[int][]map[string]any{}
 	for _, in := range finalInbounds {
-		p := intVal(in["port"])
+		p := externalPortOfExitInbound(in)
 		byPort[p] = append(byPort[p], in)
 	}
-	for _, group := range byPort {
+	for extPort, group := range byPort {
 		if len(group) == 1 {
 			in := group[0]
 			l := normalizeListen(stringVal(in["listen"]))
 			ip, parseErr := netip.ParseAddr(l)
-			if parseErr == nil && ip.IsLoopback() {
+			if directClientAccess || (parseErr == nil && ip.IsLoopback()) {
 				in["listen"] = "::"
+				in["port"] = extPort
 				clearV6Only(in)
 				if _, tgtLoop := parseLoopbackAddrPort(realityTargetOf(in)); tgtLoop && nm.Domain != "" {
 					setRealityTarget(in, nm.Domain+":443")
 				}
 			}
 		} else if len(group) > 1 {
-			// Ensure at least one inbound on this port has a non-loopback public listener.
-			hasPublic := false
-			for _, in := range group {
-				l := normalizeListen(stringVal(in["listen"]))
-				if ip, pErr := netip.ParseAddr(l); pErr != nil || !ip.IsLoopback() {
-					hasPublic = true
-					break
+			if directClientAccess {
+				// Put non-WARP (direct) inbound first on dual-stack "::" extPort, and chain
+				// secondary inbounds (e.g. WARP) onto 127.0.0.1:(10000+extPort+idx) so there
+				// is ZERO same-port socket conflict with "::" and BOTH IPv4 & IPv6 work!
+				slices.SortStableFunc(group, func(a, b map[string]any) int {
+					aw := inboundUsesWarp(stringVal(a["tag"]), existingRules) || strings.Contains(stringVal(a["tag"]), "-warp")
+					bw := inboundUsesWarp(stringVal(b["tag"]), existingRules) || strings.Contains(stringVal(b["tag"]), "-warp")
+					if aw == bw {
+						return 0
+					}
+					if !aw {
+						return -1
+					}
+					return 1
+				})
+				for i, in := range group {
+					clearV6Only(in)
+					if i == 0 {
+						in["listen"] = "::"
+						in["port"] = extPort
+					} else {
+						in["listen"] = "127.0.0.1"
+						in["port"] = 10000 + extPort + (i - 1)
+					}
+					if i+1 < len(group) {
+						nextPort := 10000 + extPort + i
+						setRealityTarget(in, fmt.Sprintf("127.0.0.1:%d", nextPort))
+					} else if nm.Domain != "" {
+						setRealityTarget(in, nm.Domain+":443")
+					}
 				}
-			}
-			if !hasPublic && nm.IP != "" {
-				group[0]["listen"] = nm.IP
-				clearV6Only(group[0])
-				innerListen := normalizeListen(stringVal(group[1]["listen"]))
-				setRealityTarget(group[0], net.JoinHostPort(innerListen, fmt.Sprintf("%d", intVal(group[0]["port"]))))
+			} else {
+				// Ensure at least one inbound on this port has a non-loopback public listener.
+				hasPublic := false
+				for _, in := range group {
+					l := normalizeListen(stringVal(in["listen"]))
+					if ip, pErr := netip.ParseAddr(l); pErr != nil || !ip.IsLoopback() {
+						hasPublic = true
+						break
+					}
+				}
+				if !hasPublic && nm.IP != "" {
+					group[0]["listen"] = nm.IP
+					clearV6Only(group[0])
+					innerListen := normalizeListen(stringVal(group[1]["listen"]))
+					setRealityTarget(group[0], net.JoinHostPort(innerListen, fmt.Sprintf("%d", intVal(group[0]["port"]))))
+				}
 			}
 		}
 	}
@@ -2983,13 +3202,14 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			NodeID:     nodeID,
 			Tag:        tag,
 			Listen:     stringVal(in["listen"]),
-			Port:       intVal(in["port"]),
+			Port:       externalPortOfExitInbound(in),
 			ServerName: sni,
 			ShortID:    sid,
 			PrivateKey: priv,
 			PublicKey:  pub,
 			ClientUUID: cid,
 			ClientFlow: cflow,
+			IsWarp:     inboundUsesWarp(tag, finalRules),
 		})
 	}
 	outAny := make([]any, 0, len(finalOutbounds))

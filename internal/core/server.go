@@ -336,6 +336,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			flowtools.PointJSON(w, request, s.engine.ReadJSON, s.pointJSON)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/configurator/") {
+			flowtools.FlowConfigurator(w, request, s.engine.ReadJSON, s.database)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/links/") {
 			flowtools.Link(w, request, s.engine.ReadJSON)
 			return

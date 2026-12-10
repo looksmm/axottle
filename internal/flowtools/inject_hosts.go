@@ -1,0 +1,766 @@
+package flowtools
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+type injectExitTarget struct {
+	NodeID      string
+	NodeName    string
+	Address     string
+	Port        int
+	SNI         string
+	ProfileUUID string
+	InboundUUID string
+	InboundTag  string
+	IsWarp      bool
+}
+
+type injectRelayTarget struct {
+	NodeID       string
+	NodeName     string
+	Address      string
+	Port         int
+	SNI          string
+	Path         string
+	ProfileUUID  string
+	InboundUUID  string
+	VlessRouteID int
+}
+
+type injectTopology struct {
+	PrimaryExits []injectExitTarget
+	AIExits      []injectExitTarget
+	AIDomains    []string
+	Relays       []injectRelayTarget
+}
+
+type remnaHostSummary struct {
+	UUID         string `json:"uuid"`
+	Remark       string `json:"remark"`
+	IsHidden     bool   `json:"isHidden"`
+	VlessRouteID *int   `json:"vlessRouteId"`
+	Inbound      struct {
+		ProfileUUID string `json:"configProfileUuid"`
+		InboundUUID string `json:"configProfileInboundUuid"`
+	} `json:"inbound"`
+}
+
+func (c *remnawaveClient) listHosts(ctx context.Context) ([]remnaHostSummary, error) {
+	var hosts []remnaHostSummary
+	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err != nil {
+		return nil, err
+	}
+	return hosts, nil
+}
+
+func (c *remnawaveClient) deleteHost(ctx context.Context, uuid string) error {
+	if uuid == "" {
+		return nil
+	}
+	return c.call(ctx, http.MethodDelete, "/hosts/"+url.PathEscape(uuid), nil, nil)
+}
+
+func (c *remnawaveClient) upsertTemplate(ctx context.Context, name string, doc map[string]any) (string, error) {
+	var listResp struct {
+		Templates []struct {
+			UUID string `json:"uuid"`
+			Name string `json:"name"`
+			Type string `json:"templateType"`
+		} `json:"templates"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/subscription-templates", nil, &listResp); err != nil {
+		return "", err
+	}
+	tplUUID := ""
+	for _, t := range listResp.Templates {
+		if t.Type == "XRAY_JSON" && t.Name == name && t.UUID != "" {
+			tplUUID = t.UUID
+			break
+		}
+	}
+	if tplUUID == "" {
+		var created struct {
+			UUID string `json:"uuid"`
+		}
+		if err := c.call(ctx, http.MethodPost, "/subscription-templates", map[string]any{
+			"name":         name,
+			"templateType": "XRAY_JSON",
+		}, &created); err != nil {
+			return "", err
+		}
+		tplUUID = created.UUID
+	}
+	if tplUUID == "" {
+		return "", fmt.Errorf("Remnawave не вернул UUID шаблона %s", name)
+	}
+	if err := c.call(ctx, http.MethodPatch, "/subscription-templates", map[string]any{
+		"uuid":         tplUUID,
+		"templateJson": doc,
+	}, nil); err != nil {
+		return "", err
+	}
+	return tplUUID, nil
+}
+
+// extractInjectTopology analyzes the compiled entry profile, live exit inbounds,
+// and pushed entry relays to determine which direct EU exits belong to the default
+// primary pool, which belong to domain-specific (AI/WARP) pools, and which RU
+// relays form the reserve pool.
+func extractInjectTopology(
+	entryProfile *compiledProfile,
+	entryOutbounds []any,
+	entryRules []any,
+	entryBalancers []any,
+	liveExits map[string][]activeTransitInbound,
+	nodes map[string]nodeMeta,
+	relays []injectRelayTarget,
+) injectTopology {
+	topo := injectTopology{Relays: relays}
+	if entryProfile == nil {
+		return topo
+	}
+
+	// Map balancer tag -> outbound tag selectors.
+	balSelectors := map[string][]string{}
+	for _, b := range entryBalancers {
+		bm, _ := b.(map[string]any)
+		if bm == nil {
+			continue
+		}
+		tag := stringVal(bm["tag"])
+		if tag != "" {
+			balSelectors[tag] = sliceStrings(bm["selector"])
+		}
+	}
+
+	// Map entry outbound tag -> resolved exit target.
+	outToTarget := map[string]injectExitTarget{}
+	for _, item := range entryOutbounds {
+		o, _ := item.(map[string]any)
+		if o == nil || stringVal(o["protocol"]) != "vless" {
+			continue
+		}
+		tag := stringVal(o["tag"])
+		nids := entryProfile.OutboundNodeIDs[tag]
+		if len(nids) == 0 {
+			continue
+		}
+		nid := nids[0]
+		nm := nodes[nid]
+		liveList := liveExits[nid]
+		if len(liveList) == 0 {
+			continue
+		}
+		ss, _ := o["streamSettings"].(map[string]any)
+		rs, _ := ss["realitySettings"].(map[string]any)
+		wantSNI := stringVal(rs["serverName"])
+		wantSID := stringVal(rs["shortId"])
+		wantPort := 0
+		if st, ok := o["settings"].(map[string]any); ok {
+			if vn := sliceAny(st["vnext"]); len(vn) > 0 {
+				if v0, ok := vn[0].(map[string]any); ok {
+					wantPort = intVal(v0["port"])
+				}
+			}
+		}
+		chosen := matchLiveTransitInbound(liveList, wantPort, wantSNI, wantSID)
+		if chosen == nil || chosen.InboundUUID == "" || chosen.ProfileUUID == "" {
+			continue
+		}
+		addr := nm.Domain
+		if addr == "" {
+			addr = nm.IP
+		}
+		sni := chosen.ServerName
+		if sni == "" {
+			sni = addr
+		}
+		outToTarget[tag] = injectExitTarget{
+			NodeID:      nid,
+			NodeName:    nm.Name,
+			Address:     addr,
+			Port:        chosen.Port,
+			SNI:         sni,
+			ProfileUUID: chosen.ProfileUUID,
+			InboundUUID: chosen.InboundUUID,
+			InboundTag:  chosen.Tag,
+			IsWarp:      chosen.IsWarp,
+		}
+	}
+
+	resolveOutTags := func(rule map[string]any) []string {
+		if ot := stringVal(rule["outboundTag"]); ot != "" {
+			return []string{ot}
+		}
+		if bt := stringVal(rule["balancerTag"]); bt != "" {
+			sels := balSelectors[bt]
+			var matched []string
+			for otag := range outToTarget {
+				for _, prefix := range sels {
+					if prefix != "" && strings.HasPrefix(otag, prefix) {
+						matched = append(matched, otag)
+						break
+					}
+				}
+			}
+			slices.Sort(matched)
+			return matched
+		}
+		return nil
+	}
+
+	seenPrimary := map[string]bool{}
+	seenAI := map[string]bool{}
+	seenAIDomain := map[string]bool{}
+
+	for _, r := range entryRules {
+		rm, _ := r.(map[string]any)
+		if rm == nil {
+			continue
+		}
+		inTags := sliceStrings(rm["inboundTag"])
+		if len(inTags) > 0 && strings.HasPrefix(inTags[0], "warp-") {
+			continue
+		}
+		domains := sliceStrings(rm["domain"])
+		ips := sliceStrings(rm["ip"])
+		outTags := resolveOutTags(rm)
+		if len(outTags) == 0 {
+			continue
+		}
+		if len(domains) > 0 && len(ips) == 0 {
+			// Domain-specific route (e.g. Google/Gemini/AI pool).
+			for _, d := range domains {
+				if d != "" && !seenAIDomain[d] {
+					seenAIDomain[d] = true
+					topo.AIDomains = append(topo.AIDomains, d)
+				}
+			}
+			for _, otag := range outTags {
+				if t, ok := outToTarget[otag]; ok {
+					key := t.NodeID + "|" + t.InboundUUID
+					if !seenAI[key] {
+						seenAI[key] = true
+						topo.AIExits = append(topo.AIExits, t)
+					}
+				}
+			}
+			continue
+		}
+		if len(domains) == 0 && len(ips) == 0 {
+			// Default catch-all route.
+			for _, otag := range outTags {
+				if t, ok := outToTarget[otag]; ok {
+					key := t.NodeID + "|" + t.InboundUUID
+					if !seenPrimary[key] {
+						seenPrimary[key] = true
+						topo.PrimaryExits = append(topo.PrimaryExits, t)
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback: if no explicit catch-all matched, include all non-warp exit targets.
+	if len(topo.PrimaryExits) == 0 {
+		for _, t := range outToTarget {
+			if t.IsWarp {
+				continue
+			}
+			key := t.NodeID + "|" + t.InboundUUID
+			if !seenPrimary[key] {
+				seenPrimary[key] = true
+				topo.PrimaryExits = append(topo.PrimaryExits, t)
+			}
+		}
+	}
+	slices.SortFunc(topo.PrimaryExits, func(a, b injectExitTarget) int {
+		return strings.Compare(a.NodeName+a.InboundTag, b.NodeName+b.InboundTag)
+	})
+	slices.SortFunc(topo.AIExits, func(a, b injectExitTarget) int {
+		return strings.Compare(a.NodeName+a.InboundTag, b.NodeName+b.InboundTag)
+	})
+	return topo
+}
+
+func injectHostPrefix(flowID string) string {
+	return "axo_" + strings.ToLower(shortIDPrefix(flowID)) + "_"
+}
+
+func injectTagPrefix(flowID, suffix string) string {
+	return "AXO_" + strings.ToUpper(shortIDPrefix(flowID)) + "_" + strings.ToUpper(suffix) + "_"
+}
+
+func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) map[string]any {
+	prefix := injectHostPrefix(flowID)
+	hasDirect := mode == ConfiguratorModeInjectHosts && len(topo.PrimaryExits) > 0
+	hasRelays := len(topo.Relays) > 0
+	hasAI := mode == ConfiguratorModeInjectHosts && len(topo.AIDomains) > 0 && (len(topo.AIExits) > 0 || hasRelays)
+	hasAIDirect := hasAI && len(topo.AIExits) > 0
+	hasAIRelays := hasAI && hasRelays
+
+	tagD := injectTagPrefix(flowID, "D")
+	tagR := injectTagPrefix(flowID, "R")
+	tagAID := injectTagPrefix(flowID, "AI_D")
+	tagAIR := injectTagPrefix(flowID, "AI_R")
+
+	var injectList []any
+	var obsSelectors []any
+	if hasDirect {
+		injectList = append(injectList, map[string]any{
+			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "d_"},
+			"tagPrefix": tagD,
+		})
+		obsSelectors = append(obsSelectors, tagD)
+	}
+	if hasRelays {
+		injectList = append(injectList, map[string]any{
+			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "r_"},
+			"tagPrefix": tagR,
+		})
+		obsSelectors = append(obsSelectors, tagR)
+	}
+	if hasAIDirect {
+		injectList = append(injectList, map[string]any{
+			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_d_"},
+			"tagPrefix": tagAID,
+		})
+		obsSelectors = append(obsSelectors, tagAID)
+	}
+	if hasAIRelays {
+		injectList = append(injectList, map[string]any{
+			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_r_"},
+			"tagPrefix": tagAIR,
+		})
+		obsSelectors = append(obsSelectors, tagAIR)
+	}
+
+	outbounds := []any{
+		map[string]any{
+			"tag":      "direct",
+			"protocol": "freedom",
+			"settings": map[string]any{"domainStrategy": "UseIPv4"},
+		},
+		map[string]any{
+			"tag":      "axo-block",
+			"protocol": "blackhole",
+		},
+		map[string]any{
+			"tag":      "axo-dns-out",
+			"protocol": "dns",
+		},
+	}
+
+	var balancers []any
+	var rules []any
+
+	if hasDirect && hasRelays {
+		outbounds = append(outbounds, map[string]any{
+			"tag":      "axo-to-reserve",
+			"protocol": "loopback",
+			"settings": map[string]any{"inboundTag": "axo-reserve-in"},
+		})
+		balancers = append(balancers,
+			map[string]any{
+				"tag":         "axo-primary",
+				"selector":    []any{tagD},
+				"strategy":    map[string]any{"type": "leastPing"},
+				"fallbackTag": "axo-to-reserve",
+			},
+			map[string]any{
+				"tag":         "axo-reserve",
+				"selector":    []any{tagR},
+				"strategy":    map[string]any{"type": "leastPing"},
+				"fallbackTag": "axo-block",
+			},
+		)
+	} else if hasDirect {
+		balancers = append(balancers, map[string]any{
+			"tag":         "axo-primary",
+			"selector":    []any{tagD},
+			"strategy":    map[string]any{"type": "leastPing"},
+			"fallbackTag": "axo-block",
+		})
+	} else {
+		// Relays-only mode (or fallback if no direct exits): primary balancer uses RU relays.
+		balancers = append(balancers, map[string]any{
+			"tag":         "axo-primary",
+			"selector":    []any{tagR},
+			"strategy":    map[string]any{"type": "leastPing"},
+			"fallbackTag": "axo-block",
+		})
+	}
+
+	if hasAIDirect && hasAIRelays {
+		outbounds = append(outbounds, map[string]any{
+			"tag":      "axo-ai-to-reserve",
+			"protocol": "loopback",
+			"settings": map[string]any{"inboundTag": "axo-ai-reserve-in"},
+		})
+		balancers = append(balancers,
+			map[string]any{
+				"tag":         "axo-ai",
+				"selector":    []any{tagAID},
+				"strategy":    map[string]any{"type": "leastPing"},
+				"fallbackTag": "axo-ai-to-reserve",
+			},
+			map[string]any{
+				"tag":         "axo-ai-reserve",
+				"selector":    []any{tagAIR},
+				"strategy":    map[string]any{"type": "leastPing"},
+				"fallbackTag": "axo-block",
+			},
+		)
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  []any{"axo-ai-reserve-in"},
+			"balancerTag": "axo-ai-reserve",
+		})
+	} else if hasAIDirect {
+		balancers = append(balancers, map[string]any{
+			"tag":         "axo-ai",
+			"selector":    []any{tagAID},
+			"strategy":    map[string]any{"type": "leastPing"},
+			"fallbackTag": "axo-block",
+		})
+	} else if hasAIRelays {
+		balancers = append(balancers, map[string]any{
+			"tag":         "axo-ai",
+			"selector":    []any{tagAIR},
+			"strategy":    map[string]any{"type": "leastPing"},
+			"fallbackTag": "axo-block",
+		})
+	}
+
+	if hasDirect && hasRelays {
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  []any{"axo-reserve-in"},
+			"balancerTag": "axo-reserve",
+		})
+	}
+
+	ruDomains := clientRUDirectDomains()
+	rules = append(rules,
+		map[string]any{"type": "field", "inboundTag": []any{"yandex-dns", "local-dns"}, "outboundTag": "direct"},
+		map[string]any{"type": "field", "inboundTag": []any{"axo-dns"}, "balancerTag": "axo-primary"},
+		map[string]any{"type": "field", "ip": []any{"::/0"}, "outboundTag": "axo-block"},
+		map[string]any{"type": "field", "ip": []any{"geoip:private"}, "outboundTag": "direct"},
+		map[string]any{"type": "field", "domain": []any{"geosite:private"}, "outboundTag": "direct"},
+		map[string]any{"type": "field", "protocol": []any{"bittorrent"}, "outboundTag": "direct"},
+		map[string]any{
+			"type": "field",
+			"domain": []any{
+				"domain:push.apple.com",
+				"domain:push-apple.com.akadns.net",
+				"domain:mtalk.google.com",
+				"domain:mtalk4.google.com",
+				`regexp:alt[0-9]+-mtalk\.google\.com$`,
+			},
+			"outboundTag": "direct",
+		},
+	)
+	if hasAI && len(topo.AIDomains) > 0 {
+		aiDomAny := make([]any, 0, len(topo.AIDomains))
+		for _, d := range topo.AIDomains {
+			aiDomAny = append(aiDomAny, d)
+		}
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"ruleTag":     "AXO-CLIENT-AI",
+			"domain":      aiDomAny,
+			"balancerTag": "axo-ai",
+		})
+	}
+	rules = append(rules,
+		map[string]any{
+			"type":        "field",
+			"ruleTag":     "AXO-CLIENT-RU-DOMAINS",
+			"domain":      ruDomains,
+			"outboundTag": "direct",
+		},
+		map[string]any{"type": "field", "ip": []any{"geoip:ru"}, "outboundTag": "direct"},
+		map[string]any{"type": "field", "network": "tcp,udp", "port": "53", "outboundTag": "axo-dns-out"},
+		map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "axo-primary"},
+	)
+
+	return map[string]any{
+		"log": map[string]any{"loglevel": "warning"},
+		"dns": map[string]any{
+			"tag":           "axo-dns",
+			"queryStrategy": "UseIPv4",
+			"hosts": map[string]any{
+				"cloudflare-dns.com":        []any{"1.1.1.1", "1.0.0.1"},
+				"common.dot.dns.yandex.net": []any{"77.88.8.8", "77.88.8.1"},
+				"dns.google":                []any{"8.8.8.8", "8.8.4.4"},
+			},
+			"servers": []any{
+				map[string]any{"tag": "cloudflare-dns", "address": "https://cloudflare-dns.com/dns-query", "timeoutMs": 1000},
+				map[string]any{"tag": "local-dns", "address": "localhost", "domains": []any{"geosite:private"}, "skipFallback": true},
+				map[string]any{"tag": "yandex-dns", "address": "https://common.dot.dns.yandex.net/dns-query", "domains": ruDomains, "skipFallback": true, "timeoutMs": 1000},
+				map[string]any{"tag": "google-dns", "address": "https://dns.google/dns-query", "timeoutMs": 1000},
+			},
+		},
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "socks",
+				"listen":   "127.0.0.1",
+				"port":     10808,
+				"protocol": "socks",
+				"settings": map[string]any{"udp": true},
+				"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []any{"http", "tls", "quic"}},
+			},
+			map[string]any{
+				"tag":      "http",
+				"listen":   "127.0.0.1",
+				"port":     10809,
+				"protocol": "http",
+				"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []any{"http", "tls", "quic"}},
+			},
+		},
+		"outbounds": outbounds,
+		"observatory": map[string]any{
+			"probeURL":          "https://connectivitycheck.gstatic.com/generate_204",
+			"probeInterval":     "10s",
+			"enableConcurrency": true,
+			"subjectSelector":   obsSelectors,
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      balancers,
+			"rules":          rules,
+		},
+		"remnawave": map[string]any{
+			"injectHosts": injectList,
+		},
+	}
+}
+
+func buildServerBalancerTemplate() map[string]any {
+	return map[string]any{
+		"log": map[string]any{"loglevel": "warning"},
+		"dns": map[string]any{
+			"queryStrategy": "UseIP",
+			"servers":       []any{"1.1.1.1", "1.0.0.1"},
+		},
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "socks",
+				"listen":   "127.0.0.1",
+				"port":     10808,
+				"protocol": "socks",
+				"settings": map[string]any{"auth": "noauth", "udp": true},
+				"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []any{"http", "tls", "quic"}},
+			},
+			map[string]any{
+				"tag":      "http",
+				"listen":   "127.0.0.1",
+				"port":     10809,
+				"protocol": "http",
+				"settings": map[string]any{"allowTransparent": false},
+				"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []any{"http", "tls", "quic"}},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
+			map[string]any{"tag": "block", "protocol": "blackhole"},
+		},
+		"routing": map[string]any{
+			"domainMatcher":  "hybrid",
+			"domainStrategy": "IPIfNonMatch",
+			"rules": []any{
+				map[string]any{"type": "field", "protocol": []any{"bittorrent"}, "outboundTag": "direct"},
+				map[string]any{"type": "field", "domain": []any{"geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai", "domain:sub.hidenet.xyz"}, "outboundTag": "direct"},
+				map[string]any{"type": "field", "ip": []any{"geoip:ru", "geoip:private"}, "outboundTag": "direct"},
+				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
+			},
+		},
+	}
+}
+
+func clientRUDirectDomains() []any {
+	return []any{
+		"geosite:category-ru",
+		"domain:ru",
+		"domain:su",
+		"domain:xn--p1ai",
+		`regexp:\.ru$`,
+		`regexp:\.su$`,
+		`regexp:\.xn--p1ai$`,
+		"domain:sub.hidenet.xyz",
+		"domain:vk.com",
+		"domain:vk.me",
+		"domain:vk.cc",
+		"domain:vkontakte.com",
+		"domain:vkusercdn.ru",
+		"domain:userapi.com",
+		"domain:yandex.com",
+		"domain:yandex.net",
+		"domain:yastatic.net",
+		"domain:ozon.com",
+		"domain:ozonusercontent.com",
+		"domain:wildberries.com",
+		"domain:wbstatic.net",
+		"domain:avito.st",
+		"domain:sberbank.com",
+		"domain:tinkoff.com",
+		"domain:alfa-bank.com",
+		"domain:alfabank.com",
+		"domain:vtb.com",
+		"domain:2gis.com",
+		"domain:kaspersky.com",
+		"domain:drweb.com",
+		"domain:gosuslugi.org",
+		"domain:my.games",
+		"domain:lenta.com",
+		"domain:magnit.com",
+		"domain:dodopizza.com",
+		"domain:cdek.shopping",
+		"domain:timeweb.com",
+		"domain:timeweb.cloud",
+		"domain:donationalerts.com",
+	}
+}
+
+// reconcileConfiguratorClientDelivery creates/updates the hidden Remnawave
+// injectHosts targets and XRAY_JSON subscription template according to the
+// Flow's selected configurator mode, cleans up any stale axo_<flow8>_* hidden
+// hosts, and returns the template UUID to bind onto the public visible Host.
+func reconcileConfiguratorClientDelivery(
+	ctx context.Context,
+	rw *remnawaveClient,
+	db *sql.DB,
+	flowID string,
+	mode string,
+	bundle bundleMeta,
+	allSquads []string,
+	topo injectTopology,
+) (templateUUID string, hiddenCount int, err error) {
+	prefix := injectHostPrefix(flowID)
+	existingHosts, err := rw.listHosts(ctx)
+	if err != nil {
+		return "", 0, fmt.Errorf("remnawave list hosts: %w", err)
+	}
+	existingByRemark := map[string]remnaHostSummary{}
+	for _, h := range existingHosts {
+		if strings.HasPrefix(h.Remark, prefix) {
+			existingByRemark[h.Remark] = h
+		}
+	}
+
+	desiredRemarks := map[string]bool{}
+	upsertHidden := func(remark string, p hostUpsertParams) error {
+		p.Remark = remark
+		p.IsHidden = true
+		p.IncludeSquadID = bundle.InternalSquadID
+		p.AllSquadIDs = allSquads
+		existingID := existingByRemark[remark].UUID
+		if _, err := rw.upsertHost(ctx, existingID, p); err != nil {
+			return err
+		}
+		desiredRemarks[remark] = true
+		hiddenCount++
+		return nil
+	}
+
+	if mode == ConfiguratorModeInjectHosts || mode == ConfiguratorModeInjectHostsRelays {
+		if mode == ConfiguratorModeInjectHosts {
+			for _, ex := range topo.PrimaryExits {
+				rem := prefix + "d_" + strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+				if err := upsertHidden(rem, hostUpsertParams{
+					Address:     ex.Address,
+					Port:        ex.Port,
+					SNI:         ex.SNI,
+					Fingerprint: "chrome",
+					ProfileUUID: ex.ProfileUUID,
+					InboundUUID: ex.InboundUUID,
+				}); err != nil {
+					return "", 0, fmt.Errorf("hidden direct host %s: %w", rem, err)
+				}
+			}
+			if len(topo.AIDomains) > 0 {
+				for _, ex := range topo.AIExits {
+					rem := prefix + "ai_d_" + strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+					if err := upsertHidden(rem, hostUpsertParams{
+						Address:     ex.Address,
+						Port:        ex.Port,
+						SNI:         ex.SNI,
+						Fingerprint: "chrome",
+						ProfileUUID: ex.ProfileUUID,
+						InboundUUID: ex.InboundUUID,
+					}); err != nil {
+						return "", 0, fmt.Errorf("hidden ai direct host %s: %w", rem, err)
+					}
+				}
+			}
+		}
+
+		for _, r := range topo.Relays {
+			rem := prefix + "r_" + strings.ToLower(sanitizeProfileSuffix(r.NodeName, r.NodeID))
+			if err := upsertHidden(rem, hostUpsertParams{
+				Address:      r.Address,
+				Port:         r.Port,
+				SNI:          r.SNI,
+				Path:         r.Path,
+				Fingerprint:  "firefox",
+				ProfileUUID:  r.ProfileUUID,
+				InboundUUID:  r.InboundUUID,
+				VlessRouteID: r.VlessRouteID,
+			}); err != nil {
+				return "", 0, fmt.Errorf("hidden relay host %s: %w", rem, err)
+			}
+			if mode == ConfiguratorModeInjectHosts && len(topo.AIDomains) > 0 {
+				aiRem := prefix + "ai_r_" + strings.ToLower(sanitizeProfileSuffix(r.NodeName, r.NodeID))
+				if err := upsertHidden(aiRem, hostUpsertParams{
+					Address:      r.Address,
+					Port:         r.Port,
+					SNI:          r.SNI,
+					Path:         r.Path,
+					Fingerprint:  "firefox",
+					ProfileUUID:  r.ProfileUUID,
+					InboundUUID:  r.InboundUUID,
+					VlessRouteID: r.VlessRouteID,
+				}); err != nil {
+					return "", 0, fmt.Errorf("hidden ai relay host %s: %w", aiRem, err)
+				}
+			}
+		}
+
+		tplName := "AXO-" + strings.ToUpper(shortIDPrefix(flowID)) + "-inject"
+		tplDoc := buildInjectHostsTemplate(flowID, mode, topo)
+		templateUUID, err = rw.upsertTemplate(ctx, tplName, tplDoc)
+		if err != nil {
+			return "", 0, fmt.Errorf("upsert injectHosts template %s: %w", tplName, err)
+		}
+	} else {
+		// Server-side RU-5 burstObservatory mode: clean single-outbound client template.
+		tplName := "AXO-" + strings.ToUpper(shortIDPrefix(flowID)) + "-server"
+		tplDoc := buildServerBalancerTemplate()
+		templateUUID, err = rw.upsertTemplate(ctx, tplName, tplDoc)
+		if err != nil {
+			return "", 0, fmt.Errorf("upsert server-balancer template %s: %w", tplName, err)
+		}
+	}
+
+	// Clean up stale hidden hosts belonging to this Flow (e.g., when switching modes or removing a node).
+	for remark, h := range existingByRemark {
+		if !desiredRemarks[remark] && h.UUID != "" {
+			_ = rw.deleteHost(ctx, h.UUID)
+		}
+	}
+
+	// Keep pointjson's pinned override table in sync so its background watcher never
+	// reverts the Host's xrayJsonTemplateUuid back to a stale template.
+	if db != nil && templateUUID != "" {
+		_, _ = db.ExecContext(ctx, `UPDATE axottle_fork_xray_points SET pinned=$1, last_error='', checked_at=now() WHERE flow=$2`, templateUUID, flowID)
+	}
+
+	return templateUUID, hiddenCount, nil
+}

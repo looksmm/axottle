@@ -1,0 +1,92 @@
+// Per-Flow Remnawave configurator mode selector (injectHosts vs server burstObservatory).
+const cfgDefaults=[
+  {id:'inject_hosts',title:'injectHosts · Прямые выходы + RU-мосты',recommended:true,
+    description:'Клиент получает прямые EU-выходы (primary) и RU-мосты в резерве через remnawave.injectHosts, сам выбирает быстрейший через observatory, плюс DoH DNS и прямой РФ-трафик.'},
+  {id:'inject_hosts_relays',title:'injectHosts · Только RU-мосты',
+    description:'Клиент выбирает лучший RU-мост через remnawave.injectHosts и observatory, а RU-ноды балансируют зарубежные выходы через burstObservatory.'},
+  {id:'server_balancer',title:'Серверный балансер (RU-5 / burstObservatory)',
+    description:'Лёгкий клиентский конфиг с 1 точкой входа (proxy); всю балансировку по vlessRoute и burstObservatory выполняет Xray на входной ноде.'}
+];
+async function cfgApi(flow,body){
+  const opt={headers:{'X-Axottle-Project':project()},cache:'no-store'};
+  if(body){opt.method='PUT';opt.headers['Content-Type']='application/json';opt.headers['X-Axottle-Action']='flow-tools';opt.body=JSON.stringify(body);}
+  const r=await fetch('/api/v1/flow-tools/configurator/'+encodeURIComponent(flow),opt);
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(d.error||({403:'Недостаточно прав для смены конфигуратора.',401:'Войдите в панель заново.'})[r.status]||'Панель вернула HTTP '+r.status+'.');
+  return d;
+}
+function mountConfiguratorMode(flow){
+  const tabs=[...document.querySelectorAll('main [role=tab][aria-selected=true]')];
+  const settings=tabs.find(t=>['Настройки','Settings'].includes(t.textContent.trim()));
+  if(!settings){document.querySelector('[data-ops-kind=configurator]')?.remove();return;}
+  const nested=tabs.find(t=>t!==settings&&t.closest('[role=tablist]'));
+  const tablist=nested?.closest('[role=tablist]');
+  const host=tablist?.parentElement||document.querySelector('main [role=tabpanel]:not([hidden])');
+  if(!host)return;
+  opsMount(host,'configurator:'+flow,box=>{
+    if(tablist)tablist.after(box);
+    box.className='xj-card axo-cfg-card';
+    void configuratorEditor(box,flow);
+  },!tablist);
+}
+async function configuratorEditor(box,flow){
+  const live=opsScope(box);
+  const top=element('div','','xj-top'),heading=element('div','','xj-title');
+  const title=element('h3','Конфигуратор Remnawave');
+  const summary=element('p','Читаем режим сборки…','xj-muted');
+  heading.append(title,summary);
+  const badge=element('span','','axo-cfg-badge');
+  top.append(heading,badge);
+  const grid=element('div','','axo-cfg-grid');
+  const feedback=element('p','','xj-feedback');feedback.setAttribute('role','status');
+  box.append(top,grid,feedback);
+
+  let currentMode='inject_hosts',modes=cfgDefaults,busy=false;
+  const say=(msg,bad=false)=>{feedback.textContent=msg;feedback.dataset.error=String(bad);};
+
+  function draw(){
+    grid.replaceChildren();
+    const active=modes.find(m=>m.id===currentMode)||modes[0];
+    badge.textContent=active?active.title:currentMode;
+    summary.textContent='Определяет, как Axottle собирает клиентский Xray JSON и серверные профили при применении Flow.';
+    for(const opt of modes){
+      const card=element('button','','axo-cfg-opt axo-focus-ring');
+      card.type='button';
+      card.disabled=busy;
+      card.setAttribute('aria-pressed',String(opt.id===currentMode));
+      card.dataset.mode=opt.id;
+      const head=element('span','','axo-cfg-opt-head');
+      head.append(element('strong',opt.title));
+      if(opt.recommended)head.append(element('span','Рекомендуется','axo-cfg-rec'));
+      card.append(head,element('span',opt.description,'axo-cfg-desc'));
+      card.addEventListener('click',()=>void select(opt.id));
+      grid.append(card);
+    }
+  }
+
+  async function select(nextMode){
+    if(busy||nextMode===currentMode)return;
+    busy=true;draw();say('Сохраняем режим конфигуратора…');
+    try{
+      const d=await cfgApi(flow,{mode:nextMode});
+      if(!live())return;
+      currentMode=d.mode||nextMode;
+      if(Array.isArray(d.modes)&&d.modes.length)modes=d.modes;
+      say('Режим сохранён. Нажмите «Применить изменения», чтобы пересобрать конфиг и шаблон в Remnawave.');
+    }catch(e){
+      if(live())say(e.message,true);
+    }finally{
+      if(live()){busy=false;draw();}
+    }
+  }
+
+  try{
+    const d=await cfgApi(flow);
+    if(!live())return;
+    currentMode=d.mode||'inject_hosts';
+    if(Array.isArray(d.modes)&&d.modes.length)modes=d.modes;
+    draw();
+  }catch(e){
+    if(live()){summary.textContent='Не удалось загрузить режим конфигуратора.';say(e.message,true);draw();}
+  }
+}
