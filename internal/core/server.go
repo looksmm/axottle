@@ -24,6 +24,7 @@ import (
 	"github.com/looksmm/axottle/internal/authhttp"
 	"github.com/looksmm/axottle/internal/enginebridge"
 	"github.com/looksmm/axottle/internal/flowtools"
+	"github.com/looksmm/axottle/internal/nativeengine"
 	"github.com/looksmm/axottle/internal/nodediag"
 	"github.com/looksmm/axottle/internal/pointjson"
 	"github.com/looksmm/axottle/internal/version"
@@ -59,8 +60,11 @@ type Server struct {
 	localReality    flowtools.LocalReality
 	listenerWorkers nodediag.ListenerWorkers
 	agentPolicies   flowtools.AgentPolicies
-	pointJSON       *pointjson.Service
-	database        *sql.DB
+	pointJSON         *pointjson.Service
+	database          *sql.DB
+	agentPlane        *nativeengine.AgentPlane
+	apiPlane          *nativeengine.APIPlane
+	maintenanceCancel context.CancelFunc
 }
 
 func New(cfg Config) (*Server, error) {
@@ -94,11 +98,21 @@ func New(cfg Config) (*Server, error) {
 				client.Close()
 				return nil, err
 			}
-			s.database.SetMaxOpenConns(4)
-			s.database.SetMaxIdleConns(1)
+			s.database.SetMaxOpenConns(12)
+			s.database.SetMaxIdleConns(3)
 			s.database.SetConnMaxIdleTime(2 * time.Minute)
 			s.localReality.Database = s.database
 			s.pointJSON = pointjson.New(s.database)
+			s.agentPlane = nativeengine.NewAgentPlane(s.database, func(ctx context.Context, taskID, kind, status string) {
+				if status == "succeeded" && kind == "cert.issue" {
+					flowtools.SyncCertStatusForTask(ctx, s.database, taskID)
+				}
+			})
+			mCtx, mCancel := context.WithCancel(context.Background())
+			s.maintenanceCancel = mCancel
+			s.agentPlane.StartMaintenance(mCtx)
+			s.apiPlane = nativeengine.NewAPIPlane(s.database, s.agentPlane)
+			s.localReality.PostTask = s.postJSON
 			client.ApplyReceipt = applyreceipt.Store(s.database)
 			client.ApplyFailure = applyreceipt.FailureStore(s.database)
 			client.ActiveVersion = applyreceipt.ActiveVersionStore(s.database)
@@ -113,6 +127,9 @@ func New(cfg Config) (*Server, error) {
 }
 
 func (s *Server) Close() {
+	if s.maintenanceCancel != nil {
+		s.maintenanceCancel()
+	}
 	s.pointJSON.Close()
 	if s.database != nil {
 		s.database.Close()
@@ -120,6 +137,30 @@ func (s *Server) Close() {
 	if s.engine != nil {
 		s.engine.Close()
 	}
+}
+
+func (s *Server) readJSON(r *http.Request, path string, out any) int {
+	if s.apiPlane != nil {
+		if code, ok := s.apiPlane.TryReadJSON(r, path, out); ok {
+			return code
+		}
+	}
+	if s.engine != nil {
+		return s.engine.ReadJSON(r, path, out)
+	}
+	return http.StatusServiceUnavailable
+}
+
+func (s *Server) postJSON(r *http.Request, path string, body, out any) int {
+	if s.apiPlane != nil {
+		if code, ok := s.apiPlane.TryPostJSON(r, path, body, out); ok {
+			return code
+		}
+	}
+	if s.engine != nil {
+		return s.engine.PostJSON(r, path, body, out)
+	}
+	return http.StatusServiceUnavailable
 }
 
 // HasActiveApply reports whether any proxied Flow apply is currently in flight.
@@ -310,6 +351,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		flowtools.Script(w, r)
 		return
 	}
+	if s.agentPlane != nil && strings.HasPrefix(r.URL.Path, "/agent/v1/") {
+		if r.URL.Path == "/agent/v1/tasks/poll" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+		}
+		if s.agentPlane.Handle(w, request) {
+			return
+		}
+	}
+	if s.apiPlane != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		if strings.HasSuffix(r.URL.Path, "/tasks/sync") {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
+		}
+		if s.apiPlane.Handle(w, request) {
+			return
+		}
+	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/listener-worker/") {
 		s.listenerWorkers.Serve(w, request, s.listenerWorkerIdentity)
 		return
@@ -319,7 +376,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/local-reality/") {
-		s.localReality.Panel(w, request, s.engine.ReadJSON)
+		s.localReality.Panel(w, request, s.readJSON)
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/region/") {
@@ -327,47 +384,47 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/region/") {
-		s.regionChecks.Panel(w, request, s.engine.ReadJSON)
+		s.regionChecks.Panel(w, request, s.readJSON)
 		return
 	}
 	if s.engine != nil && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {
-		s.agentPolicies.Serve(w, request, s.engine.ReadJSON)
+		s.agentPolicies.Serve(w, request, s.readJSON)
 		return
 	}
-	if s.engine != nil && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.engine.ReadJSON) {
+	if s.engine != nil && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
 		return
 	}
 	if s.engine != nil && strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/") {
 		if r.URL.Path == "/api/v1/flow-tools/node-directory" {
-			flowtools.NodeDirectory(w, request, s.engine.ReadJSON, s.database)
+			flowtools.NodeDirectory(w, request, s.readJSON, s.database)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/apply-outcome/") {
-			flowtools.ApplyOutcome(w, request, s.engine.ReadJSON, s.engine.ApplyReceipt)
+			flowtools.ApplyOutcome(w, request, s.readJSON, s.engine.ApplyReceipt)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/xray-json/") {
-			flowtools.PointJSON(w, request, s.engine.ReadJSON, s.pointJSON)
+			flowtools.PointJSON(w, request, s.readJSON, s.pointJSON)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/configurator/") {
-			flowtools.FlowConfigurator(w, request, s.engine.ReadJSON, s.database)
+			flowtools.FlowConfigurator(w, request, s.readJSON, s.database)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/links/") {
-			flowtools.Link(w, request, s.engine.ReadJSON)
+			flowtools.Link(w, request, s.readJSON)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/transit-dns/") {
-			flowtools.TransitDNS(w, request, s.engine.ReadJSON)
+			flowtools.TransitDNS(w, request, s.readJSON)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/site-access/") {
-			flowtools.SiteAccess(w, request, s.engine.ReadJSON)
+			flowtools.SiteAccess(w, request, s.readJSON)
 			return
 		}
 		if r.URL.Path == "/api/v1/flow-tools/update" {
-			flowtools.Update(w, request, s.engine.ReadJSON)
+			flowtools.Update(w, request, s.readJSON)
 			return
 		}
 		http.NotFound(w, r)
@@ -384,11 +441,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-publication"); ok {
-			nodediag.PublishSite(w, request, node, s.engine.ReadJSON, s.engine.PostJSON)
+			nodediag.PublishSite(w, request, node, s.readJSON, s.postJSON)
 			return
 		}
 		if node, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node-diagnostics/nodes/"), "/site-check"); ok {
-			nodediag.CheckSite(w, request, node, s.engine.ReadJSON)
+			nodediag.CheckSite(w, request, node, s.readJSON)
 			return
 		}
 		if !nodediag.Prepare(w, request) {
@@ -477,15 +534,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(9 * time.Minute))
 		fallback := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			if req.Header.Get(flowtools.LocalProofHeader) != "" {
-				s.localReality.Apply(rw, req, s.engine.ReadJSON, s.proxy)
+				s.localReality.Apply(rw, req, s.readJSON, s.proxy)
 				return
 			}
-			if s.localReality.ApplyPreview(rw, req, s.engine.ReadJSON, s.proxy) {
+			if s.localReality.ApplyPreview(rw, req, s.readJSON, s.proxy) {
 				return
 			}
 			s.proxy.ServeHTTP(rw, req)
 		})
-		s.localReality.SharedTransitApply(w, request, s.engine.ReadJSON, fallback)
+		s.localReality.SharedTransitApply(w, request, s.readJSON, fallback)
 		return
 	}
 	if flowtools.CompileResource(request) != "" {
@@ -494,11 +551,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, k := range []string{"If-None-Match", "If-Modified-Since", "Range"} {
 			request.Header.Del(k)
 		}
-		if s.localReality.DirectCompile(w, request, s.engine.ReadJSON) {
+		if s.localReality.DirectCompile(w, request, s.readJSON) {
 			return
 		}
 		s.engine.ProjectedProxy(func(resp *http.Response) error {
-			return s.localReality.CompileResponse(request, resp, s.engine.ReadJSON)
+			return s.localReality.CompileResponse(request, resp, s.readJSON)
 		}).ServeHTTP(w, request)
 		return
 	}

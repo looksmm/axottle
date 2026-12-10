@@ -1,0 +1,156 @@
+package nativeengine
+
+import (
+	"database/sql"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAgentPlaneNotifyAndTaskDoneWakeup(t *testing.T) {
+	p := &AgentPlane{
+		authCache: make(map[[32]byte]AgentIdentity),
+		waiters:   make(map[string][]chan struct{}),
+		taskDone:  make(map[string][]chan struct{}),
+	}
+
+	ch, unsub := p.subscribeTarget("node-ru5")
+	defer unsub()
+	p.NotifyTarget("node-ru5")
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("NotifyTarget did not wake subscriber")
+	}
+
+	doneCh, unsubDone := p.SubscribeTaskDone("tk_12345")
+	defer unsubDone()
+	p.notifyTaskDone("tk_12345")
+	select {
+	case <-doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("notifyTaskDone did not wake subscriber")
+	}
+}
+
+func TestAgentPlaneRejectsUnauthorizedRequests(t *testing.T) {
+	// Use a dummy non-nil sql.DB pointer check only for routes that reject before DB access.
+	p := NewAgentPlane(&sql.DB{}, nil)
+
+	for _, tc := range []struct {
+		method, path, body string
+		wantCode           int
+	}{
+		{http.MethodPost, "/agent/v1/heartbeat", `{}`, http.StatusUnauthorized},
+		{http.MethodGet, "/agent/v1/tasks/poll?wait=0", ``, http.StatusUnauthorized},
+		{http.MethodPost, "/agent/v1/tasks/tk_abc/result", `{"status":"succeeded"}`, http.StatusUnauthorized},
+		{http.MethodPost, "/agent/v1/metrics", `{}`, http.StatusUnauthorized},
+		{http.MethodPost, "/agent/v1/services", `{}`, http.StatusUnauthorized},
+		{http.MethodPost, "/agent/v1/identity", `{}`, http.StatusUnauthorized},
+		{http.MethodPost, "/agent/v1/enroll", `{"enrollment_token":"bad"}`, http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		if !p.Handle(rec, req) {
+			t.Fatalf("%s %s was not handled by AgentPlane", tc.method, tc.path)
+		}
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s %s: got HTTP %d, want %d", tc.method, tc.path, rec.Code, tc.wantCode)
+		}
+	}
+
+	// Unrelated paths must return false so fallback handlers run.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+	rec := httptest.NewRecorder()
+	if p.Handle(rec, req) {
+		t.Fatal("AgentPlane should not handle /api/v1/nodes")
+	}
+}
+
+func TestOperatorPermissionsAndProjectAccess(t *testing.T) {
+	super := &Operator{ID: "adm_1", Role: "admin", IsBootstrapSuperuser: true}
+	if !super.Can("nodes.operate") || !super.CanAccessProject("project_any") {
+		t.Fatal("bootstrap superuser should have full access")
+	}
+
+	scoped := &Operator{
+		ID:          "adm_2",
+		Role:        "operator",
+		Permissions: []string{"nodes.view"},
+		ProjectIDs:  []string{"proj_a"},
+	}
+	if !scoped.Can("nodes.view") || scoped.Can("nodes.operate") {
+		t.Fatal("scoped operator permission check failed")
+	}
+	if !scoped.CanAccessProject("proj_a") || scoped.CanAccessProject("proj_b") {
+		t.Fatal("scoped operator project check failed")
+	}
+}
+
+func TestExtractOperatorTokenAndSameOriginCSRF(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "https://ui.hidenet.xyz/api/v1/nodes/n1/agent/tasks", nil)
+	r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "cookie_tok_123"})
+	tok, viaCookie := extractOperatorToken(r)
+	if tok != "cookie_tok_123" || !viaCookie {
+		t.Fatalf("expected cookie token, got tok=%q viaCookie=%v", tok, viaCookie)
+	}
+	if sameOriginWrite(r) {
+		t.Fatal("missing Origin/Referer must fail CSRF check")
+	}
+
+	r.Header.Set("Origin", "https://evil.example")
+	if sameOriginWrite(r) {
+		t.Fatal("cross-origin request must be blocked")
+	}
+
+	r.Header.Set("Origin", "https://ui.hidenet.xyz")
+	if !sameOriginWrite(r) {
+		t.Fatal("same-origin request should pass CSRF check")
+	}
+
+	r.Header.Set("Authorization", "Bearer bearer_tok_456")
+	tok, viaCookie = extractOperatorToken(r)
+	if tok != "bearer_tok_456" || viaCookie {
+		t.Fatalf("expected Bearer precedence over cookie, got tok=%q viaCookie=%v", tok, viaCookie)
+	}
+
+	r.Header.Set(nativeSessionHeader, "native_tok_789")
+	tok, viaCookie = extractOperatorToken(r)
+	if tok != "native_tok_789" || viaCookie {
+		t.Fatalf("expected X-Axottle-Session precedence, got tok=%q viaCookie=%v", tok, viaCookie)
+	}
+}
+
+func TestAPIPlaneHandlesTargetRoutesOnly(t *testing.T) {
+	a := NewAPIPlane(&sql.DB{}, nil)
+	for _, tc := range []struct {
+		method, path string
+		wantHandled  bool
+	}{
+		{http.MethodGet, "/api/v1/auth/me", true},
+		{http.MethodPost, "/api/v1/auth/logout", true},
+		{http.MethodGet, "/api/v1/projects", true},
+		{http.MethodGet, "/api/v1/projects/proj_1", true},
+		{http.MethodGet, "/api/v1/nodes/node1/agent", true},
+		{http.MethodGet, "/api/v1/nodes/node1/agent/tasks", true},
+		{http.MethodPost, "/api/v1/nodes/node1/agent/tasks", true},
+		{http.MethodPost, "/api/v1/nodes/node1/agent/tasks/sync", true},
+		{http.MethodGet, "/api/v1/nodes/node1/agent/tasks/tk_123", true},
+		{http.MethodGet, "/api/v1/nodes/node1/services", true},
+		{http.MethodGet, "/api/v1/nodes/node1/metrics", true},
+		{http.MethodGet, "/api/v1/nodes", false},
+		{http.MethodGet, "/api/v1/connection-units", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		got := a.Handle(rec, req)
+		if got != tc.wantHandled {
+			t.Fatalf("%s %s: handled=%v want=%v", tc.method, tc.path, got, tc.wantHandled)
+		}
+		if got && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without session: got HTTP %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+}
