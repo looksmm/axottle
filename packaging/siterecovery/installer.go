@@ -47,6 +47,14 @@ func Installer(res *http.Response) error {
 	if len(raw) > 512*1024 {
 		return fmt.Errorf("installer too large")
 	}
+	// Replace upstream closed Axottle agent binary URL with our open-source looksmm-agent
+	// release so even SSH-provisioned new nodes never download the closed upstream binary.
+	const upstreamAgentURL = "https://github.com/Axottle/axottle-agent-releases/releases/latest/download/axottle-agent-linux-${GOARCH}"
+	const forkAgentURL = "https://github.com/looksmm/axottle/releases/latest/download/looksmm-agent-linux-${GOARCH}"
+	if bytes.Contains(raw, []byte(upstreamAgentURL)) {
+		raw = bytes.ReplaceAll(raw, []byte(upstreamAgentURL), []byte(forkAgentURL))
+	}
+
 	// Insert before the final successful exit only. The native script also has
 	// early exits for binding Remnawave, failed ownership checks and piped stdin.
 	if bytes.HasPrefix(raw, []byte("#!/usr/bin/env bash\n# Axottle Agent installer.")) && strings.HasSuffix(strings.TrimSpace(string(raw)), "\nexit 0") {

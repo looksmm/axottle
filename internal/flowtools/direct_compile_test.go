@@ -1,0 +1,285 @@
+package flowtools
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
+	in := dcCompileInput{
+		Bundle: dcBundle{
+			ID:              "7d71cb19e2525212273b902f0638925a",
+			Name:            "TEST #3",
+			DisplayName:     "TEST #3",
+			Mode:            "balanced",
+			Status:          "draft",
+			ProjectID:       "project_1",
+			DraftVersionID:  "ver_draft_1",
+			InternalSquadID: "squad_1",
+			BalancerSettings: map[string]any{
+				"strategy": map[string]any{"type": "leastPing"},
+				"pingConfig": map[string]any{
+					"destination": "http://www.gstatic.com/generate_204",
+					"interval":    "1m",
+					"sampling":    3,
+					"timeout":     "3s",
+				},
+			},
+		},
+		GraphID: "graph_1",
+		Nodes: map[string]nodeMeta{
+			"node-ru5": {ID: "node-ru5", Name: "RU-5", IP: "45.144.179.78", Domain: "ru1.rubube.pro", IPv6: "2a04:bac0:2000:4a0::1"},
+			"node-ne1": {ID: "node-ne1", Name: "NE-1", IP: "1.2.3.4", Domain: "ne1.hidenet.xyz", IPv6: "2a05:541:176:3a::1"},
+			"node-ne2": {ID: "node-ne2", Name: "NE-2", IP: "1.2.3.5", Domain: "ne2.hidenet.xyz", IPv6: "2a05:541:176:801c::1"},
+			"node-ge4": {ID: "node-ge4", Name: "GE-4", IP: "1.2.3.6", Domain: "ge4.surverssss.pro", IPv6: "2a12:bec4:1460:468::2"},
+		},
+		Blocks: []dcBlock{
+			{ID: "gw-1", Type: "gateway_root", Data: map[string]any{"mode": "balanced"}},
+			{
+				ID:   "entry-1",
+				Type: "entry_node",
+				Data: map[string]any{
+					"transport":          "xhttp",
+					"security":           "reality",
+					"flow":               "",
+					"node_domain":        "ru1.rubube.pro",
+					"assigned_node_ids":  []any{"node-ru5"},
+					"advanced":           map[string]any{"port": 443},
+					"transport_settings": map[string]any{"mode": "packet-up", "path": "/"},
+					"reality": map[string]any{
+						"dest":        "ru1.rubube.pro:8443",
+						"serverNames": []any{"ru1.rubube.pro"},
+						"fingerprint": "firefox",
+						"shortIds":    []any{},
+					},
+				},
+			},
+			{
+				ID:   "pool-ai",
+				Type: "transit_node",
+				Data: map[string]any{"assignment_mode": "node_group", "node_group_id": "grp-ai"},
+			},
+			{
+				ID:   "pool-eu",
+				Type: "transit_node",
+				Data: map[string]any{"assignment_mode": "node_group", "node_group_id": "grp-eu"},
+			},
+			{ID: "inet-1", Type: "internet", Data: map[string]any{"domainStrategy": "ForceIPv4"}},
+		},
+		Edges: []dcEdge{
+			{ID: "e-gw", SourceBlockID: "gw-1", TargetBlockID: "entry-1", Priority: 100},
+			{
+				ID:            "e-eu",
+				SourceBlockID: "entry-1",
+				TargetBlockID: "pool-eu",
+				Priority:      100,
+				Condition:     map[string]any{"route_mode": "all", "priority": 100},
+			},
+			{
+				ID:            "e-ai",
+				SourceBlockID: "entry-1",
+				TargetBlockID: "pool-ai",
+				Priority:      200,
+				Condition: map[string]any{
+					"route_mode": "conditions",
+					"priority":   200,
+					"conditions": []any{
+						map[string]any{"type": "geosite", "values": []any{"google-gemini"}},
+						map[string]any{"type": "domain", "values": []any{"elevenlabs.io", "google.com"}},
+					},
+				},
+			},
+			{ID: "e-ai-out", SourceBlockID: "pool-ai", TargetBlockID: "inet-1", Priority: 100},
+			{ID: "e-eu-out", SourceBlockID: "pool-eu", TargetBlockID: "inet-1", Priority: 100},
+		},
+		Pools: map[string]dcPool{
+			"grp-ai": {
+				ID:   "grp-ai",
+				Name: "NEO",
+				Policy: map[string]any{
+					"strategy":     "leastLoad",
+					"failure_mode": "fail_closed",
+				},
+				Blocks: []dcBlock{
+					{
+						ID:   "ai-t1",
+						Type: "transit_node",
+						Data: map[string]any{
+							"assigned_node_ids": []any{"node-ne1"},
+							"transport":         "tcp",
+							"flow":              "xtls-rprx-vision",
+							"advanced":          map[string]any{"port": 2053, "listen": "::1", "sendThrough": "2a04:bac0:2000:4a0::1"},
+							"sockopt":           map[string]any{"v6only": true},
+							"reality": map[string]any{
+								"dest":        "ne1.hidenet.xyz:443",
+								"serverNames": []any{"ne1.hidenet.xyz"},
+								"shortIds":    []any{"2d6a74b813f8fc8e"},
+								"fingerprint": "firefox",
+							},
+						},
+					},
+					{
+						ID:   "ai-w1",
+						Type: "warp",
+						Data: map[string]any{
+							"backend":      "native_wireguard",
+							"interface":    "warp",
+							"with_psiphon": true,
+							"psiphon_host": "127.0.0.1",
+							"psiphon_port": 1080,
+						},
+					},
+				},
+				Edges: []dcEdge{
+					{ID: "pe-1", SourceBlockID: "ai-t1", TargetBlockID: "ai-w1"},
+				},
+				Members: map[string]dcPoolMember{
+					"node-ne1": {NodeID: "node-ne1", Enabled: true, Drained: false},
+				},
+			},
+			"grp-eu": {
+				ID:   "grp-eu",
+				Name: "EU",
+				Policy: map[string]any{
+					"strategy":     "leastPing",
+					"failure_mode": "fail_closed",
+				},
+				Blocks: []dcBlock{
+					{
+						ID:   "eu-t1",
+						Type: "transit_node",
+						Data: map[string]any{
+							"assigned_node_ids": []any{"node-ne1"},
+							"advanced":          map[string]any{"port": 2053, "listen": "2a05:541:176:3a::1", "sendThrough": "2a04:bac0:2000:4a0::1"},
+							"reality":           map[string]any{"dest": "[::1]:2053", "serverNames": []any{"ne1.hidenet.xyz"}, "fingerprint": "firefox"},
+						},
+					},
+					{
+						ID:   "eu-t2",
+						Type: "transit_node",
+						Data: map[string]any{
+							"assigned_node_ids": []any{"node-ne2"},
+							"advanced":          map[string]any{"port": 2053, "listen": "2a05:541:176:801c::1", "sendThrough": "2a04:bac0:2000:4a0::1"},
+							"reality":           map[string]any{"dest": "ne2.hidenet.xyz:443", "serverNames": []any{"ne2.hidenet.xyz"}, "fingerprint": "firefox"},
+						},
+					},
+					{
+						ID:   "eu-t3",
+						Type: "transit_node",
+						Data: map[string]any{
+							"assigned_node_ids": []any{"node-ge4"},
+							"advanced":          map[string]any{"port": 2053, "listen": "2a12:bec4:1460:468::2", "sendThrough": "2a04:bac0:2000:4a0::1"},
+							"reality":           map[string]any{"dest": "ge4.surverssss.pro:443", "serverNames": []any{"ge4.surverssss.pro"}, "fingerprint": "firefox"},
+						},
+					},
+				},
+				Members: map[string]dcPoolMember{
+					"node-ne1": {NodeID: "node-ne1", Enabled: true, Drained: false},
+					"node-ne2": {NodeID: "node-ne2", Enabled: true, Drained: false},
+					// GE-4 drained: should be excluded from compiled plan!
+					"node-ge4": {NodeID: "node-ge4", Enabled: true, Drained: true},
+				},
+			},
+		},
+	}
+
+	doc, supported, err := buildDirectCompilePlan(in)
+	if err != nil || !supported {
+		t.Fatalf("buildDirectCompilePlan failed: supported=%v err=%v", supported, err)
+	}
+	if stringVal(doc["status"]) != "compiled" {
+		t.Fatalf("expected status=compiled, got %v (issues=%v)", doc["status"], doc["issues"])
+	}
+
+	// Verify JSON round-trips cleanly into SharedTransitApply's compiledPlanDoc!
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var parsed compiledPlanDoc
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal into compiledPlanDoc failed: %v", err)
+	}
+	if len(parsed.Profiles) != 2 || parsed.Profiles[0].Role != "entry" || parsed.Profiles[1].Role != "transit" {
+		t.Fatalf("unexpected profiles: %d", len(parsed.Profiles))
+	}
+
+	entry := parsed.Profiles[0]
+	transit := parsed.Profiles[1]
+
+	// Check entry transport (xhttp + packet-up preserved) & burstObservatory sampling=3.
+	spec := extractEntryClientTransport(&entry)
+	if spec.Network != "xhttp" || spec.Fingerprint != "firefox" {
+		t.Fatalf("unexpected entry transport spec: %+v", spec)
+	}
+	obs, _ := entry.Body["burstObservatory"].(map[string]any)
+	pc, _ := obs["pingConfig"].(map[string]any)
+	if intVal(pc["sampling"]) != 3 || stringVal(pc["interval"]) != "1m" {
+		t.Fatalf("expected sampling=3 interval=1m in burstObservatory, got %+v", pc)
+	}
+
+	// Verify drained GE-4 was excluded (only NE-1 + NE-2 in transit profile = 2 nodes, 3 transit inbounds).
+	if len(transit.NodeIDs) != 2 {
+		t.Fatalf("expected 2 active transit nodes (GE-4 drained), got %v", transit.NodeIDs)
+	}
+
+	// Verify entry routing rule order: priority 200 AI conditions rule MUST come before priority 100 catch-all!
+	entryRouting, _ := entry.Body["routing"].(map[string]any)
+	entryRules := sliceAny(entryRouting["rules"])
+	if len(entryRules) != 2 {
+		t.Fatalf("expected 2 entry rules, got %d", len(entryRules))
+	}
+	firstRule, _ := entryRules[0].(map[string]any)
+	if !strings.HasPrefix(stringVal(firstRule["balancerTag"]), "pool-selector-pool-ai-") {
+		t.Fatalf("expected AI rule first, got %+v", firstRule)
+	}
+
+	// Verify 1-member AI pool leastLoad was safely downgraded to leastPing with no AXOTTLE_FAIL_CLOSED deadlock.
+	balancers := sliceAny(entryRouting["balancers"])
+	for _, b := range balancers {
+		bm, _ := b.(map[string]any)
+		if strings.HasPrefix(stringVal(bm["tag"]), "pool-selector-pool-ai-") {
+			st, _ := bm["strategy"].(map[string]any)
+			if stringVal(st["type"]) != "leastPing" {
+				t.Fatalf("expected 1-member leastLoad guard -> leastPing, got %+v", st)
+			}
+			if stringVal(bm["fallbackTag"]) != "" {
+				t.Fatalf("expected no fail_closed deadlock on 1-member balancer, got %+v", bm)
+			}
+		}
+	}
+
+	// Verify transit WARP+Psiphon strict-order _dispatch rules come FIRST: [0] udp_block, [1] psiphon, [2] cf.
+	transitRouting, _ := transit.Body["routing"].(map[string]any)
+	transitRules := sliceAny(transitRouting["rules"])
+	if len(transitRules) < 4 {
+		t.Fatalf("expected >=4 transit rules, got %d", len(transitRules))
+	}
+	r0, _ := transitRules[0].(map[string]any)
+	r1, _ := transitRules[1].(map[string]any)
+	r2, _ := transitRules[2].(map[string]any)
+	if !strings.HasSuffix(stringVal(r0["outboundTag"]), "_udp_block") || stringVal(r0["network"]) != "udp" {
+		t.Fatalf("rule[0] should be udp_block, got %+v", r0)
+	}
+	if !strings.HasSuffix(stringVal(r1["outboundTag"]), "_psiphon") || stringVal(r1["network"]) != "tcp" {
+		t.Fatalf("rule[1] should be psiphon tcp, got %+v", r1)
+	}
+	if !strings.HasSuffix(stringVal(r2["outboundTag"]), "_cf") {
+		t.Fatalf("rule[2] should be cf default, got %+v", r2)
+	}
+}
+
+func TestDirectCompileFallsBackForUnsupportedBlocks(t *testing.T) {
+	in := dcCompileInput{
+		Bundle: dcBundle{ID: "b1", ProjectID: "p1", DraftVersionID: "v1"},
+		Blocks: []dcBlock{
+			{ID: "e1", Type: "entry_node"},
+			{ID: "h1", Type: "haproxy"},
+		},
+	}
+	_, supported, err := buildDirectCompilePlan(in)
+	if err != nil || supported {
+		t.Fatalf("expected unsupported fallback for haproxy block, got supported=%v err=%v", supported, err)
+	}
+}

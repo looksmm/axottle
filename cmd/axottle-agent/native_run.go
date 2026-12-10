@@ -181,6 +181,9 @@ func runEnrolledNative(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
+	if e = autoEnrollFromEnv(ctx, origin, *statePath, *policyPath); e != nil {
+		return e
+	}
 	s, p, e := parseNativeRegistration(*statePath, *policyPath)
 	if e != nil {
 		return e

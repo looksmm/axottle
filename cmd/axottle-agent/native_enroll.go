@@ -77,7 +77,7 @@ func enrollNative(ctx context.Context, args []string, invitation io.Reader) erro
 	}
 	defaults := nativeRunPolicy{NodeID: *node, ReportNodeHealth: true, nativePolicy: nativePolicy{
 		ManagedEgressNode: *node, ReceiptDir: *receipt, RestartServices: []string{"nginx.service", "docker:remnanode", "warp-svc.service", "axottle-psiphon.service"},
-		WarpControl: &warpControl{Backend: "auto", AllowInstall: true},
+		WarpControl: &warpControl{Backend: "auto", AllowInstall: true, AcceptTerms: true},
 	}}
 	if *siteFile != "" {
 		raw, e := privateNativeFile(*siteFile)
@@ -156,9 +156,58 @@ func requestNativeEnrollment(ctx context.Context, origin, node, token string) (n
 		return s, fmt.Errorf("panel rejected enrollment (HTTP %d); check the selected node and invitation", res.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 16385))
-	if err != nil || len(raw) > 16384 || json.Unmarshal(raw, &s) != nil || s.NodeID != node || s.Role != "node" || s.ConnectionID != "" || !nativeTaskID.MatchString(s.AgentID) || !validNativeToken(s.Token) {
+	if err != nil || len(raw) > 16384 || json.Unmarshal(raw, &s) != nil || (node != "" && s.NodeID != node) || !nativeTaskID.MatchString(s.NodeID) || s.Role != "node" || s.ConnectionID != "" || !nativeTaskID.MatchString(s.AgentID) || !validNativeToken(s.Token) {
 		return nativeEnrollment{}, errors.New("panel did not confirm the requested node identity")
 	}
 	s.SourcePanel = origin
 	return s, nil
+}
+
+// autoEnrollFromEnv supports first-boot enrollment when axottle-agent is started
+// via /install/axottle-agent.sh (which supplies AXE_URL, AXE_TOKEN, and AXE_ROLE=node
+// in /etc/axottle-agent/agent.env without a pre-existing state.json).
+func autoEnrollFromEnv(ctx context.Context, origin, statePath, policyPath string) error {
+	if _, err := os.Lstat(statePath); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	role := strings.TrimSpace(os.Getenv("AXE_ROLE"))
+	if role != "" && role != "node" {
+		return nil
+	}
+	token := strings.TrimSpace(os.Getenv("AXE_TOKEN"))
+	if !stableInvitation.MatchString(token) {
+		return nil
+	}
+	receipts := filepath.Join(filepath.Dir(statePath), "receipts")
+	for _, p := range []string{filepath.Dir(statePath), filepath.Dir(policyPath), receipts} {
+		if err := ensureSiteDir(p, 0700); err != nil {
+			return err
+		}
+	}
+	s, err := requestNativeEnrollment(ctx, origin, "", token)
+	if err != nil {
+		return err
+	}
+	if err := publishEnrollmentFile(statePath, s); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("save auto-enrolled state: %w", err)
+	}
+	if _, err := os.Lstat(policyPath); errors.Is(err, os.ErrNotExist) {
+		defaults := nativeRunPolicy{
+			NodeID:           s.NodeID,
+			AgentID:          s.AgentID,
+			ReportNodeHealth: true,
+			nativePolicy: nativePolicy{
+				ManagedEgressNode: s.NodeID,
+				ReceiptDir:        receipts,
+				RestartServices:   []string{"nginx.service", "docker:remnanode", "warp-svc.service", "axottle-psiphon.service"},
+				WarpControl:       &warpControl{Backend: "auto", AllowInstall: true, AcceptTerms: true},
+			},
+		}
+		if err := publishEnrollmentFile(policyPath, defaults); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("save auto-enrolled policy: %w", err)
+		}
+	}
+	return nil
 }

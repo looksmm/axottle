@@ -289,6 +289,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		nativeagent.Serve(w, r, flowtools.Build, version.CurrentCommit())
 		return
 	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/install/axottle-agent-linux-amd64" || r.URL.Path == "/install/axottle-agent-linux-arm64") {
+		arch := strings.TrimPrefix(r.URL.Path, "/install/axottle-agent-linux-")
+		target := "https://github.com/looksmm/axottle/releases/latest/download/looksmm-agent-linux-" + arch
+		if flowtools.Build != "" && flowtools.Build != "dev" {
+			target = "https://github.com/looksmm/axottle/releases/download/flow-" + flowtools.Build + "/looksmm-agent-linux-" + arch
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
 	if r.URL.Path == "/install/axottle-agent-schedule.sh" {
 		agentupdates.Serve(w, r)
 		return
@@ -484,6 +493,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		request.Header.Set("Accept-Encoding", "identity")
 		for _, k := range []string{"If-None-Match", "If-Modified-Since", "Range"} {
 			request.Header.Del(k)
+		}
+		if s.localReality.DirectCompile(w, request, s.engine.ReadJSON) {
+			return
 		}
 		s.engine.ProjectedProxy(func(resp *http.Response) error {
 			return s.localReality.CompileResponse(request, resp, s.engine.ReadJSON)

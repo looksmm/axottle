@@ -75,3 +75,63 @@ func TestNativeEnrollmentRejectsResponseForDifferentNode(t *testing.T) {
 		t.Fatal("accepted wrong node")
 	}
 }
+
+func TestAutoEnrollFromEnvCreatesStateAndPolicy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Token string `json:"enrollment_token"`
+		}
+		if r.Method != "POST" || r.URL.Path != "/agent/v1/enroll" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Token != "axe_"+strings.Repeat("z", 36) {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(nativeEnrollment{AgentID: "ag_auto", NodeID: "node-auto", Role: "node", Token: "axa_" + strings.Repeat("k", 40)})
+	}))
+	defer srv.Close()
+
+	root, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(root, "auto-enroll-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	t.Setenv("AXE_ROLE", "node")
+	t.Setenv("AXE_TOKEN", "axe_"+strings.Repeat("z", 36))
+
+	state := filepath.Join(dir, "state", "state.json")
+	policy := filepath.Join(dir, "policy", "source-policy.json")
+	if err := autoEnrollFromEnv(context.Background(), srv.URL, state, policy); err != nil {
+		t.Fatalf("autoEnrollFromEnv failed: %v", err)
+	}
+	st, p, err := parseNativeRegistration(state, policy)
+	if err != nil {
+		t.Fatalf("parseNativeRegistration failed: %v", err)
+	}
+	if st.NodeID != "node-auto" || st.AgentID != "ag_auto" || st.SourcePanel != srv.URL {
+		t.Fatalf("unexpected state: %+v", st)
+	}
+	if !p.nodeServices || !p.manageNodePackages || p.WarpControl == nil || !p.WarpControl.AllowInstall || !p.WarpControl.AcceptTerms {
+		t.Fatalf("unexpected policy defaults: %+v", p)
+	}
+}
+
+func TestProductionTasksCapabilitiesScannerAndAbuse(t *testing.T) {
+	p := nativePolicy{nodeServices: true, ManagedEgressNode: "node-1"}
+	for _, kind := range []string{"capabilities.provision", "scanner_guard.status", "abuse.log_excerpt"} {
+		res := executeProductionTask(context.Background(), productionTask{
+			ID:      "tsk_" + strings.ReplaceAll(kind, ".", "_"),
+			Kind:    kind,
+			Payload: json.RawMessage(`{"reason":"test"}`),
+		}, p)
+		if res.Status != "succeeded" {
+			t.Fatalf("kind %s failed: status=%s err=%s", kind, res.Status, res.Error)
+		}
+		if res.Result == nil {
+			t.Fatalf("kind %s returned nil result", kind)
+		}
+	}
+}
