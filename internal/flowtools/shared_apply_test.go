@@ -148,22 +148,31 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 	}
 }
 
-func TestMergeSharedEntryConfigChainsPort443ForkIdempotently(t *testing.T) {
+func TestMergeSharedEntryConfigUsesSingleInboundWithVlessRouteAndBurstObservatory(t *testing.T) {
 	existing := map[string]any{
 		"inbounds": []any{
 			map[string]any{
 				"tag":      "entry-flow1",
-				"listen":   "0.0.0.0",
+				"listen":   "45.144.179.78",
 				"port":     float64(443),
 				"protocol": "vless",
 				"streamSettings": map[string]any{
 					"network":  "xhttp",
 					"security": "reality",
 					"realitySettings": map[string]any{
-						"target":      "ru1.rubube.pro:8443",
+						"target":      "127.0.0.1:443",
+						"privateKey":  "LIVE-KEY-FLOW1",
+						"shortIds":    []any{"live1234"},
 						"serverNames": []any{"ru1.rubube.pro"},
 					},
 				},
+			},
+			// Legacy loopback duplicate that should be cleaned up automatically.
+			map[string]any{
+				"tag":      "entry-flow2",
+				"listen":   "127.0.0.1",
+				"port":     float64(443),
+				"protocol": "vless",
 			},
 		},
 		"outbounds": []any{
@@ -172,7 +181,7 @@ func TestMergeSharedEntryConfigChainsPort443ForkIdempotently(t *testing.T) {
 		},
 		"routing": map[string]any{
 			"rules": []any{
-				map[string]any{"inboundTag": []any{"entry-flow1"}, "outboundTag": "transit-f1"},
+				map[string]any{"type": "field", "inboundTag": []any{"entry-flow1"}, "vlessRoute": "61001", "network": "tcp,udp", "balancerTag": "bal-f1"},
 			},
 			"balancers": []any{
 				map[string]any{"tag": "bal-f1", "selector": []any{"transit-f1"}},
@@ -203,7 +212,7 @@ func TestMergeSharedEntryConfigChainsPort443ForkIdempotently(t *testing.T) {
 		},
 		"routing": map[string]any{
 			"rules": []any{
-				map[string]any{"inboundTag": []any{"entry-flow2"}, "outboundTag": "transit-f2"},
+				map[string]any{"type": "field", "inboundTag": []any{"entry-flow2"}, "network": "tcp,udp", "balancerTag": "bal-f2"},
 			},
 			"balancers": []any{
 				map[string]any{"tag": "bal-f2", "selector": []any{"transit-f2"}},
@@ -211,83 +220,61 @@ func TestMergeSharedEntryConfigChainsPort443ForkIdempotently(t *testing.T) {
 		},
 	}
 
-	merged, err := mergeSharedEntryConfig(existing, frag2, "45.144.179.78", "entry-flow2", 443)
+	merged, activeTag, err := mergeSharedEntryConfig(existing, frag2, "ru1.rubube.pro", "entry-flow2", 443, "61002")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if activeTag != "entry-flow1" {
+		t.Fatalf("expected shared activeTag=entry-flow1, got %s", activeTag)
 	}
 	inbs := merged["inbounds"].([]any)
-	if len(inbs) != 2 {
-		t.Fatalf("expected 2 inbounds, got %d", len(inbs))
+	if len(inbs) != 1 {
+		t.Fatalf("expected 1 clean shared 0.0.0.0:443 inbound (legacy loopback cleaned), got %d", len(inbs))
 	}
 	in1 := inbs[0].(map[string]any)
-	in2 := inbs[1].(map[string]any)
-	if in1["listen"] != "45.144.179.78" || realityTargetOf(in1) != "127.0.0.1:443" {
-		t.Fatalf("outer inbound not chained properly: listen=%v target=%v", in1["listen"], realityTargetOf(in1))
+	if in1["listen"] != "0.0.0.0" || realityTargetOf(in1) != "ru1.rubube.pro:8443" {
+		t.Fatalf("shared inbound not restored cleanly: listen=%v target=%v", in1["listen"], realityTargetOf(in1))
 	}
-	if in2["listen"] != "127.0.0.1" || realityTargetOf(in2) != "ru1.rubube.pro:8443" {
-		t.Fatalf("inner inbound not chained properly: listen=%v target=%v", in2["listen"], realityTargetOf(in2))
-	}
-	if len(merged["outbounds"].([]any)) != 3 {
-		t.Fatalf("expected deduplicated 3 outbounds, got %d", len(merged["outbounds"].([]any)))
+	rs1 := in1["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+	if rs1["privateKey"] != "LIVE-KEY-FLOW1" {
+		t.Fatalf("live privateKey was not preserved: %v", rs1["privateKey"])
 	}
 
-	// Re-applying flow2 must be idempotent and keep the exact 2 inbounds and targets.
-	again, err := mergeSharedEntryConfig(merged, frag2, "45.144.179.78", "entry-flow2", 443)
-	if err != nil {
-		t.Fatal(err)
+	// Verify burstObservatory monitors BOTH transit-f1 and transit-f2 with RU-5 pingConfig.
+	obs := merged["burstObservatory"].(map[string]any)
+	sels := sliceStrings(obs["subjectSelector"])
+	if len(sels) != 2 {
+		t.Fatalf("expected both transit-f1 and transit-f2 in burstObservatory, got %v", sels)
 	}
-	againInbs := again["inbounds"].([]any)
-	if len(againInbs) != 2 {
-		t.Fatalf("re-apply duplicated inbound: %d", len(againInbs))
-	}
-	if againInbs[0].(map[string]any)["listen"] != "45.144.179.78" || realityTargetOf(againInbs[0].(map[string]any)) != "127.0.0.1:443" {
-		t.Fatalf("re-apply altered outer inbound: %+v", againInbs[0])
-	}
-	if againInbs[1].(map[string]any)["listen"] != "127.0.0.1" || realityTargetOf(againInbs[1].(map[string]any)) != "ru1.rubube.pro:8443" {
-		t.Fatalf("re-apply broke inner target: listen=%v target=%v", againInbs[1].(map[string]any)["listen"], realityTargetOf(againInbs[1].(map[string]any)))
+	ping := obs["pingConfig"].(map[string]any)
+	if ping["interval"] != "30s" || ping["timeout"] != "5s" || intVal(ping["sampling"]) != 10 {
+		t.Fatalf("unexpected RU-5 burstObservatory pingConfig: %+v", ping)
 	}
 
-	// Adding a 3rd Flow on port 443 chains cleanly onto 127.0.0.2:443.
-	frag3 := cloneMap(frag2)
-	frag3["inbounds"].([]any)[0].(map[string]any)["tag"] = "entry-flow3"
-	merged3, err := mergeSharedEntryConfig(again, frag3, "45.144.179.78", "entry-flow3", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inbs3 := merged3["inbounds"].([]any)
-	if len(inbs3) != 3 {
-		t.Fatalf("expected 3 inbounds, got %d", len(inbs3))
-	}
-	if realityTargetOf(inbs3[1].(map[string]any)) != "127.0.0.2:443" || inbs3[2].(map[string]any)["listen"] != "127.0.0.2" || realityTargetOf(inbs3[2].(map[string]any)) != "ru1.rubube.pro:8443" {
-		t.Fatalf("3rd inbound chain mismatch: in2_target=%v in3_listen=%v in3_target=%v",
-			realityTargetOf(inbs3[1].(map[string]any)), inbs3[2].(map[string]any)["listen"], realityTargetOf(inbs3[2].(map[string]any)))
-	}
-
-	// Re-applying flow2 (middle of 3-hop chain) must preserve its hop to flow3.
-	midReapply, err := mergeSharedEntryConfig(merged3, frag2, "45.144.179.78", "entry-flow2", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var foundFlow2 map[string]any
-	for _, x := range midReapply["inbounds"].([]any) {
-		m := x.(map[string]any)
-		if m["tag"] == "entry-flow2" {
-			foundFlow2 = m
+	// Verify rules contain both vlessRoute=61001 and vlessRoute=61002 on entry-flow1.
+	rules := merged["routing"].(map[string]any)["rules"].([]any)
+	var seen61001, seen61002 bool
+	for _, r := range rules {
+		rm := r.(map[string]any)
+		if rm["vlessRoute"] == "61001" && rm["balancerTag"] == "bal-f1" {
+			seen61001 = true
+		}
+		if rm["vlessRoute"] == "61002" && rm["balancerTag"] == "bal-f2" {
+			seen61002 = true
 		}
 	}
-	if foundFlow2 == nil || foundFlow2["listen"] != "127.0.0.1" || realityTargetOf(foundFlow2) != "127.0.0.2:443" {
-		t.Fatalf("middle re-apply severed chain: %+v", foundFlow2)
+	if !seen61001 || !seen61002 {
+		t.Fatalf("expected both vlessRoute rules preserved: 61001=%v 61002=%v rules=%+v", seen61001, seen61002, rules)
 	}
 
-	// If nodePublicIP is empty, wildcard 0.0.0.0 cannot be pinned, so fallback uses ::1 with V6Only.
-	v6Merged, err := mergeSharedEntryConfig(existing, frag2, "", "entry-flow2", 443)
+	// Re-applying flow2 must be 100% idempotent.
+	again, _, err := mergeSharedEntryConfig(merged, frag2, "ru1.rubube.pro", "entry-flow2", 443, "61002")
 	if err != nil {
 		t.Fatal(err)
 	}
-	v6Inbs := v6Merged["inbounds"].([]any)
-	if v6Inbs[1].(map[string]any)["listen"] != "::1" || realityTargetOf(v6Inbs[0].(map[string]any)) != "[::1]:443" {
-		t.Fatalf("expected ::1 fallback when outer stays 0.0.0.0: in1_target=%v in2_listen=%v",
-			realityTargetOf(v6Inbs[0].(map[string]any)), v6Inbs[1].(map[string]any)["listen"])
+	if len(again["inbounds"].([]any)) != 1 || len(again["routing"].(map[string]any)["rules"].([]any)) != len(rules) {
+		t.Fatalf("re-apply was not idempotent: inbs=%d rules=%d (want %d)",
+			len(again["inbounds"].([]any)), len(again["routing"].(map[string]any)["rules"].([]any)), len(rules))
 	}
 }
 

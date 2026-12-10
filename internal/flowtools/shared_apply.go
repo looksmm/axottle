@@ -463,6 +463,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	}
 	var pushed []pushedEntry
 
+	// Compute deterministic vlessRouteId (61000..64999) for this Flow so unlimited Flows
+	// share ONE clean 0.0.0.0:<port> entry inbound per port on each entry node (exact RU-5 model).
+	routeID := flowVlessRouteID(flow)
+	routeIDStr := fmt.Sprintf("%d", routeID)
+
 	for _, entryNodeID := range entryProfile.NodeIDs {
 		nm, ok := nodesByID[entryNodeID]
 		if !ok || nm.RemnawaveNodeID == "" {
@@ -482,29 +487,26 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			entryPort = 443
 			rawInbound["port"] = 443
 		}
+		if entryPort == 443 {
+			fixSelfLoopTarget(rawInbound, nm.Domain)
+		}
 		ensureEntryInboundCredentials(rawInbound, prevEntryKeys[entryNodeID])
 
-		// Filter rules/balancers/outbounds for this entry inbound.
+		// Filter rules/balancers/outbounds for this entry inbound and stamp vlessRoute.
 		nodeRules := filterRulesForInbound(entryRules, tag)
 		nodeFragment := map[string]any{
-			"log":      map[string]any{"loglevel": "info"},
-			"inbounds": []any{rawInbound},
+			"log": map[string]any{"loglevel": "warning", "dnsLog": false},
+			"dns": map[string]any{
+				"servers":       []any{"1.1.1.1", "9.9.9.9"},
+				"queryStrategy": "UseIPv4",
+			},
+			"inbounds":  []any{rawInbound},
 			"outbounds": entryOutbounds,
 			"routing": map[string]any{
 				"domainStrategy": "IPIfNonMatch",
 				"rules":          nodeRules,
 				"balancers":      entryBalancers,
 			},
-		}
-		if len(entryObsSelectors) > 0 {
-			nodeFragment["burstObservatory"] = map[string]any{
-				"subjectSelector": entryObsSelectors,
-				"pingConfig": map[string]any{
-					"destination": "http://www.gstatic.com/generate_204",
-					"interval":    "1m",
-					"timeout":     "3s",
-				},
-			}
 		}
 
 		// Inspect current node binding in Remnawave.
@@ -514,6 +516,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		}
 
 		var profileUUID, profileName, inboundUUID string
+		activeTag := tag
 		reuseExistingEntry := false
 		var liveProf remnaConfigProfile
 		if rwNode.ConfigProfile.ActiveConfigProfileUUID != "" {
@@ -527,13 +530,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		if reuseExistingEntry {
 			profileUUID = liveProf.UUID
 			profileName = liveProf.Name
-			if entryPort == 443 {
-				fixSelfLoopTarget(rawInbound, nm.Domain)
-			}
-			merged, err := mergeSharedEntryConfig(liveProf.Config, nodeFragment, nm.IP, tag, entryPort)
+			merged, sharedTag, err := mergeSharedEntryConfig(liveProf.Config, nodeFragment, nm.Domain, tag, entryPort, routeIDStr)
 			if err != nil {
 				return true, fmt.Errorf("merge shared entry config on %s: %w", nm.Name, err)
 			}
+			activeTag = sharedTag
 			if err := validateNoPlaceholders(merged); err != nil {
 				return true, fmt.Errorf("конфиг для %s содержит незаполненный плейсхолдер: %w", nm.Name, err)
 			}
@@ -541,14 +542,15 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			if err != nil {
 				return true, fmt.Errorf("remnawave patch profile %s: %w", profileName, err)
 			}
-			inboundUUID = findInboundUUID(updatedProf.Inbounds, tag)
+			inboundUUID = findInboundUUID(updatedProf.Inbounds, activeTag)
 			if inboundUUID == "" {
 				if reread, rErr := rw.getConfigProfile(ctx, profileUUID); rErr == nil {
-					inboundUUID = findInboundUUID(reread.Inbounds, tag)
+					inboundUUID = findInboundUUID(reread.Inbounds, activeTag)
+					updatedProf = reread
 				}
 			}
 			if inboundUUID == "" {
-				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", tag)
+				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", activeTag)
 			}
 			// Keep all active inbounds from the merged profile on this node.
 			activeIDs := make([]string, 0, len(updatedProf.Inbounds)+1)
@@ -566,36 +568,40 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		} else {
 			// Fresh Axottle entry node profile: axottle-entry-<NODE_NAME>.
 			profileName = "axottle-entry-" + sanitizeProfileSuffix(nm.Name, entryNodeID)
-			if entryPort == 443 {
-				fixSelfLoopTarget(rawInbound, nm.Domain)
+			existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
+			var baseCfg map[string]any
+			if existingUUID != "" {
+				if existingProf, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil {
+					baseCfg = existingProf.Config
+				}
 			}
-			if err := validateNoPlaceholders(nodeFragment); err != nil {
+			merged, sharedTag, err := mergeSharedEntryConfig(baseCfg, nodeFragment, nm.Domain, tag, entryPort, routeIDStr)
+			if err != nil {
+				return true, fmt.Errorf("build entry config on %s: %w", nm.Name, err)
+			}
+			activeTag = sharedTag
+			if err := validateNoPlaceholders(merged); err != nil {
 				return true, fmt.Errorf("конфиг для %s содержит незаполненный плейсхолдер: %w", nm.Name, err)
 			}
-			existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
 			var profResp remnaConfigProfile
 			if existingUUID != "" {
-				if existingProf, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil && existingProf.Config != nil {
-					if merged, mErr := mergeSharedEntryConfig(existingProf.Config, nodeFragment, nm.IP, tag, entryPort); mErr == nil {
-						nodeFragment = merged
-					}
-				}
-				profResp, err = rw.patchConfigProfile(ctx, existingUUID, nodeFragment)
+				profResp, err = rw.patchConfigProfile(ctx, existingUUID, merged)
 			} else {
-				profResp, err = rw.createConfigProfile(ctx, profileName, nodeFragment)
+				profResp, err = rw.createConfigProfile(ctx, profileName, merged)
 			}
 			if err != nil {
 				return true, fmt.Errorf("remnawave save entry profile %s: %w", profileName, err)
 			}
 			profileUUID = profResp.UUID
-			inboundUUID = findInboundUUID(profResp.Inbounds, tag)
+			inboundUUID = findInboundUUID(profResp.Inbounds, activeTag)
 			if inboundUUID == "" {
 				if reread, rErr := rw.getConfigProfile(ctx, profileUUID); rErr == nil {
-					inboundUUID = findInboundUUID(reread.Inbounds, tag)
+					inboundUUID = findInboundUUID(reread.Inbounds, activeTag)
+					profResp = reread
 				}
 			}
 			if inboundUUID == "" {
-				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", tag)
+				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", activeTag)
 			}
 			activeIDs := make([]string, 0, len(profResp.Inbounds)+1)
 			for _, in := range profResp.Inbounds {
@@ -618,7 +624,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			}
 		}
 
-		// Create or update Remnawave Host for clients.
+		// Create or update Remnawave Host for clients with native vlessRouteId.
 		remark := strings.TrimSpace(bundle.DisplayName)
 		if remark == "" {
 			remark = bundle.Name
@@ -637,6 +643,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			ServerDescription: bundle.ServerDescription,
 			ProfileUUID:       profileUUID,
 			InboundUUID:       inboundUUID,
+			VlessRouteID:      routeID,
 			IncludeSquadID:    bundle.InternalSquadID,
 			AllSquadIDs:       allSquads,
 		})
@@ -659,16 +666,17 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			ProfileUUID:  profileUUID,
 			ProfileName:  profileName,
 			InboundUUID:  inboundUUID,
-			InboundTag:   tag,
+			InboundTag:   activeTag,
 			HostUUID:     hostUUID,
 			HostRemark:   remark,
 			HostAddress:  hostAddr,
 			HostPort:     entryPort,
 			FragmentJSON: fragBytes,
-			InboundTags:  []string{tag},
+			InboundTags:  []string{activeTag},
 			OutboundTags: outTags,
 		})
 	}
+	_ = entryObsSelectors
 
 	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied".
 	newVersionID, newVersionNum, err := commitSharedTransitApply(ctx, s.Database, commitParams{
@@ -960,26 +968,31 @@ func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID
 	return nil
 }
 
-// mergeSharedEntryConfig merges a new Flow's entry fragment into an existing
-// Remnawave entry Config Profile on the same physical node. When both Flows use
-// the same port (e.g. 443), it pins a wildcard outer listener to nodePublicIP
-// and chains the new inbound via a free loopback REALITY fork so both Flows
-// serve clients on external port 443 with zero conflict.
-func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any, nodePublicIP, newEntryTag string, newPort int) (map[string]any, error) {
-	merged := cloneMap(existingRaw)
+func flowVlessRouteID(flowID string) int {
+	h := sha256.Sum256([]byte("axottle-vless-route:" + flowID))
+	n := (int(h[0])<<8 | int(h[1])) % 4000
+	return 61000 + n
+}
+
+// mergeSharedEntryConfig builds or updates a RU-5-style combined entry profile
+// on a physical entry node. Multiple Flows sharing the same port (e.g. 443)
+// share ONE single clean 0.0.0.0:<port> inbound and are separated natively via
+// Remnawave/Xray vlessRoute (zero loopback chaining, zero key rotation), with
+// RU-5-style burstObservatory covering 100% of VLESS exit outbounds.
+func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any, nodeDomain, newEntryTag string, newPort int, vlessRoute string) (map[string]any, string, error) {
+	var merged map[string]any
+	if existingRaw != nil {
+		merged = cloneMap(existingRaw)
+	}
 	if merged == nil {
-		return nil, errors.New("empty existing entry profile")
+		merged = map[string]any{}
 	}
-	// Collect tags introduced by the new fragment so re-applying replaces cleanly.
-	newInTags := map[string]bool{}
-	newInbounds, _ := fragment["inbounds"].([]any)
-	for _, item := range newInbounds {
-		if m, ok := item.(map[string]any); ok {
-			if t, _ := m["tag"].(string); t != "" {
-				newInTags[t] = true
-			}
-		}
+	merged["log"] = map[string]any{"loglevel": "warning", "dnsLog": false}
+	merged["dns"] = map[string]any{
+		"servers":       []any{"1.1.1.1", "9.9.9.9"},
+		"queryStrategy": "UseIPv4",
 	}
+
 	newOutTags := map[string]bool{}
 	newOutbounds, _ := fragment["outbounds"].([]any)
 	for _, item := range newOutbounds {
@@ -989,9 +1002,9 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 			}
 		}
 	}
-	newBalTags := map[string]bool{}
 	fragRouting, _ := fragment["routing"].(map[string]any)
 	fragBalancers, _ := fragRouting["balancers"].([]any)
+	newBalTags := map[string]bool{}
 	for _, item := range fragBalancers {
 		if m, ok := item.(map[string]any); ok {
 			if t, _ := m["tag"].(string); t != "" {
@@ -1000,176 +1013,200 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		}
 	}
 
-	// Keep existing inbounds excluding any previous copy of our own inbound tag,
-	// remembering any previously deployed listener/target so re-applying a Flow
-	// preserves its position in an existing REALITY fork chain without severing it.
+	// 1. Inbounds: reuse ONE clean 0.0.0.0:<newPort> inbound (preserving its live
+	//    privateKey/shortIds!) and strip any legacy loopback-chained duplicates on newPort.
 	oldInbounds, _ := merged["inbounds"].([]any)
-	prevByTag := map[string]map[string]any{}
-	var keptInbounds []map[string]any
+	var finalInbounds []map[string]any
+	var sharedInbound map[string]any
+	removedLoopbackTags := map[string]bool{}
 	for _, item := range oldInbounds {
 		m := cloneMap(item)
 		if m == nil {
 			continue
 		}
-		t, _ := m["tag"].(string)
-		if newInTags[t] {
-			prevByTag[t] = m
-			continue
-		}
-		keptInbounds = append(keptInbounds, m)
-	}
-
-	// If any kept inbound occupies the same port, chain our new inbound onto the
-	// tail of that port's REALITY fork via a free loopback address.
-	var samePort []map[string]any
-	usedLoopbacks := map[string]bool{}
-	for _, m := range keptInbounds {
 		if intVal(m["port"]) == newPort {
-			samePort = append(samePort, m)
 			l := normalizeListen(stringVal(m["listen"]))
-			if ip, err := netip.ParseAddr(l); err == nil && ip.IsLoopback() {
-				usedLoopbacks[ip.String()] = true
+			ip, parseErr := netip.ParseAddr(l)
+			isLoop := parseErr == nil && ip.IsLoopback()
+			if sharedInbound == nil && !isLoop {
+				sharedInbound = m
+				// Restore clean 0.0.0.0 wildcard and non-loopback target if previously chained.
+				m["listen"] = "0.0.0.0"
+				if _, tgtLoop := parseLoopbackAddrPort(realityTargetOf(m)); tgtLoop && nodeDomain != "" {
+					setRealityTarget(m, nodeDomain+":8443")
+				}
+				finalInbounds = append(finalInbounds, m)
+			} else {
+				removedLoopbackTags[stringVal(m["tag"])] = true
 			}
-		}
-	}
-	for _, prev := range prevByTag {
-		if intVal(prev["port"]) == newPort {
-			l := normalizeListen(stringVal(prev["listen"]))
-			if ip, err := netip.ParseAddr(l); err == nil && ip.IsLoopback() {
-				usedLoopbacks[ip.String()] = true
-			}
-		}
-	}
-
-	var preparedNewInbounds []map[string]any
-	for _, item := range newInbounds {
-		m := cloneMap(item)
-		if m == nil {
 			continue
 		}
-		tag := stringVal(m["tag"])
-		if len(samePort) > 0 && intVal(m["port"]) == newPort {
-			if prev, existed := prevByTag[tag]; existed && intVal(prev["port"]) == newPort {
-				prevListen := stringVal(prev["listen"])
-				if prevListen != "" {
-					m["listen"] = prevListen
-					if normalizeListen(prevListen) == "::1" {
-						setV6Only(m, true)
-					}
+		finalInbounds = append(finalInbounds, m)
+	}
+
+	activeTag := newEntryTag
+	if sharedInbound != nil {
+		activeTag = stringVal(sharedInbound["tag"])
+	} else {
+		for _, item := range sliceAny(fragment["inbounds"]) {
+			if m := cloneMap(item); m != nil {
+				m["listen"] = "0.0.0.0"
+				if newPort == 443 && nodeDomain != "" {
+					fixSelfLoopTarget(m, nodeDomain)
 				}
-				if prevTarget := realityTargetOf(prev); prevTarget != "" {
-					setRealityTarget(m, prevTarget)
-				}
-				preparedNewInbounds = append(preparedNewInbounds, m)
-				continue
-			}
-			// Pin any wildcard 0.0.0.0 outer listener to the node's public IPv4 so
-			// loopback listeners on the same port do not collide in Linux.
-			hasWildcardV4 := false
-			for _, ex := range samePort {
-				l := normalizeListen(stringVal(ex["listen"]))
-				if l == "0.0.0.0" {
-					if nodePublicIP != "" {
-						if ip, err := netip.ParseAddr(nodePublicIP); err == nil && ip.Is4() {
-							ex["listen"] = ip.String()
-							continue
-						}
-					}
-					hasWildcardV4 = true
-				}
-			}
-			// Find the tail inbound on this port (the one whose reality.target is NOT loopback).
-			var tail map[string]any
-			var tailTarget string
-			for _, ex := range samePort {
-				tgt := realityTargetOf(ex)
-				if tgt == "" {
-					continue
-				}
-				if _, isLoop := parseLoopbackAddrPort(tgt); !isLoop {
-					tail = ex
-					tailTarget = tgt
-				}
-			}
-			freeIP := pickFreeLoopback(usedLoopbacks, hasWildcardV4)
-			usedLoopbacks[freeIP] = true
-			m["listen"] = freeIP
-			if freeIP == "::1" {
-				setV6Only(m, true)
-			}
-			if tail != nil && tailTarget != "" {
-				setRealityTarget(tail, net.JoinHostPort(freeIP, fmt.Sprintf("%d", newPort)))
-				setRealityTarget(m, tailTarget)
+				activeTag = stringVal(m["tag"])
+				finalInbounds = append(finalInbounds, m)
+				break
 			}
 		}
-		preparedNewInbounds = append(preparedNewInbounds, m)
 	}
+	inAny := make([]any, 0, len(finalInbounds))
+	for _, m := range finalInbounds {
+		inAny = append(inAny, m)
+	}
+	merged["inbounds"] = inAny
 
-	finalInbounds := make([]any, 0, len(keptInbounds)+len(preparedNewInbounds))
-	for _, m := range keptInbounds {
-		finalInbounds = append(finalInbounds, m)
-	}
-	for _, m := range preparedNewInbounds {
-		finalInbounds = append(finalInbounds, m)
-	}
-	merged["inbounds"] = finalInbounds
-
-	// Merge outbounds (keep existing, deduplicating shared tags like DIRECT/AXOTTLE_FAIL_CLOSED and replacing our own).
+	// 2. Outbounds: keep existing (excluding stale warp-* and replacing our own),
+	//    and guarantee BLOCK + DIRECT exist.
 	oldOutbounds, _ := merged["outbounds"].([]any)
 	seenOut := map[string]bool{}
 	var finalOutbounds []any
+	addOut := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		t := stringVal(m["tag"])
+		if t == "" || seenOut[t] || strings.HasPrefix(t, "warp-") {
+			return
+		}
+		seenOut[t] = true
+		finalOutbounds = append(finalOutbounds, m)
+	}
 	for _, item := range oldOutbounds {
 		m := cloneMap(item)
 		if m == nil {
 			continue
 		}
-		t, _ := m["tag"].(string)
-		if newOutTags[t] && t != "DIRECT" && t != "AXOTTLE_FAIL_CLOSED" {
+		t := stringVal(m["tag"])
+		if newOutTags[t] && t != "DIRECT" && t != "BLOCK" && t != "AXOTTLE_FAIL_CLOSED" {
 			continue
 		}
-		seenOut[t] = true
-		finalOutbounds = append(finalOutbounds, m)
+		addOut(m)
 	}
 	for _, item := range newOutbounds {
-		m := cloneMap(item)
-		if m == nil {
-			continue
-		}
-		t, _ := m["tag"].(string)
-		if seenOut[t] {
-			continue
-		}
-		seenOut[t] = true
-		finalOutbounds = append(finalOutbounds, m)
+		addOut(cloneMap(item))
+	}
+	if !seenOut["BLOCK"] {
+		addOut(map[string]any{"tag": "BLOCK", "protocol": "blackhole"})
+	}
+	if !seenOut["DIRECT"] {
+		addOut(map[string]any{"tag": "DIRECT", "protocol": "freedom"})
 	}
 	merged["outbounds"] = finalOutbounds
 
-	// Merge routing rules & balancers.
+	// 3. Routing rules:
+	//    - Standard RU-5 safety blocks (private, bittorrent, SMTP) at top.
+	//    - Each Flow's rules matched by inboundTag=[activeTag] + vlessRoute=<routeID>.
+	//    - One optional legacy fallback rule at bottom (no vlessRoute) for the primary
+	//      Flow owning activeTag so un-refreshed clients keep working seamlessly.
 	routing, _ := merged["routing"].(map[string]any)
 	if routing == nil {
 		routing = map[string]any{"domainStrategy": "IPIfNonMatch"}
 		merged["routing"] = routing
 	}
+	if stringVal(routing["domainStrategy"]) == "" {
+		routing["domainStrategy"] = "IPIfNonMatch"
+	}
+
 	oldRules, _ := routing["rules"].([]any)
-	var finalRules []any
+	var keptOtherRules []map[string]any
+	var legacyFallback map[string]any
 	for _, r := range oldRules {
 		rm := cloneMap(r)
 		if rm == nil {
 			continue
 		}
-		if ruleTargetsAnyInbound(rm, newInTags) {
+		// Drop stale warp dispatch rules and safety blocks (re-added cleanly at top).
+		inTags := sliceStrings(rm["inboundTag"])
+		if len(inTags) > 0 && strings.HasPrefix(inTags[0], "warp-") {
 			continue
 		}
-		finalRules = append(finalRules, rm)
-	}
-	fragRules, _ := fragRouting["rules"].([]any)
-	for _, r := range fragRules {
-		if rm := cloneMap(r); rm != nil {
-			finalRules = append(finalRules, rm)
+		if isSafetyBlockRule(rm) {
+			continue
 		}
+		// Drop previous rules of THIS Flow (by vlessRoute OR by balancerTag OR by newEntryTag).
+		if vlessRoute != "" && stringVal(rm["vlessRoute"]) == vlessRoute {
+			continue
+		}
+		if newBalTags[stringVal(rm["balancerTag"])] {
+			continue
+		}
+		if len(inTags) > 0 && slices.Contains(inTags, newEntryTag) && (activeTag != newEntryTag || stringVal(rm["vlessRoute"]) == "") {
+			continue
+		}
+		// Rewrite any removed loopback tag to activeTag.
+		for i, t := range inTags {
+			if removedLoopbackTags[t] {
+				inTags[i] = activeTag
+			}
+		}
+		if len(inTags) > 0 {
+			anyTags := make([]any, len(inTags))
+			for i, t := range inTags {
+				anyTags[i] = t
+			}
+			rm["inboundTag"] = anyTags
+		}
+		if stringVal(rm["vlessRoute"]) == "" && stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
+			legacyFallback = rm
+			continue
+		}
+		keptOtherRules = append(keptOtherRules, rm)
+	}
+
+	var newFlowRules []map[string]any
+	var ownDefaultBalancer string
+	for _, r := range sliceAny(fragRouting["rules"]) {
+		rm := cloneMap(r)
+		if rm == nil {
+			continue
+		}
+		rm["inboundTag"] = []any{activeTag}
+		if vlessRoute != "" {
+			rm["vlessRoute"] = vlessRoute
+		}
+		newFlowRules = append(newFlowRules, rm)
+		if stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
+			if bt := stringVal(rm["balancerTag"]); bt != "" {
+				ownDefaultBalancer = bt
+			}
+		}
+	}
+	if activeTag == newEntryTag && ownDefaultBalancer != "" {
+		legacyFallback = map[string]any{
+			"type":        "field",
+			"inboundTag":  []any{activeTag},
+			"network":     "tcp,udp",
+			"balancerTag": ownDefaultBalancer,
+		}
+	}
+
+	finalRules := make([]any, 0, 4+len(keptOtherRules)+len(newFlowRules)+1)
+	for _, sr := range ru5SafetyBlockRules() {
+		finalRules = append(finalRules, sr)
+	}
+	for _, r := range keptOtherRules {
+		finalRules = append(finalRules, r)
+	}
+	for _, r := range newFlowRules {
+		finalRules = append(finalRules, r)
+	}
+	if legacyFallback != nil {
+		finalRules = append(finalRules, legacyFallback)
 	}
 	routing["rules"] = finalRules
 
+	// 4. Balancers: replace ours cleanly, keep other Flows' balancers intact.
 	oldBalancers, _ := routing["balancers"].([]any)
 	var finalBalancers []any
 	for _, b := range oldBalancers {
@@ -1191,31 +1228,57 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		routing["balancers"] = finalBalancers
 	}
 
-	// Merge burstObservatory selectors.
-	if fragObs, ok := fragment["burstObservatory"].(map[string]any); ok {
-		obs, _ := merged["burstObservatory"].(map[string]any)
-		if obs == nil {
-			merged["burstObservatory"] = cloneMap(fragObs)
-		} else {
-			selSet := map[string]bool{}
-			var mergedSels []any
-			for _, s := range sliceAny(obs["subjectSelector"]) {
-				if str, ok := s.(string); ok && str != "" && !selSet[str] {
-					selSet[str] = true
-					mergedSels = append(mergedSels, str)
+	// 5. RU-5-style burstObservatory: ALWAYS monitor 100% of VLESS exit outbounds
+	//    so no leastPing / leastLoad balancer can ever be blind.
+	selSet := map[string]bool{}
+	var allVlessTags []any
+	for _, item := range finalOutbounds {
+		if m, ok := item.(map[string]any); ok {
+			if stringVal(m["protocol"]) == "vless" {
+				t := stringVal(m["tag"])
+				if t != "" && !selSet[t] {
+					selSet[t] = true
+					allVlessTags = append(allVlessTags, t)
 				}
 			}
-			for _, s := range sliceAny(fragObs["subjectSelector"]) {
-				if str, ok := s.(string); ok && str != "" && !selSet[str] {
-					selSet[str] = true
-					mergedSels = append(mergedSels, str)
-				}
-			}
-			obs["subjectSelector"] = mergedSels
 		}
 	}
-	_ = newEntryTag
-	return merged, nil
+	if len(allVlessTags) > 0 {
+		merged["burstObservatory"] = map[string]any{
+			"pingConfig": map[string]any{
+				"destination": "https://connectivitycheck.gstatic.com/generate_204",
+				"interval":    "30s",
+				"timeout":     "5s",
+				"sampling":    10,
+				"httpMethod":  "GET",
+			},
+			"subjectSelector": allVlessTags,
+		}
+	}
+
+	return merged, activeTag, nil
+}
+
+func ru5SafetyBlockRules() []map[string]any {
+	return []map[string]any{
+		{"type": "field", "ip": []any{"geoip:private"}, "outboundTag": "BLOCK"},
+		{"type": "field", "domain": []any{"geosite:private"}, "outboundTag": "BLOCK"},
+		{"type": "field", "protocol": []any{"bittorrent"}, "outboundTag": "BLOCK"},
+		{"type": "field", "port": "25,465,587,2525", "network": "tcp", "outboundTag": "BLOCK"},
+	}
+}
+
+func isSafetyBlockRule(r map[string]any) bool {
+	if stringVal(r["outboundTag"]) != "BLOCK" {
+		return false
+	}
+	if slices.Equal(sliceStrings(r["ip"]), []string{"geoip:private"}) ||
+		slices.Equal(sliceStrings(r["domain"]), []string{"geosite:private"}) ||
+		slices.Equal(sliceStrings(r["protocol"]), []string{"bittorrent"}) ||
+		stringVal(r["port"]) == "25,465,587,2525" {
+		return true
+	}
+	return false
 }
 
 func pickFreeLoopback(used map[string]bool, preferIPv6 bool) string {
@@ -2119,6 +2182,7 @@ type hostUpsertParams struct {
 	ServerDescription string
 	ProfileUUID       string
 	InboundUUID       string
+	VlessRouteID      int
 	IncludeSquadID    string
 	AllSquadIDs       []string
 }
@@ -2137,6 +2201,9 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 			"configProfileUuid":        p.ProfileUUID,
 			"configProfileInboundUuid": p.InboundUUID,
 		},
+	}
+	if p.VlessRouteID > 0 {
+		payload["vlessRouteId"] = p.VlessRouteID
 	}
 	if p.ServerDescription != "" {
 		payload["serverDescription"] = p.ServerDescription
@@ -2162,16 +2229,23 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 			return existingHostUUID, nil
 		}
 	}
-	// Check if a host already exists for this exact inboundUUID.
+	// Check if a host already exists for this exact inboundUUID + vlessRouteId (or remark).
 	var hosts []struct {
-		UUID    string `json:"uuid"`
-		Inbound struct {
+		UUID         string `json:"uuid"`
+		Remark       string `json:"remark"`
+		VlessRouteID *int   `json:"vlessRouteId"`
+		Inbound      struct {
 			InboundUUID string `json:"configProfileInboundUuid"`
 		} `json:"inbound"`
 	}
 	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err == nil {
 		for _, h := range hosts {
-			if h.Inbound.InboundUUID == p.InboundUUID {
+			if h.Inbound.InboundUUID != p.InboundUUID {
+				continue
+			}
+			sameRoute := p.VlessRouteID > 0 && h.VlessRouteID != nil && *h.VlessRouteID == p.VlessRouteID
+			sameRemark := h.Remark == p.Remark
+			if sameRoute || (p.VlessRouteID == 0 && h.VlessRouteID == nil) || sameRemark {
 				payload["uuid"] = h.UUID
 				var res struct {
 					UUID string `json:"uuid"`
