@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -58,9 +59,21 @@ func (f *responseField) UnmarshalJSON(data []byte) error {
 
 var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
+func isLoopbackOrigin(u *url.URL) bool {
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (a upstream) call(ctx context.Context, method, path string, payload, result any) error {
 	u, err := url.Parse(a.base)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || a.token == "" {
+	if err != nil || (u.Scheme != "https" && !isLoopbackOrigin(u)) || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || a.token == "" {
 		return fail(503, "Проверьте HTTPS-подключение Remnawave в проекте.")
 	}
 	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/api") + "/api" + path

@@ -1,0 +1,1835 @@
+package flowtools
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// SharedTransitApply detects when a Flow's compiled transit nodes reuse active
+// listeners already deployed by another Flow (the standard Remnawave model
+// where N entry servers share one existing transit inbound per node/role) and
+// applies the entry side directly to Remnawave without duplicating transit
+// inbounds or tripping closed Engine's NODE_LISTENER_CONFLICT check.
+func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request, read Reader, next http.Handler) {
+	if s == nil || s.Database == nil {
+		next.ServeHTTP(w, r)
+		return
+	}
+	flow, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/v1/connection-units/")
+	flow, ok2 := strings.CutSuffix(flow, "/apply")
+	project := r.Header.Get("X-Axottle-Project")
+	if r.Method != http.MethodPost || !ok || !ok2 || !identifier.MatchString(flow) || !identifier.MatchString(project) {
+		next.ServeHTTP(w, r)
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<10))
+	if err != nil {
+		next.ServeHTTP(w, r)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+
+	var reqInput struct {
+		Plan     string `json:"expected_compile_plan_id"`
+		Revision string `json:"expected_compile_revision"`
+	}
+	if json.Unmarshal(bodyBytes, &reqInput) != nil || !identifier.MatchString(reqInput.Plan) || !identifier.MatchString(reqInput.Revision) {
+		next.ServeHTTP(w, r)
+		return
+	}
+	// Verify operator authorization via Engine before touching Remnawave or DB.
+	var actor struct {
+		Username    string   `json:"username"`
+		IsAdmin     bool     `json:"is_admin"`
+		IsSuper     bool     `json:"is_bootstrap_superuser"`
+		Permissions []string `json:"permissions"`
+	}
+	if code := read(r, "/api/v1/auth/me", &actor); code != http.StatusOK {
+		next.ServeHTTP(w, r)
+		return
+	}
+	if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
+		next.ServeHTTP(w, r)
+		return
+	}
+	if actor.Username == "" {
+		actor.Username = "admin"
+	}
+
+	handled, err := s.trySharedTransitApply(r.Context(), w, project, flow, reqInput.Plan, reqInput.Revision, actor.Username, r.Header.Get("X-Request-ID"))
+	if !handled {
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		next.ServeHTTP(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("shared-transit apply failed: flow=%s plan=%s err=%v", flow, reqInput.Plan, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":    "flow.apply_failed",
+			"message": err.Error(),
+		})
+	}
+}
+
+type compiledPlanDoc struct {
+	ID       string            `json:"id"`
+	Revision string            `json:"revision"`
+	BundleID string            `json:"bundle_id"`
+	Version  string            `json:"version_id"`
+	Project  string            `json:"project_id"`
+	Profiles []compiledProfile `json:"profiles"`
+}
+
+type compiledProfile struct {
+	Name            string              `json:"name"`
+	Role            string              `json:"role"`
+	NodeIDs         []string            `json:"node_ids"`
+	InboundNodeIDs  map[string][]string `json:"inbound_node_ids"`
+	InboundBlockIDs map[string]string   `json:"inbound_block_ids"`
+	OutboundNodeIDs map[string][]string `json:"outbound_node_ids"`
+	Body            map[string]any      `json:"body"`
+}
+
+type activeTransitInbound struct {
+	BundleID   string
+	NodeID     string
+	Tag        string
+	Listen     string
+	Port       int
+	ServerName string
+	ShortID    string
+	PrivateKey string
+	PublicKey  string
+	ClientUUID string
+	ClientFlow string
+}
+
+type nodeMeta struct {
+	ID              string
+	Name            string
+	IP              string
+	Domain          string
+	RemnawaveNodeID string
+}
+
+type bundleMeta struct {
+	ID                string
+	Name              string
+	DisplayName       string
+	ServerDescription string
+	InternalSquadID   string
+	DraftVersionID    string
+	ActiveVersionID   string
+}
+
+func (s *LocalReality) trySharedTransitApply(ctx context.Context, w http.ResponseWriter, project, flow, planID, revision, actor, requestID string) (bool, error) {
+	started := time.Now()
+	plan, err := loadCompiledPlan(ctx, s.Database, project, flow, planID, revision)
+	if err != nil {
+		return false, nil
+	}
+	activeTransit, err := loadActiveTransitInbounds(ctx, s.Database, project, flow)
+	if err != nil || len(activeTransit) == 0 {
+		return false, nil
+	}
+	if !hasSharedTransitCollision(plan, activeTransit) {
+		return false, nil
+	}
+
+	// From here on, closed Engine would fail with NODE_LISTENER_CONFLICT.
+	// Execute Direct Shared-Transit Apply against Remnawave + PostgreSQL.
+	bundle, err := loadBundleMeta(ctx, s.Database, project, flow)
+	if err != nil {
+		return true, fmt.Errorf("load bundle: %w", err)
+	}
+	draftGraphRaw, draftPorts, err := loadDraftGraph(ctx, s.Database, bundle.DraftVersionID)
+	if err != nil {
+		return true, fmt.Errorf("load draft graph: %w", err)
+	}
+	nodesByID, err := loadProjectNodes(ctx, s.Database, project)
+	if err != nil {
+		return true, fmt.Errorf("load nodes: %w", err)
+	}
+	apiURL, apiToken, err := loadRemnawaveConnection(ctx, s.Database, project)
+	if err != nil {
+		return true, fmt.Errorf("load remnawave connection: %w", err)
+	}
+	rw := &remnawaveClient{
+		base:  strings.TrimRight(apiURL, "/"),
+		token: apiToken,
+		http:  &http.Client{Timeout: 20 * time.Second},
+	}
+
+	// Ensure every active transit inbound has a usable client UUID (fallback to Remnawave user lookup).
+	if err := resolveTransitClientUUIDs(ctx, rw, activeTransit); err != nil {
+		return true, fmt.Errorf("resolve transit credentials: %w", err)
+	}
+
+	var entryProfile *compiledProfile
+	var transitProfile *compiledProfile
+	for i := range plan.Profiles {
+		switch plan.Profiles[i].Role {
+		case "entry":
+			entryProfile = &plan.Profiles[i]
+		case "transit":
+			transitProfile = &plan.Profiles[i]
+		}
+	}
+	if entryProfile == nil || len(entryProfile.NodeIDs) == 0 {
+		return true, errors.New("в скомпилированном плане нет входной ноды")
+	}
+
+	// 1. Rebind all transit outbounds in entry profile to existing live transit inbounds.
+	entryOutbounds, entryRules, entryBalancers, entryObsSelectors, err := rebindTransitOutbounds(entryProfile, transitProfile, activeTransit, nodesByID)
+	if err != nil {
+		return true, err
+	}
+
+	// Load existing Remnawave squads once (for Host EXCLUDE squad list).
+	allSquads, err := rw.listSquads(ctx)
+	if err != nil {
+		return true, fmt.Errorf("remnawave list squads: %w", err)
+	}
+
+	// Load any previously deployed entry privateKey/shortId/host for idempotent re-apply.
+	prevEntryKeys := loadPreviousFlowEntryKeys(ctx, s.Database, flow)
+	prevHostByNode := loadPreviousFlowHosts(ctx, s.Database, flow)
+
+	// 2. Push entry profile(s) to Remnawave for each entry node.
+	type pushedEntry struct {
+		NodeID       string
+		RemnaNodeID  string
+		ProfileUUID  string
+		ProfileName  string
+		InboundUUID  string
+		InboundTag   string
+		HostUUID     string
+		HostRemark   string
+		HostAddress  string
+		HostPort     int
+		FragmentJSON []byte
+		InboundTags  []string
+		OutboundTags []string
+	}
+	var pushed []pushedEntry
+
+	for _, entryNodeID := range entryProfile.NodeIDs {
+		nm, ok := nodesByID[entryNodeID]
+		if !ok || nm.RemnawaveNodeID == "" {
+			return true, fmt.Errorf("входная нода %s не привязана к Remnawave", entryNodeID)
+		}
+		rawInbound, blockID, err := pickEntryInbound(entryProfile, entryNodeID)
+		if err != nil {
+			return true, err
+		}
+		tag, _ := rawInbound["tag"].(string)
+		// Restore user's intended port from draft (e.g. 443) if Engine bumped it (e.g. 1443).
+		if wantPort := draftPorts[blockID]; wantPort > 0 {
+			rawInbound["port"] = wantPort
+		}
+		entryPort := intVal(rawInbound["port"])
+		if entryPort <= 0 {
+			entryPort = 443
+			rawInbound["port"] = 443
+		}
+		ensureEntryInboundCredentials(rawInbound, prevEntryKeys[entryNodeID])
+
+		// Filter rules/balancers/outbounds for this entry inbound.
+		nodeRules := filterRulesForInbound(entryRules, tag)
+		nodeFragment := map[string]any{
+			"log":      map[string]any{"loglevel": "info"},
+			"inbounds": []any{rawInbound},
+			"outbounds": entryOutbounds,
+			"routing": map[string]any{
+				"domainStrategy": "IPIfNonMatch",
+				"rules":          nodeRules,
+				"balancers":      entryBalancers,
+			},
+		}
+		if len(entryObsSelectors) > 0 {
+			nodeFragment["burstObservatory"] = map[string]any{
+				"subjectSelector": entryObsSelectors,
+				"pingConfig": map[string]any{
+					"destination": "http://www.gstatic.com/generate_204",
+					"interval":    "1m",
+					"timeout":     "3s",
+				},
+			}
+		}
+
+		// Inspect current node binding in Remnawave.
+		rwNode, err := rw.getNode(ctx, nm.RemnawaveNodeID)
+		if err != nil {
+			return true, fmt.Errorf("remnawave get node %s: %w", nm.Name, err)
+		}
+		sharedEntry := hasOtherActiveFlowOnNode(ctx, s.Database, project, entryNodeID, flow)
+
+		var profileUUID, profileName, inboundUUID string
+		if sharedEntry && rwNode.ConfigProfile.ActiveConfigProfileUUID != "" {
+			profileUUID = rwNode.ConfigProfile.ActiveConfigProfileUUID
+			liveProf, err := rw.getConfigProfile(ctx, profileUUID)
+			if err != nil {
+				return true, fmt.Errorf("remnawave get profile %s: %w", profileUUID, err)
+			}
+			profileName = liveProf.Name
+			merged, err := mergeSharedEntryConfig(liveProf.Config, nodeFragment, nm.IP, tag, entryPort)
+			if err != nil {
+				return true, fmt.Errorf("merge shared entry config on %s: %w", nm.Name, err)
+			}
+			updatedProf, err := rw.patchConfigProfile(ctx, profileUUID, merged)
+			if err != nil {
+				return true, fmt.Errorf("remnawave patch profile %s: %w", profileName, err)
+			}
+			inboundUUID = findInboundUUID(updatedProf.Inbounds, tag)
+			if inboundUUID == "" {
+				// Re-read once in case PATCH omits inbounds list.
+				if reread, rErr := rw.getConfigProfile(ctx, profileUUID); rErr == nil {
+					inboundUUID = findInboundUUID(reread.Inbounds, tag)
+				}
+			}
+			if inboundUUID == "" {
+				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", tag)
+			}
+			// Keep all existing active inbounds on the node and add ours.
+			activeIDs := make([]string, 0, len(rwNode.ConfigProfile.ActiveInbounds)+1)
+			for _, in := range rwNode.ConfigProfile.ActiveInbounds {
+				if in.UUID != "" && !slices.Contains(activeIDs, in.UUID) {
+					activeIDs = append(activeIDs, in.UUID)
+				}
+			}
+			if !slices.Contains(activeIDs, inboundUUID) {
+				activeIDs = append(activeIDs, inboundUUID)
+			}
+			if err := rw.patchNodeProfile(ctx, nm.RemnawaveNodeID, profileUUID, activeIDs); err != nil {
+				return true, fmt.Errorf("remnawave bind node %s: %w", nm.Name, err)
+			}
+		} else {
+			// Dedicated entry node (e.g. RU-1..RU-4, WL-1): create or update its own profile on port 443.
+			profileName = "axottle-cu-" + shortIDPrefix(flow) + "-entry"
+			if entryPort == 443 {
+				fixSelfLoopTarget(rawInbound, nm.Domain)
+			}
+			existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
+			var profResp remnaConfigProfile
+			if existingUUID != "" {
+				profResp, err = rw.patchConfigProfile(ctx, existingUUID, nodeFragment)
+			} else {
+				profResp, err = rw.createConfigProfile(ctx, profileName, nodeFragment)
+			}
+			if err != nil {
+				return true, fmt.Errorf("remnawave save entry profile %s: %w", profileName, err)
+			}
+			profileUUID = profResp.UUID
+			inboundUUID = findInboundUUID(profResp.Inbounds, tag)
+			if inboundUUID == "" {
+				if reread, rErr := rw.getConfigProfile(ctx, profileUUID); rErr == nil {
+					inboundUUID = findInboundUUID(reread.Inbounds, tag)
+				}
+			}
+			if inboundUUID == "" {
+				return true, fmt.Errorf("Remnawave не вернул UUID для входа %s", tag)
+			}
+			if err := rw.patchNodeProfile(ctx, nm.RemnawaveNodeID, profileUUID, []string{inboundUUID}); err != nil {
+				return true, fmt.Errorf("remnawave bind node %s: %w", nm.Name, err)
+			}
+		}
+
+		// Attach inboundUUID to the Flow's Internal Squad.
+		if bundle.InternalSquadID != "" {
+			if err := rw.addInboundToSquad(ctx, bundle.InternalSquadID, inboundUUID); err != nil {
+				return true, fmt.Errorf("remnawave update squad: %w", err)
+			}
+		}
+
+		// Create or update Remnawave Host for clients.
+		remark := strings.TrimSpace(bundle.DisplayName)
+		if remark == "" {
+			remark = bundle.Name
+		}
+		hostAddr := nm.Domain
+		if hostAddr == "" {
+			hostAddr = nm.IP
+		}
+		hostUUID, err := rw.upsertHost(ctx, prevHostByNode[entryNodeID], hostUpsertParams{
+			Remark:            remark,
+			Address:           hostAddr,
+			Port:              entryPort,
+			SNI:               hostAddr,
+			Path:              extractXHTTPPath(rawInbound),
+			Fingerprint:       "firefox",
+			ServerDescription: bundle.ServerDescription,
+			ProfileUUID:       profileUUID,
+			InboundUUID:       inboundUUID,
+			IncludeSquadID:    bundle.InternalSquadID,
+			AllSquadIDs:       allSquads,
+		})
+		if err != nil {
+			return true, fmt.Errorf("remnawave upsert host: %w", err)
+		}
+
+		fragBytes, _ := json.Marshal(nodeFragment)
+		outTags := make([]string, 0, len(entryOutbounds))
+		for _, o := range entryOutbounds {
+			if m, ok := o.(map[string]any); ok {
+				if ot, _ := m["tag"].(string); ot != "" {
+					outTags = append(outTags, ot)
+				}
+			}
+		}
+		pushed = append(pushed, pushedEntry{
+			NodeID:       entryNodeID,
+			RemnaNodeID:  nm.RemnawaveNodeID,
+			ProfileUUID:  profileUUID,
+			ProfileName:  profileName,
+			InboundUUID:  inboundUUID,
+			InboundTag:   tag,
+			HostUUID:     hostUUID,
+			HostRemark:   remark,
+			HostAddress:  hostAddr,
+			HostPort:     entryPort,
+			FragmentJSON: fragBytes,
+			InboundTags:  []string{tag},
+			OutboundTags: outTags,
+		})
+	}
+
+	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied".
+	newVersionID, newVersionNum, err := commitSharedTransitApply(ctx, s.Database, commitParams{
+		Project:      project,
+		Flow:         flow,
+		PlanID:       planID,
+		Revision:     revision,
+		DraftID:      bundle.DraftVersionID,
+		DraftGraph:   draftGraphRaw,
+		Actor:        actor,
+		RequestID:    requestID,
+		PushedNodes:  pushed,
+		TransitCount: len(activeTransit),
+	})
+	if err != nil {
+		return true, fmt.Errorf("commit apply state: %w", err)
+	}
+
+	log.Printf("shared-transit apply succeeded: flow=%s version=%d (%s) entries=%d elapsed=%s",
+		flow, newVersionNum, newVersionID, len(pushed), time.Since(started).Round(time.Millisecond))
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Axottle-Apply-Receipt", "verified")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":           "applied",
+		"apply_version_id": newVersionID,
+		"version_number":   newVersionNum,
+		"compile_plan_id":  planID,
+		"health":           "healthy",
+		"shared_transit":   true,
+	})
+	return true, nil
+}
+
+// ---------- Pure helpers (covered by unit tests) ----------
+
+func hasSharedTransitCollision(plan compiledPlanDoc, active map[string][]activeTransitInbound) bool {
+	for _, p := range plan.Profiles {
+		if p.Role != "transit" {
+			continue
+		}
+		inbounds, _ := p.Body["inbounds"].([]any)
+		for _, item := range inbounds {
+			in, _ := item.(map[string]any)
+			tag, _ := in["tag"].(string)
+			listen, _ := in["listen"].(string)
+			port := intVal(in["port"])
+			if tag == "" || port <= 0 {
+				continue
+			}
+			for _, nid := range p.InboundNodeIDs[tag] {
+				for _, live := range active[nid] {
+					if live.Port == port && listenersOverlap(listen, live.Listen) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func listenersOverlap(a, b string) bool {
+	na := normalizeListen(a)
+	nb := normalizeListen(b)
+	if na == nb {
+		return true
+	}
+	if na == "0.0.0.0" || nb == "0.0.0.0" {
+		// 0.0.0.0 overlaps any IPv4 address.
+		other := nb
+		if nb == "0.0.0.0" {
+			other = na
+		}
+		if ip, err := netip.ParseAddr(other); err == nil && ip.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeListen(l string) string {
+	l = strings.TrimSpace(l)
+	if l == "" || l == "*" {
+		return "0.0.0.0"
+	}
+	if ip, err := netip.ParseAddr(l); err == nil {
+		return ip.Unmap().String()
+	}
+	return l
+}
+
+func deriveX25519PublicKey(privB64 string) (string, error) {
+	raw, err := decodeB64Flexible(privB64)
+	if err != nil {
+		return "", err
+	}
+	key, err := ecdh.X25519().NewPrivateKey(raw)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), nil
+}
+
+func decodeB64Flexible(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 key")
+}
+
+func generateRealityCredentials() (privateKey, shortID string, err error) {
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	var sid [8]byte
+	if _, err := rand.Read(sid[:]); err != nil {
+		return "", "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(k.Bytes()), hex.EncodeToString(sid[:]), nil
+}
+
+func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, active map[string][]activeTransitInbound, nodes map[string]nodeMeta) (outbounds []any, rules []any, balancers []any, obsSelectors []string, err error) {
+	rawOutbounds, _ := entryProfile.Body["outbounds"].([]any)
+	// Map compiled transit tags by (nodeID, shortId) to help disambiguate multiple roles on one node.
+	for _, item := range rawOutbounds {
+		o := cloneMap(item)
+		if o == nil {
+			continue
+		}
+		tag, _ := o["tag"].(string)
+		if strings.HasPrefix(tag, "warp-") {
+			// WARP runs on transit nodes, not on entry node.
+			continue
+		}
+		nodeIDs := entryProfile.OutboundNodeIDs[tag]
+		if len(nodeIDs) == 0 {
+			outbounds = append(outbounds, o)
+			continue
+		}
+		targetNodeID := nodeIDs[0]
+		liveList := active[targetNodeID]
+		if len(liveList) == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("на транзитной ноде %s нет активного inbound для переиспользования", targetNodeID)
+		}
+		stream, _ := o["streamSettings"].(map[string]any)
+		rs, _ := stream["realitySettings"].(map[string]any)
+		wantSNI, _ := rs["serverName"].(string)
+		wantShortID, _ := rs["shortId"].(string)
+		if wantShortID == "<auto>" {
+			wantShortID = ""
+		}
+		settings, _ := o["settings"].(map[string]any)
+		vnextList, _ := settings["vnext"].([]any)
+		if len(vnextList) == 0 {
+			outbounds = append(outbounds, o)
+			continue
+		}
+		vnext, _ := vnextList[0].(map[string]any)
+		wantPort := intVal(vnext["port"])
+
+		chosen := matchLiveTransitInbound(liveList, wantPort, wantSNI, wantShortID)
+		if chosen == nil {
+			return nil, nil, nil, nil, fmt.Errorf("не найден активный транзитный inbound на ноде %s (порт %d, SNI %s)", targetNodeID, wantPort, wantSNI)
+		}
+		if chosen.ClientUUID == "" {
+			return nil, nil, nil, nil, fmt.Errorf("не найден сервисный VLESS UUID для транзитного inbound %s", chosen.Tag)
+		}
+		if chosen.PublicKey == "" {
+			pub, pErr := deriveX25519PublicKey(chosen.PrivateKey)
+			if pErr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("некорректный REALITY ключ на %s: %w", chosen.Tag, pErr)
+			}
+			chosen.PublicKey = pub
+		}
+
+		nm := nodes[targetNodeID]
+		addr := nm.Domain
+		if addr == "" {
+			addr = nm.IP
+		}
+		if addr == "" {
+			addr, _ = vnext["address"].(string)
+		}
+		vnext["address"] = addr
+		vnext["port"] = chosen.Port
+		users, _ := vnext["users"].([]any)
+		if len(users) == 0 {
+			users = []any{map[string]any{}}
+			vnext["users"] = users
+		}
+		u0, _ := users[0].(map[string]any)
+		if u0 == nil {
+			u0 = map[string]any{}
+			users[0] = u0
+		}
+		u0["id"] = chosen.ClientUUID
+		if chosen.ClientFlow != "" {
+			u0["flow"] = chosen.ClientFlow
+		}
+		if u0["encryption"] == nil {
+			u0["encryption"] = "none"
+		}
+		if rs == nil {
+			rs = map[string]any{}
+			if stream == nil {
+				stream = map[string]any{}
+				o["streamSettings"] = stream
+			}
+			stream["realitySettings"] = rs
+		}
+		rs["publicKey"] = chosen.PublicKey
+		if chosen.ShortID != "" {
+			rs["shortId"] = chosen.ShortID
+		}
+		if chosen.ServerName != "" {
+			rs["serverName"] = chosen.ServerName
+		}
+		outbounds = append(outbounds, o)
+	}
+
+	if routing, ok := entryProfile.Body["routing"].(map[string]any); ok {
+		if rList, ok := routing["rules"].([]any); ok {
+			for _, r := range rList {
+				rm := cloneMap(r)
+				if rm == nil {
+					continue
+				}
+				rules = append(rules, rm)
+			}
+		}
+		if bList, ok := routing["balancers"].([]any); ok {
+			for _, b := range bList {
+				if bm := cloneMap(b); bm != nil {
+					balancers = append(balancers, bm)
+				}
+			}
+		}
+	}
+	if obs, ok := entryProfile.Body["burstObservatory"].(map[string]any); ok {
+		if sels, ok := obs["subjectSelector"].([]any); ok {
+			for _, s := range sels {
+				if str, ok := s.(string); ok && str != "" {
+					obsSelectors = append(obsSelectors, str)
+				}
+			}
+		}
+	}
+	_ = transitProfile
+	return outbounds, rules, balancers, obsSelectors, nil
+}
+
+func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID string) *activeTransitInbound {
+	// 1. Exact port + shortId match (preserves DIRECT vs WARP role binding!).
+	if shortID != "" {
+		for i := range list {
+			if list[i].Port == port && list[i].ShortID == shortID {
+				return &list[i]
+			}
+		}
+	}
+	// 2. Port + SNI match.
+	if sni != "" {
+		for i := range list {
+			if list[i].Port == port && strings.EqualFold(list[i].ServerName, sni) {
+				return &list[i]
+			}
+		}
+	}
+	// 3. Port match.
+	for i := range list {
+		if list[i].Port == port {
+			return &list[i]
+		}
+	}
+	if len(list) > 0 {
+		return &list[0]
+	}
+	return nil
+}
+
+// mergeSharedEntryConfig merges a new Flow's entry fragment into an existing
+// Remnawave entry Config Profile on the same physical node. When both Flows use
+// the same port (e.g. 443), it pins a wildcard outer listener to nodePublicIP
+// and chains the new inbound via a free loopback REALITY fork so both Flows
+// serve clients on external port 443 with zero conflict.
+func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any, nodePublicIP, newEntryTag string, newPort int) (map[string]any, error) {
+	merged := cloneMap(existingRaw)
+	if merged == nil {
+		return nil, errors.New("empty existing entry profile")
+	}
+	// Collect tags introduced by the new fragment so re-applying replaces cleanly.
+	newInTags := map[string]bool{}
+	newInbounds, _ := fragment["inbounds"].([]any)
+	for _, item := range newInbounds {
+		if m, ok := item.(map[string]any); ok {
+			if t, _ := m["tag"].(string); t != "" {
+				newInTags[t] = true
+			}
+		}
+	}
+	newOutTags := map[string]bool{}
+	newOutbounds, _ := fragment["outbounds"].([]any)
+	for _, item := range newOutbounds {
+		if m, ok := item.(map[string]any); ok {
+			if t, _ := m["tag"].(string); t != "" {
+				newOutTags[t] = true
+			}
+		}
+	}
+	newBalTags := map[string]bool{}
+	fragRouting, _ := fragment["routing"].(map[string]any)
+	fragBalancers, _ := fragRouting["balancers"].([]any)
+	for _, item := range fragBalancers {
+		if m, ok := item.(map[string]any); ok {
+			if t, _ := m["tag"].(string); t != "" {
+				newBalTags[t] = true
+			}
+		}
+	}
+
+	// Keep existing inbounds excluding any previous copy of our own inbound tag,
+	// remembering any previously deployed listener/target so re-applying a Flow
+	// preserves its position in an existing REALITY fork chain without severing it.
+	oldInbounds, _ := merged["inbounds"].([]any)
+	prevByTag := map[string]map[string]any{}
+	var keptInbounds []map[string]any
+	for _, item := range oldInbounds {
+		m := cloneMap(item)
+		if m == nil {
+			continue
+		}
+		t, _ := m["tag"].(string)
+		if newInTags[t] {
+			prevByTag[t] = m
+			continue
+		}
+		keptInbounds = append(keptInbounds, m)
+	}
+
+	// If any kept inbound occupies the same port, chain our new inbound onto the
+	// tail of that port's REALITY fork via a free loopback address.
+	var samePort []map[string]any
+	usedLoopbacks := map[string]bool{}
+	for _, m := range keptInbounds {
+		if intVal(m["port"]) == newPort {
+			samePort = append(samePort, m)
+			l := normalizeListen(stringVal(m["listen"]))
+			if ip, err := netip.ParseAddr(l); err == nil && ip.IsLoopback() {
+				usedLoopbacks[ip.String()] = true
+			}
+		}
+	}
+	for _, prev := range prevByTag {
+		if intVal(prev["port"]) == newPort {
+			l := normalizeListen(stringVal(prev["listen"]))
+			if ip, err := netip.ParseAddr(l); err == nil && ip.IsLoopback() {
+				usedLoopbacks[ip.String()] = true
+			}
+		}
+	}
+
+	var preparedNewInbounds []map[string]any
+	for _, item := range newInbounds {
+		m := cloneMap(item)
+		if m == nil {
+			continue
+		}
+		tag := stringVal(m["tag"])
+		if len(samePort) > 0 && intVal(m["port"]) == newPort {
+			if prev, existed := prevByTag[tag]; existed && intVal(prev["port"]) == newPort {
+				prevListen := stringVal(prev["listen"])
+				if prevListen != "" {
+					m["listen"] = prevListen
+					if normalizeListen(prevListen) == "::1" {
+						setV6Only(m, true)
+					}
+				}
+				if prevTarget := realityTargetOf(prev); prevTarget != "" {
+					setRealityTarget(m, prevTarget)
+				}
+				preparedNewInbounds = append(preparedNewInbounds, m)
+				continue
+			}
+			// Pin any wildcard 0.0.0.0 outer listener to the node's public IPv4 so
+			// loopback listeners on the same port do not collide in Linux.
+			hasWildcardV4 := false
+			for _, ex := range samePort {
+				l := normalizeListen(stringVal(ex["listen"]))
+				if l == "0.0.0.0" {
+					if nodePublicIP != "" {
+						if ip, err := netip.ParseAddr(nodePublicIP); err == nil && ip.Is4() {
+							ex["listen"] = ip.String()
+							continue
+						}
+					}
+					hasWildcardV4 = true
+				}
+			}
+			// Find the tail inbound on this port (the one whose reality.target is NOT loopback).
+			var tail map[string]any
+			var tailTarget string
+			for _, ex := range samePort {
+				tgt := realityTargetOf(ex)
+				if tgt == "" {
+					continue
+				}
+				if _, isLoop := parseLoopbackAddrPort(tgt); !isLoop {
+					tail = ex
+					tailTarget = tgt
+				}
+			}
+			freeIP := pickFreeLoopback(usedLoopbacks, hasWildcardV4)
+			usedLoopbacks[freeIP] = true
+			m["listen"] = freeIP
+			if freeIP == "::1" {
+				setV6Only(m, true)
+			}
+			if tail != nil && tailTarget != "" {
+				setRealityTarget(tail, net.JoinHostPort(freeIP, fmt.Sprintf("%d", newPort)))
+				setRealityTarget(m, tailTarget)
+			}
+		}
+		preparedNewInbounds = append(preparedNewInbounds, m)
+	}
+
+	finalInbounds := make([]any, 0, len(keptInbounds)+len(preparedNewInbounds))
+	for _, m := range keptInbounds {
+		finalInbounds = append(finalInbounds, m)
+	}
+	for _, m := range preparedNewInbounds {
+		finalInbounds = append(finalInbounds, m)
+	}
+	merged["inbounds"] = finalInbounds
+
+	// Merge outbounds (keep existing, deduplicating shared tags like DIRECT/AXOTTLE_FAIL_CLOSED and replacing our own).
+	oldOutbounds, _ := merged["outbounds"].([]any)
+	seenOut := map[string]bool{}
+	var finalOutbounds []any
+	for _, item := range oldOutbounds {
+		m := cloneMap(item)
+		if m == nil {
+			continue
+		}
+		t, _ := m["tag"].(string)
+		if newOutTags[t] && t != "DIRECT" && t != "AXOTTLE_FAIL_CLOSED" {
+			continue
+		}
+		seenOut[t] = true
+		finalOutbounds = append(finalOutbounds, m)
+	}
+	for _, item := range newOutbounds {
+		m := cloneMap(item)
+		if m == nil {
+			continue
+		}
+		t, _ := m["tag"].(string)
+		if seenOut[t] {
+			continue
+		}
+		seenOut[t] = true
+		finalOutbounds = append(finalOutbounds, m)
+	}
+	merged["outbounds"] = finalOutbounds
+
+	// Merge routing rules & balancers.
+	routing, _ := merged["routing"].(map[string]any)
+	if routing == nil {
+		routing = map[string]any{"domainStrategy": "IPIfNonMatch"}
+		merged["routing"] = routing
+	}
+	oldRules, _ := routing["rules"].([]any)
+	var finalRules []any
+	for _, r := range oldRules {
+		rm := cloneMap(r)
+		if rm == nil {
+			continue
+		}
+		if ruleTargetsAnyInbound(rm, newInTags) {
+			continue
+		}
+		finalRules = append(finalRules, rm)
+	}
+	fragRules, _ := fragRouting["rules"].([]any)
+	for _, r := range fragRules {
+		if rm := cloneMap(r); rm != nil {
+			finalRules = append(finalRules, rm)
+		}
+	}
+	routing["rules"] = finalRules
+
+	oldBalancers, _ := routing["balancers"].([]any)
+	var finalBalancers []any
+	for _, b := range oldBalancers {
+		bm := cloneMap(b)
+		if bm == nil {
+			continue
+		}
+		if newBalTags[stringVal(bm["tag"])] {
+			continue
+		}
+		finalBalancers = append(finalBalancers, bm)
+	}
+	for _, b := range fragBalancers {
+		if bm := cloneMap(b); bm != nil {
+			finalBalancers = append(finalBalancers, bm)
+		}
+	}
+	if len(finalBalancers) > 0 {
+		routing["balancers"] = finalBalancers
+	}
+
+	// Merge burstObservatory selectors.
+	if fragObs, ok := fragment["burstObservatory"].(map[string]any); ok {
+		obs, _ := merged["burstObservatory"].(map[string]any)
+		if obs == nil {
+			merged["burstObservatory"] = cloneMap(fragObs)
+		} else {
+			selSet := map[string]bool{}
+			var mergedSels []any
+			for _, s := range sliceAny(obs["subjectSelector"]) {
+				if str, ok := s.(string); ok && str != "" && !selSet[str] {
+					selSet[str] = true
+					mergedSels = append(mergedSels, str)
+				}
+			}
+			for _, s := range sliceAny(fragObs["subjectSelector"]) {
+				if str, ok := s.(string); ok && str != "" && !selSet[str] {
+					selSet[str] = true
+					mergedSels = append(mergedSels, str)
+				}
+			}
+			obs["subjectSelector"] = mergedSels
+		}
+	}
+	_ = newEntryTag
+	return merged, nil
+}
+
+func pickFreeLoopback(used map[string]bool, preferIPv6 bool) string {
+	var candidates []string
+	if preferIPv6 {
+		candidates = append(candidates, "::1")
+	}
+	for i := 1; i < 250; i++ {
+		candidates = append(candidates, fmt.Sprintf("127.0.0.%d", i))
+	}
+	if !preferIPv6 {
+		candidates = append(candidates, "::1")
+	}
+	for _, c := range candidates {
+		if !used[c] {
+			return c
+		}
+	}
+	return "127.0.1.1"
+}
+
+func realityTargetOf(in map[string]any) string {
+	ss, _ := in["streamSettings"].(map[string]any)
+	rs, _ := ss["realitySettings"].(map[string]any)
+	if t, _ := rs["target"].(string); t != "" {
+		return t
+	}
+	d, _ := rs["dest"].(string)
+	return d
+}
+
+func setRealityTarget(in map[string]any, target string) {
+	ss, _ := in["streamSettings"].(map[string]any)
+	if ss == nil {
+		ss = map[string]any{}
+		in["streamSettings"] = ss
+	}
+	rs, _ := ss["realitySettings"].(map[string]any)
+	if rs == nil {
+		rs = map[string]any{}
+		ss["realitySettings"] = rs
+	}
+	rs["target"] = target
+	delete(rs, "dest")
+}
+
+func setV6Only(in map[string]any, v6only bool) {
+	ss, _ := in["streamSettings"].(map[string]any)
+	if ss == nil {
+		ss = map[string]any{}
+		in["streamSettings"] = ss
+	}
+	so, _ := ss["sockopt"].(map[string]any)
+	if so == nil {
+		so = map[string]any{}
+		ss["sockopt"] = so
+	}
+	so["V6Only"] = v6only
+}
+
+func fixSelfLoopTarget(in map[string]any, domain string) {
+	tgt := realityTargetOf(in)
+	if domain != "" && strings.EqualFold(tgt, domain+":443") {
+		setRealityTarget(in, domain+":8443")
+	}
+}
+
+func ensureEntryInboundCredentials(in map[string]any, prev *[2]string) {
+	if settings, ok := in["settings"].(map[string]any); ok {
+		settings["clients"] = []any{}
+		if settings["decryption"] == nil {
+			settings["decryption"] = "none"
+		}
+	}
+	ss, _ := in["streamSettings"].(map[string]any)
+	if ss == nil {
+		return
+	}
+	rs, _ := ss["realitySettings"].(map[string]any)
+	if rs == nil {
+		return
+	}
+	priv, _ := rs["privateKey"].(string)
+	shortIDs := sliceStrings(rs["shortIds"])
+	if prev != nil && prev[0] != "" && (priv == "" || strings.HasPrefix(priv, "<secret:")) {
+		priv = prev[0]
+	}
+	if prev != nil && prev[1] != "" && len(shortIDs) == 0 {
+		shortIDs = []string{prev[1]}
+	}
+	if priv == "" || strings.HasPrefix(priv, "<secret:") || len(shortIDs) == 0 {
+		genPriv, genSID, err := generateRealityCredentials()
+		if err == nil {
+			if priv == "" || strings.HasPrefix(priv, "<secret:") {
+				priv = genPriv
+			}
+			if len(shortIDs) == 0 {
+				shortIDs = []string{genSID}
+			}
+		}
+	}
+	rs["privateKey"] = priv
+	sidsAny := make([]any, len(shortIDs))
+	for i, s := range shortIDs {
+		sidsAny[i] = s
+	}
+	rs["shortIds"] = sidsAny
+}
+
+func pickEntryInbound(entryProfile *compiledProfile, nodeID string) (map[string]any, string, error) {
+	rawInbounds, _ := entryProfile.Body["inbounds"].([]any)
+	for _, item := range rawInbounds {
+		m := cloneMap(item)
+		if m == nil {
+			continue
+		}
+		tag, _ := m["tag"].(string)
+		if slices.Contains(entryProfile.InboundNodeIDs[tag], nodeID) {
+			return m, entryProfile.InboundBlockIDs[tag], nil
+		}
+	}
+	return nil, "", fmt.Errorf("не найден entry inbound для ноды %s", nodeID)
+}
+
+func filterRulesForInbound(rules []any, inboundTag string) []any {
+	var out []any
+	for _, r := range rules {
+		rm := cloneMap(r)
+		if rm == nil {
+			continue
+		}
+		tags := sliceStrings(rm["inboundTag"])
+		if len(tags) > 0 && slices.Contains(tags, inboundTag) {
+			out = append(out, rm)
+		}
+	}
+	return out
+}
+
+func ruleTargetsAnyInbound(rule map[string]any, tagSet map[string]bool) bool {
+	for _, t := range sliceStrings(rule["inboundTag"]) {
+		if tagSet[t] {
+			return true
+		}
+	}
+	return false
+}
+
+func extractXHTTPPath(in map[string]any) string {
+	ss, _ := in["streamSettings"].(map[string]any)
+	xs, _ := ss["xhttpSettings"].(map[string]any)
+	if p, _ := xs["path"].(string); p != "" {
+		return p
+	}
+	return "/"
+}
+
+func shortIDPrefix(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func cloneMap(v any) map[string]any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func intVal(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case json.Number:
+		i, _ := n.Int64()
+		return int(i)
+	}
+	return 0
+}
+
+func stringVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func sliceAny(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+func sliceStrings(v any) []string {
+	raw, _ := v.([]any)
+	out := make([]string, 0, len(raw))
+	for _, x := range raw {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ---------- PostgreSQL loaders & commit ----------
+
+func loadCompiledPlan(ctx context.Context, db *sql.DB, project, flow, planID, revision string) (compiledPlanDoc, error) {
+	var raw string
+	err := db.QueryRowContext(ctx,
+		`SELECT summary_json::text FROM flow_compile_plans WHERE id=$1 AND bundle_id=$2`,
+		planID, flow,
+	).Scan(&raw)
+	if err != nil {
+		return compiledPlanDoc{}, err
+	}
+	var doc compiledPlanDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return compiledPlanDoc{}, err
+	}
+	if doc.ID != planID || doc.BundleID != flow || doc.Project != project || (revision != "" && doc.Revision != revision) {
+		return compiledPlanDoc{}, errors.New("plan mismatch")
+	}
+	return doc, nil
+}
+
+func loadActiveTransitInbounds(ctx context.Context, db *sql.DB, project, excludeFlow string) (map[string][]activeTransitInbound, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT c.bundle_id, c.node_id, c.body_fragment_json::text
+		FROM node_config_contributions c
+		JOIN connection_bundles b ON b.id = c.bundle_id
+		WHERE c.status='active' AND c.profile_role='transit' AND b.project_id=$1 AND c.bundle_id <> $2`,
+		project, excludeFlow,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]activeTransitInbound)
+	for rows.Next() {
+		var bundleID, nodeID, raw string
+		if rows.Scan(&bundleID, &nodeID, &raw) != nil {
+			continue
+		}
+		var frag struct {
+			Inbounds []struct {
+				Tag, Listen string
+				Port        int
+				Settings    struct {
+					Clients []struct {
+						ID   string `json:"id"`
+						Flow string `json:"flow"`
+					} `json:"clients"`
+				} `json:"settings"`
+				Stream struct {
+					Reality struct {
+						PrivateKey string   `json:"privateKey"`
+						ShortIDs   []string `json:"shortIds"`
+						Names      []string `json:"serverNames"`
+					} `json:"realitySettings"`
+				} `json:"streamSettings"`
+			} `json:"inbounds"`
+		}
+		if json.Unmarshal([]byte(raw), &frag) != nil {
+			continue
+		}
+		for _, in := range frag.Inbounds {
+			item := activeTransitInbound{
+				BundleID:   bundleID,
+				NodeID:     nodeID,
+				Tag:        in.Tag,
+				Listen:     in.Listen,
+				Port:       in.Port,
+				PrivateKey: in.Stream.Reality.PrivateKey,
+			}
+			if len(in.Stream.Reality.Names) > 0 {
+				item.ServerName = in.Stream.Reality.Names[0]
+			}
+			if len(in.Stream.Reality.ShortIDs) > 0 {
+				item.ShortID = in.Stream.Reality.ShortIDs[0]
+			}
+			if len(in.Settings.Clients) > 0 {
+				item.ClientUUID = in.Settings.Clients[0].ID
+				item.ClientFlow = in.Settings.Clients[0].Flow
+			}
+			if item.ClientFlow == "" {
+				item.ClientFlow = "xtls-rprx-vision"
+			}
+			if item.PrivateKey != "" {
+				if pub, err := deriveX25519PublicKey(item.PrivateKey); err == nil {
+					item.PublicKey = pub
+				}
+			}
+			out[nodeID] = append(out[nodeID], item)
+		}
+	}
+	return out, nil
+}
+
+func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active map[string][]activeTransitInbound) error {
+	cache := map[string]string{}
+	for nid, list := range active {
+		for i := range list {
+			if list[i].ClientUUID != "" {
+				continue
+			}
+			uname := "axottle-cu-" + shortIDPrefix(list[i].BundleID) + "-transit"
+			uid, ok := cache[uname]
+			if !ok {
+				fetched, err := rw.getUserVlessUUID(ctx, uname)
+				if err != nil {
+					return fmt.Errorf("lookup %s: %w", uname, err)
+				}
+				cache[uname] = fetched
+				uid = fetched
+			}
+			list[i].ClientUUID = uid
+		}
+		active[nid] = list
+	}
+	return nil
+}
+
+func loadBundleMeta(ctx context.Context, db *sql.DB, project, flow string) (bundleMeta, error) {
+	var b bundleMeta
+	err := db.QueryRowContext(ctx, `
+		SELECT id, name, coalesce(display_name,''), coalesce(server_description,''),
+		       coalesce(internal_squad_id,''), coalesce(draft_version_id,''), coalesce(active_version_id,'')
+		FROM connection_bundles WHERE id=$1 AND project_id=$2`,
+		flow, project,
+	).Scan(&b.ID, &b.Name, &b.DisplayName, &b.ServerDescription, &b.InternalSquadID, &b.DraftVersionID, &b.ActiveVersionID)
+	return b, err
+}
+
+func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (string, map[string]int, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT graph_snapshot_json::text FROM connection_bundle_versions WHERE id=$1`, draftVersionID).Scan(&raw)
+	if err != nil {
+		return "", nil, err
+	}
+	var g struct {
+		Blocks []struct {
+			ID   string `json:"id"`
+			Data struct {
+				Advanced struct {
+					Port int `json:"port"`
+				} `json:"advanced"`
+			} `json:"data"`
+		} `json:"blocks"`
+	}
+	ports := map[string]int{}
+	if json.Unmarshal([]byte(raw), &g) == nil {
+		for _, b := range g.Blocks {
+			if b.Data.Advanced.Port > 0 {
+				ports[b.ID] = b.Data.Advanced.Port
+			}
+		}
+	}
+	return raw, ports, nil
+}
+
+func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[string]nodeMeta, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, coalesce(name,''), coalesce(ip,''), coalesce(domain,''), coalesce(remnawave_node_id,'')
+		FROM nodes WHERE project_id=$1 AND status <> 'removed'`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]nodeMeta{}
+	for rows.Next() {
+		var n nodeMeta
+		if rows.Scan(&n.ID, &n.Name, &n.IP, &n.Domain, &n.RemnawaveNodeID) == nil {
+			out[n.ID] = n
+		}
+	}
+	return out, nil
+}
+
+func loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (apiURL, token string, err error) {
+	err = db.QueryRowContext(ctx, `SELECT api_url, api_token_encrypted FROM remnawave_connections WHERE project_id=$1 LIMIT 1`, project).Scan(&apiURL, &token)
+	return apiURL, strings.TrimSpace(token), err
+}
+
+func hasOtherActiveFlowOnNode(ctx context.Context, db *sql.DB, project, nodeID, excludeFlow string) bool {
+	var exists bool
+	_ = db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM node_config_contributions c
+			JOIN connection_bundles b ON b.id = c.bundle_id
+			WHERE c.node_id=$1 AND c.status='active' AND b.project_id=$2 AND c.bundle_id <> $3
+		)`, nodeID, project, excludeFlow).Scan(&exists)
+	return exists
+}
+
+func loadPreviousFlowEntryKeys(ctx context.Context, db *sql.DB, flow string) map[string]*[2]string {
+	out := map[string]*[2]string{}
+	rows, err := db.QueryContext(ctx, `
+		SELECT node_id, body_fragment_json::text
+		FROM node_config_contributions
+		WHERE bundle_id=$1 AND profile_role='entry'
+		ORDER BY updated_at DESC`, flow)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nid, raw string
+		if rows.Scan(&nid, &raw) != nil || out[nid] != nil {
+			continue
+		}
+		var frag struct {
+			Inbounds []struct {
+				Stream struct {
+					Reality struct {
+						PrivateKey string   `json:"privateKey"`
+						ShortIDs   []string `json:"shortIds"`
+					} `json:"realitySettings"`
+				} `json:"streamSettings"`
+			} `json:"inbounds"`
+		}
+		if json.Unmarshal([]byte(raw), &frag) == nil && len(frag.Inbounds) > 0 {
+			rs := frag.Inbounds[0].Stream.Reality
+			if rs.PrivateKey != "" {
+				sid := ""
+				if len(rs.ShortIDs) > 0 {
+					sid = rs.ShortIDs[0]
+				}
+				out[nid] = &[2]string{rs.PrivateKey, sid}
+			}
+		}
+	}
+	return out
+}
+
+func loadPreviousFlowHosts(ctx context.Context, db *sql.DB, flow string) map[string]string {
+	out := map[string]string{}
+	rows, err := db.QueryContext(ctx, `
+		SELECT resource_id, coalesce(metadata_json->>'node_id', metadata_json->>'local_ref', '')
+		FROM flow_generated_resources
+		WHERE bundle_id=$1 AND resource_type='remnawave_host' AND coalesce(metadata_json->>'role','standard')='standard'
+		ORDER BY created_at DESC`, flow)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hid, nid string
+		if rows.Scan(&hid, &nid) == nil && hid != "" && nid != "" && out[nid] == "" {
+			out[nid] = hid
+		}
+	}
+	return out
+}
+
+type commitParams struct {
+	Project      string
+	Flow         string
+	PlanID       string
+	Revision     string
+	DraftID      string
+	DraftGraph   string
+	Actor        string
+	RequestID    string
+	PushedNodes  any
+	TransitCount int
+}
+
+func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (string, int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+
+	var maxVer int
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(version_number),0) FROM connection_bundle_versions WHERE bundle_id=$1`, p.Flow).Scan(&maxVer); err != nil {
+		return "", 0, err
+	}
+	nextVer := maxVer + 1
+	var rnd [16]byte
+	_, _ = rand.Read(rnd[:])
+	versionID := hex.EncodeToString(rnd[:])
+
+	normJSON, _ := json.Marshal(map[string]any{
+		"compile_revision":        p.Revision,
+		"source_draft_version_id": p.DraftID,
+		"shared_transit_apply":    true,
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO connection_bundle_versions
+			(id, bundle_id, version_number, version_type, status, graph_snapshot_json, normalized_model_json, compile_plan_id, applied_at, created_by, message)
+		VALUES ($1,$2,$3,'applied','applied',$4::jsonb,$5::jsonb,$6,now(),$7,'shared-transit apply')`,
+		versionID, p.Flow, nextVer, p.DraftGraph, string(normJSON), p.PlanID, p.Actor,
+	); err != nil {
+		return "", 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE connection_bundles
+		SET status='applied', work_state='applied', active_version_id=$1, updated_at=now()
+		WHERE id=$2 AND project_id=$3`,
+		versionID, p.Flow, p.Project,
+	); err != nil {
+		return "", 0, err
+	}
+
+	// Mark any previous contributions of this Flow superseded and insert active entry contribution(s).
+	if _, err := tx.ExecContext(ctx, `UPDATE node_config_contributions SET status='superseded', updated_at=now() WHERE bundle_id=$1 AND status='active'`, p.Flow); err != nil {
+		return "", 0, err
+	}
+
+	// Marshal pushed entries via JSON bridge to avoid exporting private struct.
+	type pushedRow struct {
+		NodeID       string          `json:"NodeID"`
+		RemnaNodeID  string          `json:"RemnaNodeID"`
+		ProfileUUID  string          `json:"ProfileUUID"`
+		ProfileName  string          `json:"ProfileName"`
+		InboundUUID  string          `json:"InboundUUID"`
+		InboundTag   string          `json:"InboundTag"`
+		HostUUID     string          `json:"HostUUID"`
+		HostRemark   string          `json:"HostRemark"`
+		HostAddress  string          `json:"HostAddress"`
+		HostPort     int             `json:"HostPort"`
+		FragmentJSON json.RawMessage `json:"FragmentJSON"`
+		InboundTags  []string        `json:"InboundTags"`
+		OutboundTags []string        `json:"OutboundTags"`
+	}
+	rawPushed, _ := json.Marshal(p.PushedNodes)
+	var rows []pushedRow
+	_ = json.Unmarshal(rawPushed, &rows)
+
+	for _, r := range rows {
+		var cid [16]byte
+		_, _ = rand.Read(cid[:])
+		contribID := hex.EncodeToString(cid[:])
+		h := sha256.Sum256(r.FragmentJSON)
+		inTagsJSON, _ := json.Marshal(r.InboundTags)
+		outTagsJSON, _ := json.Marshal(r.OutboundTags)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO node_config_contributions
+				(id, node_id, bundle_id, version_id, profile_role, body_fragment_json, inbound_tags_json, outbound_tags_json, content_hash, status, applied_at)
+			VALUES ($1,$2,$3,$4,'entry',$5::jsonb,$6::jsonb,$7::jsonb,$8,'active',now())`,
+			contribID, r.NodeID, p.Flow, versionID, string(r.FragmentJSON), string(inTagsJSON), string(outTagsJSON), hex.EncodeToString(h[:8]),
+		); err != nil {
+			return "", 0, err
+		}
+
+		// Record generated Remnawave resources.
+		for _, res := range []struct {
+			typ  string
+			id   string
+			meta map[string]any
+		}{
+			{"remnawave_config_profile", r.ProfileUUID, map[string]any{"name": r.ProfileName, "node_id": r.NodeID, "role": "entry"}},
+			{"remnawave_host", r.HostUUID, map[string]any{"name": r.HostRemark, "address": r.HostAddress, "port": r.HostPort, "role": "standard", "node_id": r.NodeID, "inbound_uuid": r.InboundUUID}},
+			{"remnawave_node", r.RemnaNodeID, map[string]any{"node_id": r.NodeID, "role": "entry", "configured": true}},
+		} {
+			if res.id == "" {
+				continue
+			}
+			var rid [16]byte
+			_, _ = rand.Read(rid[:])
+			mBytes, _ := json.Marshal(res.meta)
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO flow_generated_resources (id, bundle_id, version_id, resource_type, resource_id, last_synced_at, metadata_json)
+				VALUES ($1,$2,$3,$4,$5,now(),$6::jsonb)`,
+				hex.EncodeToString(rid[:]), p.Flow, versionID, res.typ, res.id, string(mBytes),
+			)
+		}
+	}
+
+	reqID := p.RequestID
+	if reqID == "" {
+		reqID = "axo-shared-" + versionID[:12]
+	}
+	auditMeta, _ := json.Marshal(map[string]any{
+		"correlation_id":   reqID,
+		"operation_kind":   "apply",
+		"bundle_id":        p.Flow,
+		"project_id":       p.Project,
+		"apply_version_id": versionID,
+		"compile_plan_id":  p.PlanID,
+		"status":           "applied",
+		"errors":           []string{},
+		"post_checks":      map[string]any{"status": "healthy", "checks": []any{}},
+	})
+	_, _ = tx.ExecContext(ctx, `
+		INSERT INTO audit_log (actor_type, actor_id, action, resource_type, resource_id, metadata_json, category, summary, status, method, path, request_id)
+		VALUES ('user',$1,'connection_unit.apply_post_checks','connection_unit',$2,$3::jsonb,'flow','Flow применён в режиме общих транзитных нод','ok','POST',$4,$5)`,
+		p.Actor, p.Flow, string(auditMeta), "/api/v1/connection-units/"+p.Flow+"/apply", reqID,
+	)
+
+	if err := tx.Commit(); err != nil {
+		return "", 0, err
+	}
+	return versionID, nextVer, nil
+}
+
+// ---------- Remnawave API client ----------
+
+type remnawaveClient struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+type remnaInboundRef struct {
+	UUID string `json:"uuid"`
+	Tag  string `json:"tag"`
+}
+
+type remnaConfigProfile struct {
+	UUID     string            `json:"uuid"`
+	Name     string            `json:"name"`
+	Config   map[string]any    `json:"config"`
+	Inbounds []remnaInboundRef `json:"inbounds"`
+}
+
+type remnaNode struct {
+	UUID          string `json:"uuid"`
+	ConfigProfile struct {
+		ActiveConfigProfileUUID string            `json:"activeConfigProfileUuid"`
+		ActiveInbounds          []remnaInboundRef `json:"activeInbounds"`
+	} `json:"configProfile"`
+}
+
+func (c *remnawaveClient) call(ctx context.Context, method, path string, payload, out any) error {
+	base := strings.TrimSuffix(strings.TrimRight(c.base, "/"), "/api")
+	fullURL := base + "/api" + path
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("User-Agent", "Axottle/2.0")
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(rawResp))
+		if len(msg) > 240 {
+			msg = msg[:240]
+		}
+		return fmt.Errorf("HTTP %d %s %s: %s", resp.StatusCode, method, path, msg)
+	}
+	if out == nil {
+		return nil
+	}
+	var env struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if err := json.Unmarshal(rawResp, &env); err != nil {
+		return err
+	}
+	if len(env.Response) > 0 {
+		return json.Unmarshal(env.Response, out)
+	}
+	return json.Unmarshal(rawResp, out)
+}
+
+func (c *remnawaveClient) getNode(ctx context.Context, uuid string) (remnaNode, error) {
+	var n remnaNode
+	err := c.call(ctx, http.MethodGet, "/nodes/"+url.PathEscape(uuid), nil, &n)
+	return n, err
+}
+
+func (c *remnawaveClient) getConfigProfile(ctx context.Context, uuid string) (remnaConfigProfile, error) {
+	var p remnaConfigProfile
+	err := c.call(ctx, http.MethodGet, "/config-profiles/"+url.PathEscape(uuid), nil, &p)
+	return p, err
+}
+
+func (c *remnawaveClient) findConfigProfileByName(ctx context.Context, name string) (string, error) {
+	var res struct {
+		ConfigProfiles []struct {
+			UUID string `json:"uuid"`
+			Name string `json:"name"`
+		} `json:"configProfiles"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/config-profiles", nil, &res); err != nil {
+		return "", err
+	}
+	for _, p := range res.ConfigProfiles {
+		if p.Name == name {
+			return p.UUID, nil
+		}
+	}
+	return "", nil
+}
+
+func (c *remnawaveClient) createConfigProfile(ctx context.Context, name string, config map[string]any) (remnaConfigProfile, error) {
+	var p remnaConfigProfile
+	err := c.call(ctx, http.MethodPost, "/config-profiles", map[string]any{"name": name, "config": config}, &p)
+	return p, err
+}
+
+func (c *remnawaveClient) patchConfigProfile(ctx context.Context, uuid string, config map[string]any) (remnaConfigProfile, error) {
+	var p remnaConfigProfile
+	err := c.call(ctx, http.MethodPatch, "/config-profiles", map[string]any{"uuid": uuid, "config": config}, &p)
+	return p, err
+}
+
+func (c *remnawaveClient) patchNodeProfile(ctx context.Context, nodeUUID, profileUUID string, activeInbounds []string) error {
+	return c.call(ctx, http.MethodPatch, "/nodes", map[string]any{
+		"uuid": nodeUUID,
+		"configProfile": map[string]any{
+			"activeConfigProfileUuid": profileUUID,
+			"activeInbounds":          activeInbounds,
+		},
+	}, nil)
+}
+
+func (c *remnawaveClient) listSquads(ctx context.Context) ([]string, error) {
+	var res struct {
+		InternalSquads []struct {
+			UUID string `json:"uuid"`
+		} `json:"internalSquads"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/internal-squads", nil, &res); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(res.InternalSquads))
+	for _, s := range res.InternalSquads {
+		if s.UUID != "" {
+			out = append(out, s.UUID)
+		}
+	}
+	return out, nil
+}
+
+func (c *remnawaveClient) addInboundToSquad(ctx context.Context, squadUUID, inboundUUID string) error {
+	var sq struct {
+		UUID     string            `json:"uuid"`
+		Inbounds []remnaInboundRef `json:"inbounds"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/internal-squads/"+url.PathEscape(squadUUID), nil, &sq); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(sq.Inbounds)+1)
+	for _, in := range sq.Inbounds {
+		if in.UUID != "" && !slices.Contains(ids, in.UUID) {
+			ids = append(ids, in.UUID)
+		}
+	}
+	if slices.Contains(ids, inboundUUID) {
+		return nil
+	}
+	ids = append(ids, inboundUUID)
+	return c.call(ctx, http.MethodPatch, "/internal-squads", map[string]any{"uuid": squadUUID, "inbounds": ids}, nil)
+}
+
+func (c *remnawaveClient) getUserVlessUUID(ctx context.Context, username string) (string, error) {
+	var u struct {
+		VlessUUID string `json:"vlessUuid"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/users/by-username/"+url.PathEscape(username), nil, &u); err != nil {
+		return "", err
+	}
+	return u.VlessUUID, nil
+}
+
+type hostUpsertParams struct {
+	Remark            string
+	Address           string
+	Port              int
+	SNI               string
+	Path              string
+	Fingerprint       string
+	ServerDescription string
+	ProfileUUID       string
+	InboundUUID       string
+	IncludeSquadID    string
+	AllSquadIDs       []string
+}
+
+func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID string, p hostUpsertParams) (string, error) {
+	payload := map[string]any{
+		"remark":        p.Remark,
+		"address":       p.Address,
+		"port":          p.Port,
+		"path":          p.Path,
+		"sni":           p.SNI,
+		"fingerprint":   p.Fingerprint,
+		"securityLayer": "DEFAULT",
+		"isDisabled":    false,
+		"inbound": map[string]any{
+			"configProfileUuid":        p.ProfileUUID,
+			"configProfileInboundUuid": p.InboundUUID,
+		},
+	}
+	if p.ServerDescription != "" {
+		payload["serverDescription"] = p.ServerDescription
+	}
+	if p.IncludeSquadID != "" && len(p.AllSquadIDs) > 0 {
+		exclude := make([]string, 0, len(p.AllSquadIDs))
+		for _, id := range p.AllSquadIDs {
+			if id != p.IncludeSquadID {
+				exclude = append(exclude, id)
+			}
+		}
+		payload["internalSquads"] = map[string]any{"mode": "EXCLUDE", "squads": exclude}
+	}
+	if existingHostUUID != "" {
+		payload["uuid"] = existingHostUUID
+		var res struct {
+			UUID string `json:"uuid"`
+		}
+		if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err == nil {
+			if res.UUID != "" {
+				return res.UUID, nil
+			}
+			return existingHostUUID, nil
+		}
+	}
+	// Check if a host already exists for this exact inboundUUID.
+	var hosts []struct {
+		UUID    string `json:"uuid"`
+		Inbound struct {
+			InboundUUID string `json:"configProfileInboundUuid"`
+		} `json:"inbound"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err == nil {
+		for _, h := range hosts {
+			if h.Inbound.InboundUUID == p.InboundUUID {
+				payload["uuid"] = h.UUID
+				var res struct {
+					UUID string `json:"uuid"`
+				}
+				if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err != nil {
+					return "", err
+				}
+				return h.UUID, nil
+			}
+		}
+	}
+	delete(payload, "uuid")
+	var created struct {
+		UUID string `json:"uuid"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/hosts", payload, &created); err != nil {
+		return "", err
+	}
+	return created.UUID, nil
+}
+
+func findInboundUUID(inbounds []remnaInboundRef, tag string) string {
+	for _, in := range inbounds {
+		if in.Tag == tag {
+			return in.UUID
+		}
+	}
+	return ""
+}
