@@ -1,9 +1,9 @@
 // Per-Flow Remnawave configurator mode selector (injectHosts vs server burstObservatory).
 const cfgDefaults=[
   {id:'inject_hosts',title:'injectHosts · Прямые выходы + RU-мосты',recommended:true,
-    description:'Клиент получает прямые EU-выходы (primary) и RU-мосты в резерве через remnawave.injectHosts, сам выбирает быстрейший через observatory, плюс DoH DNS и прямой РФ-трафик.'},
+    description:'Открытый мульти-серверный конфиг: прямые EU-выходы (в протоколе входа Flow, например XHTTP+REALITY) + RU-мосты в резерве, клиентский балансер, DoH DNS и прямой РФ-трафик.'},
   {id:'inject_hosts_relays',title:'injectHosts · Только RU-мосты',
-    description:'Клиент выбирает лучший RU-мост через remnawave.injectHosts и observatory, а RU-ноды балансируют зарубежные выходы через burstObservatory.'},
+    description:'В клиентский JSON попадают только входные RU-ноды этого Flow (скрывая EU-выходы); зарубежные выходы балансируются серверами RU через burstObservatory.'},
   {id:'server_balancer',title:'Серверный балансер (RU-5 / burstObservatory)',
     description:'Лёгкий клиентский конфиг с 1 точкой входа (proxy); всю балансировку по vlessRoute и burstObservatory выполняет Xray на входной ноде.'}
 ];

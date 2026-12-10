@@ -516,6 +516,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		[]activeTransitInbound{{NodeID: "ge4", Port: 2053, ShortID: "82f9a18dc918eccf", PrivateKey: priv1, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		false,
+		clientTransportSpec{Network: "raw"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -543,6 +544,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		false,
+		clientTransportSpec{Network: "raw"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -562,6 +564,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		false,
+		clientTransportSpec{Network: "raw"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -570,9 +573,8 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		t.Fatalf("expected idempotent reuse of NE-1 exit inbounds: before=%+v after=%+v", neLive, neLive2)
 	}
 
-	// 3. NE-1 in directClientAccess (inject_hosts) mode: outer direct inbound binds dual-stack "::":2053
-	//    and chains to inner WARP inbound on 127.0.0.1:12053, BOTH reporting external port 2053,
-	//    and re-applying stays 100% idempotent with zero duplicate inbounds.
+	// 3. NE-1 in directClientAccess (inject_hosts) mode with raw transport: outer direct inbound binds
+	//    dual-stack "::":2053 and chains to inner WARP inbound on 127.0.0.1:12053.
 	neDirCfg, neDirLive, _, _, err := buildPerExitNodeConfig(
 		"ne1",
 		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
@@ -581,13 +583,14 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		true,
+		clientTransportSpec{Network: "raw"},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dirInbounds := neDirCfg["inbounds"].([]any)
 	if len(dirInbounds) != 2 {
-		t.Fatalf("expected 2 inbounds in directClientAccess mode, got %d", len(dirInbounds))
+		t.Fatalf("expected 2 inbounds in directClientAccess raw mode, got %d", len(dirInbounds))
 	}
 	var outerDirect, innerWarp map[string]any
 	for _, raw := range dirInbounds {
@@ -612,8 +615,16 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 			t.Fatalf("expected external Port=2053 for %s, got %d", live.Tag, live.Port)
 		}
 	}
-	// Re-apply again in directClientAccess mode: must stay 2 inbounds and keep exact keys!
-	neDirCfg2, neDirLive2, _, _, err := buildPerExitNodeConfig(
+	// Re-apply again in directClientAccess mode with xhttp entry transport:
+	// must add chained client-xhttp-direct + client-xhttp-warp (4 total inbounds) and stay idempotent!
+	xhttpSpec := clientTransportSpec{
+		Network:       "xhttp",
+		SettingsKey:   "xhttpSettings",
+		SettingsValue: map[string]any{"mode": "packet-up", "path": "/", "host": ""},
+		Path:          "/",
+		Fingerprint:   "firefox",
+	}
+	neXCfg, neXLive, _, _, err := buildPerExitNodeConfig(
 		"ne1",
 		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
 		transit,
@@ -621,12 +632,53 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nil,
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		true,
+		xhttpSpec,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(neDirCfg2["inbounds"].([]any)) != 2 || neDirLive2[0].PublicKey != neDirLive[0].PublicKey || neDirLive2[1].PublicKey != neDirLive[1].PublicKey {
-		t.Fatalf("re-apply in directClientAccess mode duplicated or rotated keys: %+v", neDirLive2)
+	if len(neXCfg["inbounds"].([]any)) != 4 {
+		t.Fatalf("expected 4 chained inbounds (2 raw transit + 2 xhttp client), got %d", len(neXCfg["inbounds"].([]any)))
+	}
+	var clientXDirect, clientXWarp activeTransitInbound
+	for _, l := range neXLive {
+		if l.Port != 2053 {
+			t.Fatalf("expected external port 2053 for %s, got %d", l.Tag, l.Port)
+		}
+		if l.Tag == "exit-NE-1-2053-client-xhttp-direct" {
+			clientXDirect = l
+		}
+		if l.Tag == "exit-NE-1-2053-client-xhttp-warp" {
+			clientXWarp = l
+		}
+	}
+	if !clientXDirect.ClientTransport || clientXDirect.Network != "xhttp" || clientXDirect.IsWarp {
+		t.Fatalf("bad client-xhttp-direct: %+v", clientXDirect)
+	}
+	if !clientXWarp.ClientTransport || clientXWarp.Network != "xhttp" || !clientXWarp.IsWarp {
+		t.Fatalf("bad client-xhttp-warp: %+v", clientXWarp)
+	}
+	// Second xhttp apply must be 100% idempotent (still 4 inbounds, exact same public keys).
+	neXCfg2, neXLive2, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		neXCfg,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		true,
+		xhttpSpec,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(neXCfg2["inbounds"].([]any)) != 4 || len(neXLive2) != 4 {
+		t.Fatalf("xhttp re-apply duplicated inbounds: got %d", len(neXCfg2["inbounds"].([]any)))
+	}
+	for i := range neXLive {
+		if neXLive[i].PublicKey != neXLive2[i].PublicKey {
+			t.Fatalf("xhttp re-apply rotated key for %s", neXLive[i].Tag)
+		}
 	}
 }
 
@@ -667,11 +719,14 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 	}
 	liveExits := map[string][]activeTransitInbound{
 		"ne1": {
-			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-w", Tag: "exit-NE-1-2053-warp", Port: 2053, ServerName: "ne1.hidenet.xyz", ShortID: "sid-warp", IsWarp: true},
-			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-d", Tag: "exit-NE-1-2053-direct", Port: 2053, ServerName: "ne1.hidenet.xyz", ShortID: "sid-dir", IsWarp: false},
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-w", Tag: "exit-NE-1-2053-warp", Port: 2053, Network: "raw", ServerName: "ne1.hidenet.xyz", ShortID: "sid-warp", IsWarp: true},
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-d", Tag: "exit-NE-1-2053-direct", Port: 2053, Network: "raw", ServerName: "ne1.hidenet.xyz", ShortID: "sid-dir", IsWarp: false},
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-x-d", Tag: "exit-NE-1-2053-client-xhttp-direct", Port: 2053, Network: "xhttp", ClientTransport: true, ServerName: "ne1.hidenet.xyz", ShortID: "sid-xd", IsWarp: false},
+			{NodeID: "ne1", ProfileUUID: "p-ne1", InboundUUID: "in-ne1-x-w", Tag: "exit-NE-1-2053-client-xhttp-warp", Port: 2053, Network: "xhttp", ClientTransport: true, ServerName: "ne1.hidenet.xyz", ShortID: "sid-xw", IsWarp: true},
 		},
 		"ge4": {
-			{NodeID: "ge4", ProfileUUID: "p-ge4", InboundUUID: "in-ge4-d", Tag: "exit-GE-4-2053-direct", Port: 2053, ServerName: "ge4.surverssss.pro", ShortID: "sid-ge4", IsWarp: false},
+			{NodeID: "ge4", ProfileUUID: "p-ge4", InboundUUID: "in-ge4-d", Tag: "exit-GE-4-2053-direct", Port: 2053, Network: "raw", ServerName: "ge4.surverssss.pro", ShortID: "sid-ge4", IsWarp: false},
+			{NodeID: "ge4", ProfileUUID: "p-ge4", InboundUUID: "in-ge4-x-d", Tag: "exit-GE-4-2053-client-xhttp-direct", Port: 2053, Network: "xhttp", ClientTransport: true, ServerName: "ge4.surverssss.pro", ShortID: "sid-gxd", IsWarp: false},
 		},
 	}
 	nodes := map[string]nodeMeta{
@@ -682,12 +737,18 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 		{NodeID: "ru5", NodeName: "RU-5", Address: "ru1.rubube.pro", Port: 443, SNI: "ru1.rubube.pro", Path: "/", ProfileUUID: "p-ru5", InboundUUID: "in-ru5", VlessRouteID: 61061},
 	}
 
-	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, liveExits, nodes, relays)
+	xSpec := clientTransportSpec{Network: "xhttp", Path: "/", Fingerprint: "firefox"}
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, liveExits, nodes, relays, xSpec)
 	if len(topo.PrimaryExits) != 2 || len(topo.AIExits) != 1 || len(topo.AIDomains) != 2 || len(topo.Relays) != 1 {
 		t.Fatalf("unexpected topology: %+v", topo)
 	}
-	if !topo.AIExits[0].IsWarp || topo.AIExits[0].InboundUUID != "in-ne1-w" {
-		t.Fatalf("expected AI exit to be NE-1 WARP, got %+v", topo.AIExits[0])
+	if !topo.AIExits[0].IsWarp || topo.AIExits[0].InboundUUID != "in-ne1-x-w" {
+		t.Fatalf("expected AI exit to prefer client-xhttp-warp (in-ne1-x-w), got %+v", topo.AIExits[0])
+	}
+	for _, pe := range topo.PrimaryExits {
+		if pe.InboundUUID != "in-ne1-x-d" && pe.InboundUUID != "in-ge4-x-d" {
+			t.Fatalf("expected primary direct exit to prefer client-xhttp-direct, got %+v", pe)
+		}
 	}
 
 	// Full inject_hosts template with default empty balancer settings: must contain D, R, AI_D, AI_R injectHosts + observatory + 4 balancers + loopback rules + RU DNS.

@@ -112,20 +112,80 @@ type compiledProfile struct {
 }
 
 type activeTransitInbound struct {
-	BundleID    string
-	NodeID      string
-	ProfileUUID string
-	InboundUUID string
-	Tag         string
-	Listen      string
-	Port        int
-	ServerName  string
-	ShortID     string
-	PrivateKey  string
-	PublicKey   string
-	ClientUUID  string
-	ClientFlow  string
-	IsWarp      bool
+	BundleID        string
+	NodeID          string
+	ProfileUUID     string
+	InboundUUID     string
+	Tag             string
+	Listen          string
+	Port            int
+	Network         string
+	ClientTransport bool
+	ServerName      string
+	ShortID         string
+	PrivateKey      string
+	PublicKey       string
+	ClientUUID      string
+	ClientFlow      string
+	IsWarp          bool
+}
+
+type clientTransportSpec struct {
+	Network        string
+	SettingsKey    string
+	SettingsValue  map[string]any
+	Path           string
+	Fingerprint    string
+}
+
+func extractEntryClientTransport(entryProfile *compiledProfile) clientTransportSpec {
+	spec := clientTransportSpec{Network: "raw", Fingerprint: "chrome"}
+	if entryProfile == nil {
+		return spec
+	}
+	for _, item := range sliceAny(entryProfile.Body["inbounds"]) {
+		m, _ := item.(map[string]any)
+		if m == nil {
+			continue
+		}
+		ss, _ := m["streamSettings"].(map[string]any)
+		if ss == nil {
+			continue
+		}
+		netw := strings.ToLower(strings.TrimSpace(stringVal(ss["network"])))
+		if netw == "" {
+			netw = "raw"
+		}
+		if netw == "tcp" {
+			netw = "raw"
+		}
+		spec.Network = netw
+		for _, k := range []string{"xhttpSettings", "splithttpSettings", "grpcSettings", "wsSettings", "httpupgradeSettings"} {
+			if sv, ok := ss[k].(map[string]any); ok && len(sv) > 0 {
+				spec.SettingsKey = k
+				spec.SettingsValue = cloneMap(sv)
+				if p := stringVal(sv["path"]); p != "" {
+					spec.Path = p
+				}
+				break
+			}
+		}
+		if netw == "xhttp" && spec.Path == "" {
+			spec.Path = "/"
+		}
+		if rs, ok := ss["realitySettings"].(map[string]any); ok {
+			if fp := stringVal(rs["fingerprint"]); fp != "" {
+				spec.Fingerprint = fp
+			}
+		}
+		if spec.Fingerprint == "" || spec.Fingerprint == "chrome" {
+			if netw == "xhttp" {
+				spec.Fingerprint = "firefox"
+			}
+		}
+		break
+	}
+	return spec
 }
 
 type nodeMeta struct {
@@ -425,21 +485,25 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		transitClientUUID = generateUUIDv4()
 	}
 
-	// Load selected configurator mode for this Flow (default: inject_hosts).
+	// Load selected configurator mode for this Flow (default: inject_hosts)
+	// and inspect the entry block's client-facing transport (e.g. xhttp, grpc, raw)
+	// so direct EU exits in inject_hosts mode use the exact protocol chosen by the user.
 	configMode, _ := loadFlowConfiguratorMode(ctx, s.Database, flow)
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
+	clientTransport := extractEntryClientTransport(entryProfile)
 
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
-	//    connect directly), preserved live credentials, and exit inbound UUIDs attached to the
-	//    transit service squad (plus the Flow's user squad when directClientAccess is enabled).
+	//    connect directly), preserved live credentials, matching client-transport chained inbounds
+	//    (e.g. xhttp+reality on 127.0.0.1:12053 behind ::2053), and exit inbound UUIDs attached to
+	//    the transit service squad (plus the Flow's user squad when directClientAccess is enabled).
 	var pushedExits []pushedExitRow
 	if transitProfile != nil && len(transitProfile.NodeIDs) > 0 {
 		extraSquads := []string{}
 		if directClientAccess && bundle.InternalSquadID != "" {
 			extraSquads = append(extraSquads, bundle.InternalSquadID)
 		}
-		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID, extraSquads, directClientAccess)
+		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID, extraSquads, directClientAccess, clientTransport)
 		if err != nil {
 			return true, fmt.Errorf("configure exit nodes: %w", err)
 		}
@@ -713,7 +777,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			VlessRouteID: routeID,
 		})
 	}
-	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays)
+	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays, clientTransport)
 	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, allSquads, topo)
 	if err != nil {
 		return true, fmt.Errorf("configure client delivery (%s): %w", configMode, err)
@@ -1035,10 +1099,14 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 }
 
 func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID string) *activeTransitInbound {
+	// Never select client-only transport inbounds (e.g. exit-*-client-xhttp) for server-to-server transit.
+	isTransit := func(a activeTransitInbound) bool {
+		return !a.ClientTransport && !strings.Contains(a.Tag, "-client-")
+	}
 	// 1. Exact port + shortId match (preserves DIRECT vs WARP role binding!).
 	if shortID != "" {
 		for i := range list {
-			if list[i].Port == port && list[i].ShortID == shortID {
+			if isTransit(list[i]) && list[i].Port == port && list[i].ShortID == shortID {
 				return &list[i]
 			}
 		}
@@ -1046,14 +1114,19 @@ func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID
 	// 2. Port + SNI match.
 	if sni != "" {
 		for i := range list {
-			if list[i].Port == port && strings.EqualFold(list[i].ServerName, sni) {
+			if isTransit(list[i]) && list[i].Port == port && strings.EqualFold(list[i].ServerName, sni) {
 				return &list[i]
 			}
 		}
 	}
 	// 3. Port match.
 	for i := range list {
-		if list[i].Port == port {
+		if isTransit(list[i]) && list[i].Port == port {
+			return &list[i]
+		}
+	}
+	for i := range list {
+		if isTransit(list[i]) {
 			return &list[i]
 		}
 	}
@@ -2891,10 +2964,11 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	return out, nil
 }
 
-func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string, extraSquadUUIDs []string, directClientAccess bool) (map[string][]activeTransitInbound, []pushedExitRow, error) {
+func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string, extraSquadUUIDs []string, directClientAccess bool, clientTransport clientTransportSpec) (map[string][]activeTransitInbound, []pushedExitRow, error) {
 	liveByNode := map[string][]activeTransitInbound{}
 	var rows []pushedExitRow
-	var allExitInboundUUIDs []string
+	var transitExitInboundUUIDs []string
+	var clientExitInboundUUIDs []string
 
 	for _, nodeID := range transitProfile.NodeIDs {
 		nm, ok := nodes[nodeID]
@@ -2910,7 +2984,7 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 			}
 		}
 
-		exitCfg, activeList, inTags, outTags, err := buildPerExitNodeConfig(nodeID, nm, transitProfile, existingCfg, existingActive[nodeID], transitClientUUID, directClientAccess)
+		exitCfg, activeList, inTags, outTags, err := buildPerExitNodeConfig(nodeID, nm, transitProfile, existingCfg, existingActive[nodeID], transitClientUUID, directClientAccess, clientTransport)
 		if err != nil {
 			return nil, nil, fmt.Errorf("build exit config for %s: %w", nm.Name, err)
 		}
@@ -2944,14 +3018,22 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 		if err := rw.patchNodeProfile(ctx, nm.RemnawaveNodeID, profResp.UUID, activeIDs); err != nil {
 			return nil, nil, fmt.Errorf("remnawave bind exit node %s: %w", nm.Name, err)
 		}
-		for _, id := range activeIDs {
-			if !slices.Contains(allExitInboundUUIDs, id) {
-				allExitInboundUUIDs = append(allExitInboundUUIDs, id)
-			}
-		}
 		for i := range activeList {
 			activeList[i].ProfileUUID = profResp.UUID
-			activeList[i].InboundUUID = findInboundUUID(profResp.Inbounds, activeList[i].Tag)
+			inUUID := findInboundUUID(profResp.Inbounds, activeList[i].Tag)
+			activeList[i].InboundUUID = inUUID
+			if inUUID == "" {
+				continue
+			}
+			if activeList[i].ClientTransport {
+				if !slices.Contains(clientExitInboundUUIDs, inUUID) {
+					clientExitInboundUUIDs = append(clientExitInboundUUIDs, inUUID)
+				}
+			} else {
+				if !slices.Contains(transitExitInboundUUIDs, inUUID) {
+					transitExitInboundUUIDs = append(transitExitInboundUUIDs, inUUID)
+				}
+			}
 		}
 
 		liveByNode[nodeID] = activeList
@@ -2966,22 +3048,22 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 			OutboundTags: outTags,
 		})
 	}
-	// Attach every exit inbound UUID to the Remnawave transit service squad so
-	// Remnawave populates settings.clients with the transit service VLESS UUID
-	// on every exit node (and also attach to the Flow's user squad in inject_hosts
-	// mode so clients can dial direct exit nodes seamlessly).
-	squadsToAttach := []string{}
-	if transitSquadUUID != "" {
-		squadsToAttach = append(squadsToAttach, transitSquadUUID)
-	}
-	for _, sq := range extraSquadUUIDs {
-		if sq != "" && !slices.Contains(squadsToAttach, sq) {
-			squadsToAttach = append(squadsToAttach, sq)
+	// Attach server-to-server transit inbounds to the transit service squad,
+	// and attach client-facing exit inbounds (or transit inbounds when raw/tcp)
+	// to the Flow's user squad so direct clients connect seamlessly with the
+	// exact protocol chosen on the Flow canvas!
+	if transitSquadUUID != "" && len(transitExitInboundUUIDs) > 0 {
+		if err := rw.addInboundsToSquad(ctx, transitSquadUUID, transitExitInboundUUIDs); err != nil {
+			return nil, nil, fmt.Errorf("remnawave attach exit inbounds to transit squad %s: %w", transitSquadUUID, err)
 		}
 	}
-	for _, sq := range squadsToAttach {
-		if len(allExitInboundUUIDs) > 0 {
-			if err := rw.addInboundsToSquad(ctx, sq, allExitInboundUUIDs); err != nil {
+	userAttachIDs := clientExitInboundUUIDs
+	if len(userAttachIDs) == 0 {
+		userAttachIDs = transitExitInboundUUIDs
+	}
+	for _, sq := range extraSquadUUIDs {
+		if sq != "" && len(userAttachIDs) > 0 {
+			if err := rw.addInboundsToSquad(ctx, sq, userAttachIDs); err != nil {
 				return nil, nil, fmt.Errorf("remnawave attach exit inbounds to squad %s: %w", sq, err)
 			}
 		}
@@ -3011,7 +3093,7 @@ func externalPortOfExitInbound(in map[string]any) int {
 // exit profile, preserving existing REALITY credentials, ensuring every port has
 // a real external listener (dual-stack "::" when directClientAccess is enabled),
 // and keeping only routing rules and outbounds actually used by this node's inbounds.
-func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiledProfile, existingCfg map[string]any, liveList []activeTransitInbound, transitClientUUID string, directClientAccess bool) (cfg map[string]any, activeOut []activeTransitInbound, inboundTags []string, outboundTags []string, err error) {
+func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiledProfile, existingCfg map[string]any, liveList []activeTransitInbound, transitClientUUID string, directClientAccess bool, clientTransport clientTransportSpec) (cfg map[string]any, activeOut []activeTransitInbound, inboundTags []string, outboundTags []string, err error) {
 	// Start from existing inbounds/rules/outbounds if this exit profile already exists.
 	var finalInbounds []map[string]any
 	existingByPortShort := map[string]map[string]any{}
@@ -3052,6 +3134,9 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 	}
 
 	for _, ex := range finalInbounds {
+		if strings.Contains(stringVal(ex["tag"]), "-client-") {
+			continue
+		}
 		port := externalPortOfExitInbound(ex)
 		sids := inboundShortIDs(ex)
 		if len(sids) > 0 {
@@ -3147,7 +3232,149 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 
 	// Ensure every inbound has valid non-placeholder credentials and valid clients.
 	for _, in := range finalInbounds {
-		ensureTransitInboundCredentials(in, nil, transitClientUUID, nm.Domain)
+		if strings.Contains(stringVal(in["tag"]), "-client-") {
+			ensureEntryInboundCredentials(in, nil)
+		} else {
+			ensureTransitInboundCredentials(in, nil, transitClientUUID, nm.Domain)
+		}
+	}
+
+	// Collect routing rules & outbounds needed by all finalInbounds first so we know
+	// which transit inbounds route to WARP vs DIRECT.
+	finalRules := append([]map[string]any(nil), existingRules...)
+	neededWarpPrefixes := map[string]bool{}
+	for _, r := range finalRules {
+		if ot := stringVal(r["outboundTag"]); strings.HasPrefix(ot, "warp-") {
+			neededWarpPrefixes[warpPrefix(ot)] = true
+		}
+	}
+	for _, r := range planRules {
+		var rewrittenTags []any
+		matched := false
+		for _, it := range sliceStrings(r["inboundTag"]) {
+			if newTag, ok := addedTagMap[it]; ok {
+				rewrittenTags = append(rewrittenTags, newTag)
+				matched = true
+			}
+		}
+		if matched {
+			rc := cloneMap(r)
+			rc["inboundTag"] = rewrittenTags
+			finalRules = append(finalRules, rc)
+			if ot := stringVal(rc["outboundTag"]); strings.HasPrefix(ot, "warp-") {
+				neededWarpPrefixes[warpPrefix(ot)] = true
+			}
+		}
+	}
+
+	// When directClientAccess (inject_hosts) is enabled and the Flow's entry block
+	// uses a non-raw transport (e.g. xhttp, grpc, ws), add a matching client-facing
+	// REALITY inbound per (port, role) chained behind the outer ::<port> listener
+	// so direct EU client outbounds use the EXACT protocol chosen by the user
+	// instead of raw TCP+Vision!
+	wantClientNet := strings.ToLower(strings.TrimSpace(clientTransport.Network))
+	if wantClientNet == "tcp" {
+		wantClientNet = "raw"
+	}
+	if directClientAccess && wantClientNet != "" && wantClientNet != "raw" {
+		clientExisting := map[string]map[string]any{}
+		for _, in := range finalInbounds {
+			t := stringVal(in["tag"])
+			if strings.Contains(t, "-client-") {
+				clientExisting[t] = in
+			}
+		}
+		// Snapshot transit inbounds to mirror for client transport.
+		baseTransit := append([]map[string]any(nil), finalInbounds...)
+		for _, base := range baseTransit {
+			baseTag := stringVal(base["tag"])
+			if strings.Contains(baseTag, "-client-") {
+				continue
+			}
+			extPort := externalPortOfExitInbound(base)
+			isWarp := inboundUsesWarp(baseTag, finalRules) || strings.Contains(baseTag, "-warp")
+			roleSlug := "direct"
+			if isWarp {
+				roleSlug = "warp"
+			}
+			cTag := fmt.Sprintf("exit-%s-%d-client-%s-%s", nodeSlug, extPort, wantClientNet, roleSlug)
+			if existing, ok := clientExisting[cTag]; ok {
+				// Update transport settings in place while preserving live privateKey & shortIds.
+				if ss, ok := existing["streamSettings"].(map[string]any); ok {
+					ss["network"] = wantClientNet
+					if clientTransport.SettingsKey != "" && len(clientTransport.SettingsValue) > 0 {
+						ss[clientTransport.SettingsKey] = cloneMap(clientTransport.SettingsValue)
+					}
+				}
+				continue
+			}
+			genPriv, genSID, gErr := generateRealityCredentials()
+			if gErr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("generate client reality credentials on %s: %w", nm.Name, gErr)
+			}
+			sni := nm.Domain
+			if baseSS, ok := base["streamSettings"].(map[string]any); ok {
+				if baseRS, ok := baseSS["realitySettings"].(map[string]any); ok {
+					if names := sliceStrings(baseRS["serverNames"]); len(names) > 0 {
+						sni = names[0]
+					}
+				}
+			}
+			ss := map[string]any{
+				"network":  wantClientNet,
+				"security": "reality",
+				"realitySettings": map[string]any{
+					"show":        false,
+					"target":      sni + ":443",
+					"serverNames": []any{sni},
+					"privateKey":  genPriv,
+					"shortIds":    []any{genSID},
+				},
+			}
+			if clientTransport.SettingsKey != "" && len(clientTransport.SettingsValue) > 0 {
+				ss[clientTransport.SettingsKey] = cloneMap(clientTransport.SettingsValue)
+			}
+			cIn := map[string]any{
+				"tag":      cTag,
+				"listen":   "127.0.0.1",
+				"port":     10000 + extPort,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"clients":    []any{},
+					"decryption": "none",
+				},
+				"sniffing": map[string]any{
+					"enabled":      true,
+					"routeOnly":    false,
+					"destOverride": []any{"http", "tls", "quic"},
+				},
+				"streamSettings": ss,
+			}
+			finalInbounds = append(finalInbounds, cIn)
+			clientExisting[cTag] = cIn
+
+			// Mirror the transit inbound's outbound routing rule (DIRECT or warp-*) onto cTag.
+			outTag := "DIRECT"
+			for _, r := range finalRules {
+				if slices.Contains(sliceStrings(r["inboundTag"]), baseTag) {
+					if ot := stringVal(r["outboundTag"]); ot != "" {
+						outTag = ot
+						break
+					}
+				}
+			}
+			newRule := map[string]any{
+				"type":        "field",
+				"inboundTag":  []any{cTag},
+				"outboundTag": outTag,
+			}
+			if isWarp {
+				newRule["network"] = "tcp,udp"
+			}
+			if !containsRuleJSON(finalRules, newRule) {
+				finalRules = append(finalRules, newRule)
+			}
+		}
 	}
 
 	// Ensure every exit port accepts BOTH IPv4 and IPv6 seamlessly when
@@ -3173,19 +3400,28 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			}
 		} else if len(group) > 1 {
 			if directClientAccess {
-				// Put non-WARP (direct) inbound first on dual-stack "::" extPort, and chain
-				// secondary inbounds (e.g. WARP) onto 127.0.0.1:(10000+extPort+idx) so there
-				// is ZERO same-port socket conflict with "::" and BOTH IPv4 & IPv6 work!
+				// Deterministic chain order:
+				// 0: transit direct (:: extPort) -> 1: transit warp (127.0.0.1:10000+port) ->
+				// 2: client-transport direct -> 3: client-transport warp -> nm.Domain:443 self-steal!
+				rank := func(m map[string]any) int {
+					t := stringVal(m["tag"])
+					isClient := strings.Contains(t, "-client-")
+					isWarp := inboundUsesWarp(t, finalRules) || strings.Contains(t, "-warp")
+					r := 0
+					if isClient {
+						r += 2
+					}
+					if isWarp {
+						r += 1
+					}
+					return r
+				}
 				slices.SortStableFunc(group, func(a, b map[string]any) int {
-					aw := inboundUsesWarp(stringVal(a["tag"]), existingRules) || strings.Contains(stringVal(a["tag"]), "-warp")
-					bw := inboundUsesWarp(stringVal(b["tag"]), existingRules) || strings.Contains(stringVal(b["tag"]), "-warp")
-					if aw == bw {
-						return 0
+					ra, rb := rank(a), rank(b)
+					if ra != rb {
+						return ra - rb
 					}
-					if !aw {
-						return -1
-					}
-					return 1
+					return strings.Compare(stringVal(a["tag"]), stringVal(b["tag"]))
 				})
 				for i, in := range group {
 					clearV6Only(in)
@@ -3219,33 +3455,6 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 					innerListen := normalizeListen(stringVal(group[1]["listen"]))
 					setRealityTarget(group[0], net.JoinHostPort(innerListen, fmt.Sprintf("%d", intVal(group[0]["port"]))))
 				}
-			}
-		}
-	}
-
-	// Collect routing rules & outbounds needed by all finalInbounds.
-	finalRules := append([]map[string]any(nil), existingRules...)
-	neededWarpPrefixes := map[string]bool{}
-	for _, r := range finalRules {
-		if ot := stringVal(r["outboundTag"]); strings.HasPrefix(ot, "warp-") {
-			neededWarpPrefixes[warpPrefix(ot)] = true
-		}
-	}
-	for _, r := range planRules {
-		var rewrittenTags []any
-		matched := false
-		for _, it := range sliceStrings(r["inboundTag"]) {
-			if newTag, ok := addedTagMap[it]; ok {
-				rewrittenTags = append(rewrittenTags, newTag)
-				matched = true
-			}
-		}
-		if matched {
-			rc := cloneMap(r)
-			rc["inboundTag"] = rewrittenTags
-			finalRules = append(finalRules, rc)
-			if ot := stringVal(rc["outboundTag"]); strings.HasPrefix(ot, "warp-") {
-				neededWarpPrefixes[warpPrefix(ot)] = true
 			}
 		}
 	}
@@ -3332,18 +3541,25 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 				}
 			}
 		}
+		inNet := strings.ToLower(strings.TrimSpace(stringVal(ss["network"])))
+		if inNet == "" || inNet == "tcp" {
+			inNet = "raw"
+		}
+		isClient := strings.Contains(tag, "-client-")
 		activeOut = append(activeOut, activeTransitInbound{
-			NodeID:     nodeID,
-			Tag:        tag,
-			Listen:     stringVal(in["listen"]),
-			Port:       externalPortOfExitInbound(in),
-			ServerName: sni,
-			ShortID:    sid,
-			PrivateKey: priv,
-			PublicKey:  pub,
-			ClientUUID: cid,
-			ClientFlow: cflow,
-			IsWarp:     inboundUsesWarp(tag, finalRules),
+			NodeID:          nodeID,
+			Tag:             tag,
+			Listen:          stringVal(in["listen"]),
+			Port:            externalPortOfExitInbound(in),
+			Network:         inNet,
+			ClientTransport: isClient,
+			ServerName:      sni,
+			ShortID:         sid,
+			PrivateKey:      priv,
+			PublicKey:       pub,
+			ClientUUID:      cid,
+			ClientFlow:      cflow,
+			IsWarp:          inboundUsesWarp(tag, finalRules),
 		})
 	}
 	outAny := make([]any, 0, len(finalOutbounds))

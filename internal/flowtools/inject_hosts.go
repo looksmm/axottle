@@ -16,6 +16,8 @@ type injectExitTarget struct {
 	Address     string
 	Port        int
 	SNI         string
+	Path        string
+	Fingerprint string
 	ProfileUUID string
 	InboundUUID string
 	InboundTag  string
@@ -121,6 +123,7 @@ func extractInjectTopology(
 	liveExits map[string][]activeTransitInbound,
 	nodes map[string]nodeMeta,
 	relays []injectRelayTarget,
+	clientTransport clientTransportSpec,
 ) injectTopology {
 	topo := injectTopology{Relays: relays}
 	if entryProfile == nil {
@@ -174,24 +177,47 @@ func extractInjectTopology(
 		if chosen == nil || chosen.InboundUUID == "" || chosen.ProfileUUID == "" {
 			continue
 		}
+		// If the Flow's entry block uses a non-raw transport (e.g. xhttp, grpc),
+		// prefer the matching client-facing exit inbound (same port & direct/warp role)
+		// so direct EU outbounds in the client JSON use the exact protocol chosen by the user!
+		clientChoice := chosen
+		wantNet := strings.ToLower(strings.TrimSpace(clientTransport.Network))
+		if wantNet == "tcp" {
+			wantNet = "raw"
+		}
+		if wantNet != "" && wantNet != "raw" {
+			for i := range liveList {
+				cand := &liveList[i]
+				if cand.ClientTransport && cand.Port == chosen.Port && cand.IsWarp == chosen.IsWarp && cand.Network == wantNet && cand.InboundUUID != "" {
+					clientChoice = cand
+					break
+				}
+			}
+		}
 		addr := nm.Domain
 		if addr == "" {
 			addr = nm.IP
 		}
-		sni := chosen.ServerName
+		sni := clientChoice.ServerName
 		if sni == "" {
 			sni = addr
+		}
+		fp := clientTransport.Fingerprint
+		if fp == "" {
+			fp = "chrome"
 		}
 		outToTarget[tag] = injectExitTarget{
 			NodeID:      nid,
 			NodeName:    nm.Name,
 			Address:     addr,
-			Port:        chosen.Port,
+			Port:        clientChoice.Port,
 			SNI:         sni,
-			ProfileUUID: chosen.ProfileUUID,
-			InboundUUID: chosen.InboundUUID,
-			InboundTag:  chosen.Tag,
-			IsWarp:      chosen.IsWarp,
+			Path:        clientTransport.Path,
+			Fingerprint: fp,
+			ProfileUUID: clientChoice.ProfileUUID,
+			InboundUUID: clientChoice.InboundUUID,
+			InboundTag:  clientChoice.Tag,
+			IsWarp:      clientChoice.IsWarp,
 		}
 	}
 
@@ -705,11 +731,16 @@ func reconcileConfiguratorClientDelivery(
 		if mode == ConfiguratorModeInjectHosts {
 			for _, ex := range topo.PrimaryExits {
 				rem := prefix + "d_" + strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+				fp := ex.Fingerprint
+				if fp == "" {
+					fp = "chrome"
+				}
 				if err := upsertHidden(rem, hostUpsertParams{
 					Address:     ex.Address,
 					Port:        ex.Port,
 					SNI:         ex.SNI,
-					Fingerprint: "chrome",
+					Path:        ex.Path,
+					Fingerprint: fp,
 					ProfileUUID: ex.ProfileUUID,
 					InboundUUID: ex.InboundUUID,
 				}); err != nil {
@@ -719,11 +750,16 @@ func reconcileConfiguratorClientDelivery(
 			if len(topo.AIDomains) > 0 {
 				for _, ex := range topo.AIExits {
 					rem := prefix + "ai_d_" + strings.ToLower(sanitizeProfileSuffix(ex.NodeName, ex.NodeID))
+					fp := ex.Fingerprint
+					if fp == "" {
+						fp = "chrome"
+					}
 					if err := upsertHidden(rem, hostUpsertParams{
 						Address:     ex.Address,
 						Port:        ex.Port,
 						SNI:         ex.SNI,
-						Fingerprint: "chrome",
+						Path:        ex.Path,
+						Fingerprint: fp,
 						ProfileUUID: ex.ProfileUUID,
 						InboundUUID: ex.InboundUUID,
 					}); err != nil {

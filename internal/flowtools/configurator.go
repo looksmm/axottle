@@ -37,13 +37,13 @@ func configuratorModeCatalog() []configuratorModeOption {
 		{
 			ID:          ConfiguratorModeInjectHosts,
 			Title:       "injectHosts · Прямые выходы + RU-мосты",
-			Description: "Клиент получает прямые EU-выходы (primary) и RU-мосты в резерве через remnawave.injectHosts, сам выбирает быстрейший через observatory, плюс DoH DNS и прямой РФ-трафик.",
+			Description: "Открытый мульти-серверный конфиг: прямые EU-выходы (в протоколе входа Flow, например XHTTP+REALITY) + RU-мосты в резерве, клиентский балансер, DoH DNS и прямой РФ-трафик.",
 			Recommended: true,
 		},
 		{
 			ID:          ConfiguratorModeInjectHostsRelays,
 			Title:       "injectHosts · Только RU-мосты",
-			Description: "Клиент выбирает лучший RU-мост через remnawave.injectHosts и observatory, а RU-ноды балансируют зарубежные выходы через burstObservatory.",
+			Description: "В клиентский JSON попадают только входные RU-ноды этого Flow (скрывая EU-выходы); зарубежные выходы балансируются серверами RU через burstObservatory.",
 		},
 		{
 			ID:          ConfiguratorModeServerBalancer,
