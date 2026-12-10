@@ -3240,10 +3240,23 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 	}
 
 	// Collect routing rules & outbounds needed by all finalInbounds first so we know
-	// which transit inbounds route to WARP vs DIRECT.
-	finalRules := append([]map[string]any(nil), existingRules...)
+	// which transit inbounds route to WARP vs DIRECT. Strip stale *_dispatch rules
+	// first so we always re-emit them in strict priority order (specific domain rules
+	// for Psiphon/UDP-block FIRST, catch-all Cloudflare WARP rule LAST).
+	var finalRules []map[string]any
 	neededWarpPrefixes := map[string]bool{}
-	for _, r := range finalRules {
+	for _, r := range existingRules {
+		isDispatch := false
+		for _, it := range sliceStrings(r["inboundTag"]) {
+			if strings.HasSuffix(it, "_dispatch") {
+				isDispatch = true
+				break
+			}
+		}
+		if isDispatch {
+			continue
+		}
+		finalRules = append(finalRules, r)
 		if ot := stringVal(r["outboundTag"]); strings.HasPrefix(ot, "warp-") {
 			neededWarpPrefixes[warpPrefix(ot)] = true
 		}
@@ -3458,16 +3471,40 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			}
 		}
 	}
-	// Include WARP dispatch rules for any referenced warp prefix.
+	// Include WARP dispatch rules for any referenced warp prefix in STRICT priority order:
+	// 1) domain-scoped UDP block (disables QUIC so Google/Gemini uses TCP -> Psiphon),
+	// 2) domain-scoped TCP -> Psiphon (expanded with full Gemini/AI domain set),
+	// 3) catch-all _dispatch -> Cloudflare WARP (_cf) LAST!
+	var dispatchRules []map[string]any
 	for _, r := range planRules {
 		for _, it := range sliceStrings(r["inboundTag"]) {
 			if strings.HasSuffix(it, "_dispatch") && neededWarpPrefixes[strings.TrimSuffix(it, "_dispatch")] {
-				if !containsRuleJSON(finalRules, r) {
-					finalRules = append([]map[string]any{r}, finalRules...)
+				rc := cloneMap(r)
+				if doms := sliceStrings(rc["domain"]); len(doms) > 0 {
+					rc["domain"] = expandGoogleGeminiDomains(doms)
+				}
+				if !containsRuleJSON(dispatchRules, rc) {
+					dispatchRules = append(dispatchRules, rc)
 				}
 				break
 			}
 		}
+	}
+	dispatchRank := func(r map[string]any) int {
+		hasFilter := len(sliceStrings(r["domain"])) > 0 || len(sliceStrings(r["ip"])) > 0
+		if !hasFilter {
+			return 2 // Catch-all (_cf) MUST be last among _dispatch rules!
+		}
+		if stringVal(r["network"]) == "udp" {
+			return 0 // UDP block before TCP psiphon
+		}
+		return 1
+	}
+	slices.SortStableFunc(dispatchRules, func(a, b map[string]any) int {
+		return dispatchRank(a) - dispatchRank(b)
+	})
+	if len(dispatchRules) > 0 {
+		finalRules = append(dispatchRules, finalRules...)
 	}
 
 	// Build minimal clean outbounds: DIRECT + any referenced warp-* outbounds.
@@ -3693,6 +3730,39 @@ func warpPrefix(tag string) string {
 		}
 	}
 	return tag
+}
+
+func expandGoogleGeminiDomains(existing []string) []any {
+	extra := []string{
+		"domain:google.com",
+		"domain:gstatic.com",
+		"domain:googleapis.com",
+		"domain:googleusercontent.com",
+		"domain:ggpht.com",
+		"domain:ai.google.dev",
+		"domain:deepmind.google",
+		"domain:labs.google",
+		"domain:gemini.google.com",
+		"domain:aistudio.google.com",
+		"domain:notebooklm.google.com",
+		"geosite:google-gemini",
+		"domain:elevenlabs.io",
+	}
+	seen := map[string]bool{}
+	out := make([]any, 0, len(existing)+len(extra))
+	for _, d := range existing {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for _, d := range extra {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func containsRuleJSON(list []map[string]any, target map[string]any) bool {

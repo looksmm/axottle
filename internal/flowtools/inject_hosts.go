@@ -500,9 +500,41 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 		},
 	)
 	if hasAI && len(topo.AIDomains) > 0 {
-		aiDomAny := make([]any, 0, len(topo.AIDomains))
+		aiDomSet := map[string]bool{}
+		aiDomAny := make([]any, 0, len(topo.AIDomains)+12)
+		addAIDom := func(d string) {
+			if d != "" && !aiDomSet[d] {
+				aiDomSet[d] = true
+				aiDomAny = append(aiDomAny, d)
+			}
+		}
+		hasGemini := false
 		for _, d := range topo.AIDomains {
-			aiDomAny = append(aiDomAny, d)
+			addAIDom(d)
+			if strings.Contains(strings.ToLower(d), "gemini") || strings.Contains(strings.ToLower(d), "google") {
+				hasGemini = true
+			}
+		}
+		if hasGemini {
+			for _, d := range []string{
+				"geosite:google-gemini",
+				"domain:gemini.google.com",
+				"domain:aistudio.google.com",
+				"domain:ai.google.dev",
+				"domain:labs.google",
+				"domain:deepmind.google",
+				"domain:notebooklm.google.com",
+				"domain:gemini.gstatic.com",
+				"full:geminiweb-pa.clients.google.com",
+				"full:geminiweb-pa.clients6.google.com",
+				"full:appsgenaiserver-pa.clients.google.com",
+				"full:appsgenaiserver-pa.clients6.google.com",
+				"full:appsgenaiserver-pa.googleapis.com",
+				"full:waa-pa.clients6.google.com",
+				"domain:generativelanguage.googleapis.com",
+			} {
+				addAIDom(d)
+			}
 		}
 		rules = append(rules, map[string]any{
 			"type":        "field",

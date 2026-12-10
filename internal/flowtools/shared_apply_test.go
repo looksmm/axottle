@@ -897,3 +897,94 @@ func TestIPv6CascadePreservesIPv6AddressAndCustomPingConfig(t *testing.T) {
 		t.Fatalf("expected merged burstObservatory pingConfig sampling=3/1m/HEAD, got %v", mergedPC)
 	}
 }
+
+func TestBuildPerExitNodeConfigOrdersWarpPsiphonDispatchRulesCorrectly(t *testing.T) {
+	// Even when existingCfg has reversed (broken) _dispatch rules with catch-all _cf FIRST,
+	// buildPerExitNodeConfig MUST heal them into strict order:
+	//   [0] google/gemini UDP -> _udp_block
+	//   [1] google/gemini TCP -> _psiphon (with gemini domains)
+	//   [2] catch-all _dispatch -> _cf
+	transit := &compiledProfile{
+		Role:    "transit",
+		NodeIDs: []string{"ne1"},
+		InboundNodeIDs: map[string][]string{
+			"tr-ne1-warp": {"ne1"},
+		},
+		Body: map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"tag": "tr-ne1-warp", "listen": "::", "port": float64(2053), "protocol": "vless",
+					"streamSettings": map[string]any{
+						"network": "raw", "security": "reality",
+						"realitySettings": map[string]any{
+							"target": "ne1.hidenet.xyz:443", "serverNames": []any{"ne1.hidenet.xyz"},
+							"shortIds": []any{"2d6a74b813f8fc8e"}, "privateKey": "<secret:reality_private_key>",
+						},
+					},
+				},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+				map[string]any{"tag": "warp-ai", "protocol": "loopback"},
+				map[string]any{"tag": "warp-ai_cf", "protocol": "freedom"},
+				map[string]any{"tag": "warp-ai_psiphon", "protocol": "socks"},
+				map[string]any{"tag": "warp-ai_udp_block", "protocol": "blackhole"},
+			},
+			"routing": map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "domain": []any{"domain:google.com"}, "network": "udp", "outboundTag": "warp-ai_udp_block"},
+					map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "domain": []any{"domain:google.com"}, "network": "tcp", "outboundTag": "warp-ai_psiphon"},
+					map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "outboundTag": "warp-ai_cf"},
+					map[string]any{"type": "field", "inboundTag": []any{"tr-ne1-warp"}, "network": "tcp,udp", "outboundTag": "warp-ai"},
+				},
+			},
+		},
+	}
+	brokenExisting := map[string]any{
+		"inbounds": []any{},
+		"outbounds": []any{
+			map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				// Broken order from earlier version: catch-all _cf first!
+				map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "outboundTag": "warp-ai_cf"},
+				map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "domain": []any{"domain:google.com"}, "network": "tcp", "outboundTag": "warp-ai_psiphon"},
+			},
+		},
+	}
+
+	cfg, _, _, _, err := buildPerExitNodeConfig(
+		"ne1",
+		nodeMeta{ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
+		transit,
+		brokenExisting,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		true,
+		clientTransportSpec{Network: "xhttp", Path: "/", Fingerprint: "firefox"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cfg["routing"].(map[string]any)["rules"].([]any)
+	if len(rules) < 3 {
+		t.Fatalf("expected >=3 rules, got %d", len(rules))
+	}
+	r0 := rules[0].(map[string]any)
+	r1 := rules[1].(map[string]any)
+	r2 := rules[2].(map[string]any)
+	if r0["outboundTag"] != "warp-ai_udp_block" || r1["outboundTag"] != "warp-ai_psiphon" || r2["outboundTag"] != "warp-ai_cf" {
+		t.Fatalf("WARP dispatch rules in wrong order: [0]=%v [1]=%v [2]=%v", r0["outboundTag"], r1["outboundTag"], r2["outboundTag"])
+	}
+	psiphonDoms := sliceStrings(r1["domain"])
+	foundGemini := false
+	for _, d := range psiphonDoms {
+		if d == "domain:gemini.google.com" {
+			foundGemini = true
+		}
+	}
+	if !foundGemini {
+		t.Fatalf("expected psiphon dispatch rule to include domain:gemini.google.com, got %v", psiphonDoms)
+	}
+}

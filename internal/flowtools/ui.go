@@ -33,6 +33,9 @@ var operationsScript []byte
 //go:embed region.js
 var regionScript []byte
 
+//go:embed pool_geo.js
+var poolGeoScript []byte
+
 //go:embed warp.js
 var warpScript []byte
 
@@ -87,7 +90,7 @@ func buildAsset(raw []byte) encodedAsset {
 var scriptAsset = sync.OnceValue(func() encodedAsset {
 	body := bytes.Join([][]byte{
 		[]byte("const flowLinksEnabled = " + strconv.FormatBool(ChannelOnly != "true") + ";\n"),
-		[]byte("const nativeButtonTheme = "), buttontheme.JSON, []byte(";\n"), script, diagnosticsScript, ipv6Script, warpScript, regionScript, directoryScript, pollingScript, listenersScript, realityDefaultsScript, configuratorScript, pointJSONScript, operationsScript,
+		[]byte("const nativeButtonTheme = "), buttontheme.JSON, []byte(";\n"), script, diagnosticsScript, ipv6Script, warpScript, regionScript, poolGeoScript, directoryScript, pollingScript, listenersScript, realityDefaultsScript, configuratorScript, pointJSONScript, operationsScript,
 	}, nil)
 	return buildAsset(body)
 })

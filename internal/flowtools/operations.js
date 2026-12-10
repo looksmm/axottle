@@ -505,7 +505,12 @@ function opsControls(){
   connectFleetUpdate();
   mountRealityDefaults();
   const flow=url.match(flowPath)?.[1];
-  if(flow){mountTransitListeners(flow);mountConfiguratorMode(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow); }
+  if(flow){
+    mountPoolGeoTab(flow);
+    if(!isTransitPoolView()){mountTransitListeners(flow);mountConfiguratorMode(flow);mountPointJSON(flow);mountVersionOutcome(flow);mountApplyWarning(flow);}
+  }else{
+    mountPoolGeoTab('');
+  }
   const bell=document.querySelector('[role=dialog] button[title="Обновить уведомления"]')?.closest('[role=dialog]');
   if(bell){
     opsMount(bell,'notifications',box=>{box.style.maxHeight='48vh';box.style.overflowY='auto';opsIncidentPanel(box);});
