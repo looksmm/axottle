@@ -248,7 +248,7 @@ func TestMergeSharedEntryConfigUsesSingleInboundWithVlessRouteAndBurstObservator
 		t.Fatalf("expected both transit-f1 and transit-f2 in burstObservatory, got %v", sels)
 	}
 	ping := obs["pingConfig"].(map[string]any)
-	if ping["interval"] != "30s" || ping["timeout"] != "5s" || intVal(ping["sampling"]) != 10 {
+	if ping["interval"] != "30s" || ping["timeout"] != "5s" || intVal(ping["sampling"]) != 3 {
 		t.Fatalf("unexpected RU-5 burstObservatory pingConfig: %+v", ping)
 	}
 
@@ -690,8 +690,8 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 		t.Fatalf("expected AI exit to be NE-1 WARP, got %+v", topo.AIExits[0])
 	}
 
-	// Full inject_hosts template: must contain D, R, AI_D, AI_R injectHosts + observatory + 4 balancers + loopback rules + RU DNS.
-	fullTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHosts, topo)
+	// Full inject_hosts template with default empty balancer settings: must contain D, R, AI_D, AI_R injectHosts + observatory + 4 balancers + loopback rules + RU DNS.
+	fullTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHosts, topo, bundleBalancerSettings{})
 	rw := fullTpl["remnawave"].(map[string]any)
 	inj := rw["injectHosts"].([]any)
 	if len(inj) != 4 {
@@ -706,8 +706,35 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 		t.Fatalf("expected 4 balancers (primary, reserve, ai, ai-reserve), got %d", len(routing["balancers"].([]any)))
 	}
 
+	// With custom balancer_settings_json (sampling=3, interval=1m, httpMethod=HEAD, strategy=leastLoad):
+	// client template MUST emit burstObservatory with exact pingConfig and apply strategy to balancers!
+	customBal := bundleBalancerSettings{
+		Strategy: map[string]any{"type": "leastLoad"},
+		PingConfig: map[string]any{
+			"sampling":     3,
+			"interval":     "1m",
+			"timeout":      "3s",
+			"httpMethod":   "HEAD",
+			"destination":  "http://www.gstatic.com/generate_204",
+			"connectivity": "https://connectivitycheck.gstatic.com/generate_204",
+		},
+	}
+	customTpl := buildInjectHostsTemplate("7d71cb19e2525212273b902f0638925a", ConfiguratorModeInjectHosts, topo, customBal)
+	if _, hasOldObs := customTpl["observatory"]; hasOldObs {
+		t.Fatalf("expected burstObservatory instead of legacy observatory when pingConfig is set")
+	}
+	bo := customTpl["burstObservatory"].(map[string]any)
+	pc := bo["pingConfig"].(map[string]any)
+	if intVal(pc["sampling"]) != 3 || pc["interval"] != "1m" || pc["httpMethod"] != "HEAD" {
+		t.Fatalf("burstObservatory pingConfig did not preserve custom settings: %v", pc)
+	}
+	cBals := customTpl["routing"].(map[string]any)["balancers"].([]any)
+	if cBals[0].(map[string]any)["strategy"].(map[string]any)["type"] != "leastLoad" {
+		t.Fatalf("expected balancer strategy leastLoad, got %v", cBals[0])
+	}
+
 	// Relays-only template: must inject only R group and use 1 balancer (axo-primary -> AXO_6EEC5DA2_R_).
-	relayTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHostsRelays, topo)
+	relayTpl := buildInjectHostsTemplate("6eec5da2535abf6bd5ed329bd5c6dd24", ConfiguratorModeInjectHostsRelays, topo, bundleBalancerSettings{})
 	rInj := relayTpl["remnawave"].(map[string]any)["injectHosts"].([]any)
 	if len(rInj) != 1 {
 		t.Fatalf("expected 1 injectHosts group for relays-only mode, got %d", len(rInj))
@@ -726,5 +753,86 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 	lastRule := srvRules[len(srvRules)-1].(map[string]any)
 	if lastRule["outboundTag"] != "proxy" || lastRule["network"] != "tcp,udp" {
 		t.Fatalf("server-balancer template missing catch-all proxy rule: %v", lastRule)
+	}
+}
+
+func TestIPv6CascadePreservesIPv6AddressAndCustomPingConfig(t *testing.T) {
+	k, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	priv := base64.RawURLEncoding.EncodeToString(k.Bytes())
+	entry := &compiledProfile{
+		Role:            "entry",
+		NodeIDs:         []string{"ru5"},
+		OutboundNodeIDs: map[string][]string{"tr-ge4": {"ge4"}},
+		Body: map[string]any{
+			"outbounds": []any{
+				map[string]any{
+					"tag":         "tr-ge4",
+					"protocol":    "vless",
+					"sendThrough": "2a04:bac0:2000:4a0::1",
+					"settings": map[string]any{
+						"vnext": []any{map[string]any{"address": "<auto>", "port": float64(2053), "users": []any{map[string]any{"id": "<auto>"}}}},
+					},
+					"streamSettings": map[string]any{
+						"network":         "raw",
+						"security":        "reality",
+						"realitySettings": map[string]any{"serverName": "ge4.surverssss.pro", "shortId": "82f9a18dc918eccf"},
+					},
+				},
+			},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "bal-1", "selector": []any{"tr-ge4"}, "strategy": map[string]any{"type": "random"}}},
+				"rules":     []any{map[string]any{"type": "field", "inboundTag": []any{"in-1"}, "network": "tcp,udp", "balancerTag": "bal-1"}},
+			},
+		},
+	}
+	active := map[string][]activeTransitInbound{
+		"ge4": {{NodeID: "ge4", Tag: "exit-GE-4-2053-direct", Port: 2053, ServerName: "ge4.surverssss.pro", ShortID: "82f9a18dc918eccf", PrivateKey: priv, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
+	}
+	nodes := map[string]nodeMeta{
+		"ge4": {ID: "ge4", Name: "GE-4", IP: "194.87.24.221", IPv6: "2a12:bec4:1460:468::2", Domain: "ge4.surverssss.pro"},
+	}
+	outs, _, bals, _, err := rebindTransitOutbounds(entry, nil, active, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vnext := outs[0].(map[string]any)["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
+	if vnext["address"] != "2a12:bec4:1460:468::2" {
+		t.Fatalf("expected IPv6 dial address 2a12:bec4:1460:468::2 when sendThrough is IPv6, got %v", vnext["address"])
+	}
+	rs := outs[0].(map[string]any)["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+	if rs["serverName"] != "ge4.surverssss.pro" {
+		t.Fatalf("expected TLS SNI to stay ge4.surverssss.pro, got %v", rs["serverName"])
+	}
+
+	balCfg := bundleBalancerSettings{
+		Strategy:   map[string]any{"type": "leastPing"},
+		PingConfig: map[string]any{"sampling": 3, "interval": "1m", "timeout": "3s", "httpMethod": "HEAD"},
+	}
+	bals = applyBundleBalancerStrategy(bals, balCfg)
+	if bals[0].(map[string]any)["strategy"].(map[string]any)["type"] != "leastPing" {
+		t.Fatalf("expected bundle strategy leastPing applied, got %v", bals[0])
+	}
+	pc, explicit := resolveBundlePingConfig(entry, balCfg)
+	if !explicit || intVal(pc["sampling"]) != 3 {
+		t.Fatalf("expected explicit sampling=3, got explicit=%v pc=%v", explicit, pc)
+	}
+	frag := map[string]any{
+		"inbounds":            []any{map[string]any{"tag": "in-1", "listen": "0.0.0.0", "port": 443, "protocol": "vless"}},
+		"outbounds":           outs,
+		"routing":             map[string]any{"rules": []any{}, "balancers": bals},
+		"burstObservatory":    map[string]any{"pingConfig": pc},
+		"_explicitPingConfig": true,
+	}
+	merged, _, err := mergeSharedEntryConfig(nil, frag, "ru1.rubube.pro", "in-1", 443, "61495")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedDNS := merged["dns"].(map[string]any)
+	if mergedDNS["queryStrategy"] != "UseIP" {
+		t.Fatalf("expected entry DNS queryStrategy UseIP for IPv6 cascades, got %v", mergedDNS["queryStrategy"])
+	}
+	mergedPC := merged["burstObservatory"].(map[string]any)["pingConfig"].(map[string]any)
+	if intVal(mergedPC["sampling"]) != 3 || mergedPC["interval"] != "1m" || mergedPC["httpMethod"] != "HEAD" {
+		t.Fatalf("expected merged burstObservatory pingConfig sampling=3/1m/HEAD, got %v", mergedPC)
 	}
 }

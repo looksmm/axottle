@@ -236,3 +236,20 @@ test('the canvas loads names without full node documents and preserves scoped in
     assert.deepEqual(paths,[compact,full]);
   }
 });
+
+test('shared non-protected pools (flow_usage_count > 1) and single-node orphaned ::1 can toggle IPv6 cleanly',async()=>{
+  const {db,read,write}=setup();
+  const pool=db.get(first);
+  pool.flow_usage_count=2;
+  // Simulate GE-4/NE-2 orphaned ::1 on single node without peer on same port
+  pool.graph.blocks[0].data.advanced.listen='::1';
+  pool.graph.blocks[0].data.reality={dest:'1.example:443',serverNames:['1.example']};
+  const ctx=await lib.inspectTransit('f','',read);
+  const row=ctx.rows.find(r=>r.id==='1');
+  assert.equal(row.problem,'');
+  const plan=await lib.validateTransit(ctx,'enable');
+  assert.equal(plan.rows.find(r=>r.id==='1').issue,undefined);
+  assert.equal(plan.rows.find(r=>r.id==='1').wanted.advanced.listen,ip(1));
+  const saved=await lib.saveTransit(ctx,plan,read,write,()=>{});
+  assert.ok(saved>=1);
+});

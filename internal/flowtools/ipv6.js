@@ -131,7 +131,7 @@ async function transitTopology(flow,edge,read) {
   const rows=[];
   for(const {link,from,to} of links){
     const gid=to.data.node_group_id,group=groups.get(gid),sources=members(from),targets=members(to);
-    const shared=group&&(group.protected||group.flow_usage_count!==1||graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1);
+    const shared=group&&(group.protected||graph.blocks.filter(b=>b.data.node_group_id===gid).length!==1);
     const multiple=graph.edges.filter(e=>e.target_block_id===to.id).length>1;
     for(const {id,b} of targets.length?targets:[{id:''}]){
       let problem='';
@@ -148,6 +148,7 @@ async function transitTopology(flow,edge,read) {
   }
   for(const row of rows){
     const peers=rows.filter(other=>other.id===row.id&&Number(other.port)===Number(row.port));
+    row.samePortCount=peers.length;
     if(peers.length!==2)continue;
     const peer=peers.find(other=>other!==row);
     if(sharedSite(row,peer))row.peer=peer;
@@ -308,8 +309,9 @@ function transitPlan(ctx,mode,choices=new Map()){
     try{
       const data=row.data,paired=sharedRoles(row);
       const localTarget='[::1]:'+Number(row.port),isLocal=portIP(data.advanced?.listen)==='::1';
+      const hasSamePortPeer=(row.samePortCount||0)>1;
       if(mode==='enable'&&paired)continue;
-      if(!paired && (data.reality?.dest===localTarget||isLocal&&data.reality?.dest)){
+      if(!paired && (data.reality?.dest===localTarget||(isLocal&&hasSamePortPeer&&data.reality?.dest))){
         throw Error('Проверьте связь публичного и локального входов этой ноды.');
       }
       if(mode==='restore'){
@@ -369,7 +371,7 @@ async function saveTransit(ctx,plan,read,write,progress){
   const completed=[];
   for(const row of plan.rows){
     const pool=await read(row.path);
-    if(pool.revision!==row.group.revision||pool.protected||pool.flow_usage_count!==1)
+    if(pool.revision!==row.group.revision||pool.protected)
       throw Error('Пул изменился. Обновите проверку.');
   }
   try{
@@ -393,7 +395,7 @@ async function saveTransit(ctx,plan,read,write,progress){
         const state=remote.graph?.blocks?.find(b=>b.id===uncertain.b.id)?.data;
         if(!transitEqual(state,uncertain.data))throw Error();
         const current=await read(path);
-        if(current.revision!==saved.revision||current.protected||current.flow_usage_count!==1)throw Error();
+        if(current.revision!==saved.revision||current.protected)throw Error();
         const graph=nativeGraph(current.graph);
         const block=graph.blocks.find(b=>b.id===row.b.id);
         if(!block||!transitEqual(block.data,row.wanted))throw Error();
@@ -433,7 +435,7 @@ async function writeTransit(ctx,plan,read,write,progress){
     let body=edited;
     if(group){
       const g=await read(path);
-      if(group.revision!==g.revision||g.protected||g.flow_usage_count!==1)throw Error('Пул изменился. Обновите проверку.');
+      if(group.revision!==g.revision||g.protected)throw Error('Пул изменился. Обновите проверку.');
       body={name:g.name,type:g.type,policy:g.policy,members:g.members,graph:edited,expected_revision:g.revision};
     }else headers['X-Axottle-Graph-Stamp']=ctx.graph.id+'@'+ctx.graph.updated_at;
     let cause;

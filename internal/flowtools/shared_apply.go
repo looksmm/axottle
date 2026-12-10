@@ -132,8 +132,14 @@ type nodeMeta struct {
 	ID              string
 	Name            string
 	IP              string
+	IPv6            string
 	Domain          string
 	RemnawaveNodeID string
+}
+
+type bundleBalancerSettings struct {
+	Strategy   map[string]any `json:"strategy,omitempty"`
+	PingConfig map[string]any `json:"pingConfig,omitempty"`
 }
 
 type bundleMeta struct {
@@ -144,6 +150,7 @@ type bundleMeta struct {
 	InternalSquadID   string
 	DraftVersionID    string
 	ActiveVersionID   string
+	BalancerSettings  bundleBalancerSettings
 }
 
 // SharedTransitCompileRewrite detects when a compiled Flow plan can be applied
@@ -383,7 +390,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	if err != nil {
 		return true, fmt.Errorf("load nodes: %w", err)
 	}
-	apiURL, apiToken, err := loadRemnawaveConnection(ctx, s.Database, project)
+	connID, apiURL, apiToken, err := loadRemnawaveConnection(ctx, s.Database, project)
 	if err != nil {
 		return true, fmt.Errorf("load remnawave connection: %w", err)
 	}
@@ -442,11 +449,14 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		pushedExits = exitRows
 	}
 
-	// 1. Rebind all transit outbounds in entry profile to the live exit node inbounds.
+	// 1. Rebind all transit outbounds in entry profile to the live exit node inbounds
+	//    and apply bundle-level balancer strategy settings if configured.
 	entryOutbounds, entryRules, entryBalancers, entryObsSelectors, err := rebindTransitOutbounds(entryProfile, transitProfile, activeTransit, nodesByID)
 	if err != nil {
 		return true, err
 	}
+	entryBalancers = applyBundleBalancerStrategy(entryBalancers, bundle.BalancerSettings)
+	desiredPingConfig, hasExplicitPingConfig := resolveBundlePingConfig(entryProfile, bundle.BalancerSettings)
 
 	// 1b. Ensure UFW on every referenced transit node allows traffic from every entry node
 	//     (and Anywhere when directClientAccess / inject_hosts mode is enabled).
@@ -513,7 +523,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			"log": map[string]any{"loglevel": "warning", "dnsLog": false},
 			"dns": map[string]any{
 				"servers":       []any{"1.1.1.1", "9.9.9.9"},
-				"queryStrategy": "UseIPv4",
+				"queryStrategy": "UseIP",
 			},
 			"inbounds":  []any{rawInbound},
 			"outbounds": entryOutbounds,
@@ -522,6 +532,14 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 				"rules":          nodeRules,
 				"balancers":      entryBalancers,
 			},
+		}
+		if len(desiredPingConfig) > 0 {
+			nodeFragment["burstObservatory"] = map[string]any{
+				"pingConfig": desiredPingConfig,
+			}
+			if hasExplicitPingConfig {
+				nodeFragment["_explicitPingConfig"] = true
+			}
 		}
 
 		// Inspect current node binding in Remnawave.
@@ -649,6 +667,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		}
 		xhttpPath := extractXHTTPPath(rawInbound)
 
+		delete(nodeFragment, "_explicitPingConfig")
 		fragBytes, _ := json.Marshal(nodeFragment)
 		outTags := make([]string, 0, len(entryOutbounds))
 		for _, o := range entryOutbounds {
@@ -728,7 +747,8 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		pe.HostUUID = hostUUID
 	}
 
-	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied".
+	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied" and
+	//    Xray JSON (pointjson) sees the published host points immediately.
 	newVersionID, newVersionNum, err := commitSharedTransitApply(ctx, s.Database, commitParams{
 		Project:      project,
 		Flow:         flow,
@@ -738,6 +758,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		DraftGraph:   draftGraphRaw,
 		Actor:        actor,
 		RequestID:    requestID,
+		ConnectionID: connID,
 		PushedNodes:  pushed,
 		PushedExits:  pushedExits,
 		TransitCount: len(activeTransit),
@@ -914,7 +935,28 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 		}
 
 		nm := nodes[targetNodeID]
-		addr := nm.Domain
+		// Preserve IPv6 cascade dialing when sendThrough is an IPv6 address (or when the
+		// compiled outbound explicitly dials an IPv6 literal) so Xray connects over IPv6
+		// while keeping realitySettings.serverName as the node's TLS SNI domain.
+		sendThrough := stringVal(o["sendThrough"])
+		wantIPv6 := false
+		if sendThrough != "" {
+			if stIP, pErr := netip.ParseAddr(strings.TrimSpace(sendThrough)); pErr == nil && stIP.Is6() {
+				wantIPv6 = true
+			}
+		}
+		if curAddr := stringVal(vnext["address"]); curAddr != "" {
+			if curIP, pErr := netip.ParseAddr(strings.TrimSpace(curAddr)); pErr == nil && curIP.Is6() {
+				wantIPv6 = true
+			}
+		}
+		addr := ""
+		if wantIPv6 && nm.IPv6 != "" {
+			addr = nm.IPv6
+		}
+		if addr == "" {
+			addr = nm.Domain
+		}
 		if addr == "" {
 			addr = nm.IP
 		}
@@ -1043,7 +1085,7 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	merged["log"] = map[string]any{"loglevel": "warning", "dnsLog": false}
 	merged["dns"] = map[string]any{
 		"servers":       []any{"1.1.1.1", "9.9.9.9"},
-		"queryStrategy": "UseIPv4",
+		"queryStrategy": "UseIP",
 	}
 
 	newOutTags := map[string]bool{}
@@ -1282,7 +1324,9 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	}
 
 	// 5. RU-5-style burstObservatory: ALWAYS monitor 100% of VLESS exit outbounds
-	//    so no leastPing / leastLoad balancer can ever be blind.
+	//    so no leastPing / leastLoad balancer can ever be blind, and honor the
+	//    Flow's configured pingConfig (sampling, interval, timeout, httpMethod,
+	//    destination, connectivity) instead of hardcoding values.
 	selSet := map[string]bool{}
 	var allVlessTags []any
 	for _, item := range finalOutbounds {
@@ -1297,19 +1341,95 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		}
 	}
 	if len(allVlessTags) > 0 {
+		var existingPing map[string]any
+		if exObs, ok := merged["burstObservatory"].(map[string]any); ok {
+			if pc, ok := exObs["pingConfig"].(map[string]any); ok {
+				existingPing = cloneMap(pc)
+			}
+		}
+		var fragPing map[string]any
+		if fObs, ok := fragment["burstObservatory"].(map[string]any); ok {
+			if pc, ok := fObs["pingConfig"].(map[string]any); ok {
+				fragPing = cloneMap(pc)
+			}
+		}
+		explicitFrag, _ := fragment["_explicitPingConfig"].(bool)
+		pingCfg := map[string]any{
+			"destination": "https://connectivitycheck.gstatic.com/generate_204",
+			"interval":    "30s",
+			"timeout":     "5s",
+			"sampling":    3,
+			"httpMethod":  "GET",
+		}
+		if explicitFrag && len(fragPing) > 0 {
+			for k, v := range fragPing {
+				pingCfg[k] = v
+			}
+		} else if len(existingPing) > 0 {
+			// Preserve an existing custom pingConfig on shared entry nodes when another Flow
+			// with default {} balancer_settings_json is applied.
+			for k, v := range existingPing {
+				pingCfg[k] = v
+			}
+		} else if len(fragPing) > 0 {
+			for k, v := range fragPing {
+				pingCfg[k] = v
+			}
+		}
 		merged["burstObservatory"] = map[string]any{
-			"pingConfig": map[string]any{
-				"destination": "https://connectivitycheck.gstatic.com/generate_204",
-				"interval":    "30s",
-				"timeout":     "5s",
-				"sampling":    10,
-				"httpMethod":  "GET",
-			},
+			"pingConfig":      pingCfg,
 			"subjectSelector": allVlessTags,
 		}
 	}
 
 	return merged, activeTag, nil
+}
+
+func applyBundleBalancerStrategy(balancers []any, cfg bundleBalancerSettings) []any {
+	if len(cfg.Strategy) == 0 {
+		return balancers
+	}
+	stType := stringVal(cfg.Strategy["type"])
+	if stType == "" {
+		return balancers
+	}
+	out := make([]any, 0, len(balancers))
+	for _, b := range balancers {
+		bm := cloneMap(b)
+		if bm == nil {
+			continue
+		}
+		bm["strategy"] = cloneMap(cfg.Strategy)
+		out = append(out, bm)
+	}
+	return out
+}
+
+func resolveBundlePingConfig(entryProfile *compiledProfile, cfg bundleBalancerSettings) (map[string]any, bool) {
+	out := map[string]any{}
+	if entryProfile != nil {
+		if obs, ok := entryProfile.Body["burstObservatory"].(map[string]any); ok {
+			if pc, ok := obs["pingConfig"].(map[string]any); ok {
+				for k, v := range pc {
+					if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+						continue
+					}
+					out[k] = v
+				}
+			}
+		}
+	}
+	explicit := false
+	if len(cfg.PingConfig) > 0 {
+		for k, v := range cfg.PingConfig {
+			if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			out[k] = v
+			explicit = true
+		}
+	}
+	return out, explicit
 }
 
 func ru5SafetyBlockRules() []map[string]any {
@@ -1694,12 +1814,17 @@ func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active 
 
 func loadBundleMeta(ctx context.Context, db *sql.DB, project, flow string) (bundleMeta, error) {
 	var b bundleMeta
+	var balRaw string
 	err := db.QueryRowContext(ctx, `
 		SELECT id, name, coalesce(display_name,''), coalesce(server_description,''),
-		       coalesce(internal_squad_id,''), coalesce(draft_version_id,''), coalesce(active_version_id,'')
+		       coalesce(internal_squad_id,''), coalesce(draft_version_id,''), coalesce(active_version_id,''),
+		       coalesce(balancer_settings_json::text, '{}')
 		FROM connection_bundles WHERE id=$1 AND project_id=$2`,
 		flow, project,
-	).Scan(&b.ID, &b.Name, &b.DisplayName, &b.ServerDescription, &b.InternalSquadID, &b.DraftVersionID, &b.ActiveVersionID)
+	).Scan(&b.ID, &b.Name, &b.DisplayName, &b.ServerDescription, &b.InternalSquadID, &b.DraftVersionID, &b.ActiveVersionID, &balRaw)
+	if err == nil && balRaw != "" && balRaw != "{}" {
+		_ = json.Unmarshal([]byte(balRaw), &b.BalancerSettings)
+	}
 	return b, err
 }
 
@@ -1732,8 +1857,14 @@ func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (str
 
 func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[string]nodeMeta, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, coalesce(name,''), coalesce(ip,''), coalesce(domain,''), coalesce(remnawave_node_id,'')
-		FROM nodes WHERE project_id=$1 AND status <> 'removed'`, project)
+		SELECT n.id, coalesce(n.name,''), coalesce(n.ip,''), coalesce(n.domain,''), coalesce(n.remnawave_node_id,''),
+		       coalesce((
+		         SELECT i.ip FROM node_ips i
+		         WHERE i.node_id = n.id AND i.family = 'v6' AND i.present = true AND coalesce(i.standby, false) = false
+		           AND (i.ip LIKE '2%' OR i.ip LIKE '3%')
+		         ORDER BY i.is_primary DESC, i.last_seen_at DESC LIMIT 1
+		       ), '')
+		FROM nodes n WHERE n.project_id=$1 AND n.status <> 'removed'`, project)
 	if err != nil {
 		return nil, err
 	}
@@ -1741,16 +1872,16 @@ func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[stri
 	out := map[string]nodeMeta{}
 	for rows.Next() {
 		var n nodeMeta
-		if rows.Scan(&n.ID, &n.Name, &n.IP, &n.Domain, &n.RemnawaveNodeID) == nil {
+		if rows.Scan(&n.ID, &n.Name, &n.IP, &n.Domain, &n.RemnawaveNodeID, &n.IPv6) == nil {
 			out[n.ID] = n
 		}
 	}
 	return out, nil
 }
 
-func loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (apiURL, token string, err error) {
-	err = db.QueryRowContext(ctx, `SELECT api_url, api_token_encrypted FROM remnawave_connections WHERE project_id=$1 LIMIT 1`, project).Scan(&apiURL, &token)
-	return apiURL, strings.TrimSpace(token), err
+func loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (connID, apiURL, token string, err error) {
+	err = db.QueryRowContext(ctx, `SELECT id, api_url, api_token_encrypted FROM remnawave_connections WHERE project_id=$1 LIMIT 1`, project).Scan(&connID, &apiURL, &token)
+	return strings.TrimSpace(connID), apiURL, strings.TrimSpace(token), err
 }
 
 func hasOtherActiveFlowOnNode(ctx context.Context, db *sql.DB, project, nodeID, excludeFlow string) bool {
@@ -1833,6 +1964,7 @@ type commitParams struct {
 	DraftGraph   string
 	Actor        string
 	RequestID    string
+	ConnectionID string
 	PushedNodes  any
 	PushedExits  []pushedExitRow
 	TransitCount int
@@ -1931,15 +2063,17 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 			return "", 0, err
 		}
 
-		// Record generated Remnawave resources.
+		// Record generated Remnawave resources with full pointjson metadata
+		// (connection_id, local_ref, inbound_tag, profile_uuid, ownership) so the
+		// Xray JSON editor in Flow Settings discovers every published point immediately.
 		for _, res := range []struct {
 			typ  string
 			id   string
 			meta map[string]any
 		}{
-			{"remnawave_config_profile", r.ProfileUUID, map[string]any{"name": r.ProfileName, "node_id": r.NodeID, "role": "entry"}},
-			{"remnawave_host", r.HostUUID, map[string]any{"name": r.HostRemark, "address": r.HostAddress, "port": r.HostPort, "role": "standard", "node_id": r.NodeID, "inbound_uuid": r.InboundUUID}},
-			{"remnawave_node", r.RemnaNodeID, map[string]any{"node_id": r.NodeID, "role": "entry", "configured": true}},
+			{"remnawave_config_profile", r.ProfileUUID, map[string]any{"name": r.ProfileName, "node_id": r.NodeID, "role": "entry", "connection_id": p.ConnectionID}},
+			{"remnawave_host", r.HostUUID, map[string]any{"name": r.HostRemark, "address": r.HostAddress, "port": r.HostPort, "role": "standard", "node_id": r.NodeID, "local_ref": r.NodeID, "inbound_tag": r.InboundTag, "inbound_uuid": r.InboundUUID, "profile_uuid": r.ProfileUUID, "connection_id": p.ConnectionID}},
+			{"remnawave_node", r.RemnaNodeID, map[string]any{"node_id": r.NodeID, "role": "entry", "configured": true, "connection_id": p.ConnectionID}},
 		} {
 			if res.id == "" {
 				continue
@@ -1948,8 +2082,8 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 			_, _ = rand.Read(rid[:])
 			mBytes, _ := json.Marshal(res.meta)
 			_, _ = tx.ExecContext(ctx, `
-				INSERT INTO flow_generated_resources (id, bundle_id, version_id, resource_type, resource_id, last_synced_at, metadata_json)
-				VALUES ($1,$2,$3,$4,$5,now(),$6::jsonb)`,
+				INSERT INTO flow_generated_resources (id, bundle_id, version_id, resource_type, resource_id, ownership, last_synced_at, metadata_json)
+				VALUES ($1,$2,$3,$4,$5,'managed_by_flow_builder',now(),$6::jsonb)`,
 				hex.EncodeToString(rid[:]), p.Flow, versionID, res.typ, res.id, string(mBytes),
 			)
 		}

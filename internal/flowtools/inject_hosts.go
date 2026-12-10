@@ -298,13 +298,19 @@ func injectTagPrefix(flowID, suffix string) string {
 	return "AXO_" + strings.ToUpper(shortIDPrefix(flowID)) + "_" + strings.ToUpper(suffix) + "_"
 }
 
-func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) map[string]any {
+func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, balCfg bundleBalancerSettings) map[string]any {
 	prefix := injectHostPrefix(flowID)
 	hasDirect := mode == ConfiguratorModeInjectHosts && len(topo.PrimaryExits) > 0
 	hasRelays := len(topo.Relays) > 0
 	hasAI := mode == ConfiguratorModeInjectHosts && len(topo.AIDomains) > 0 && (len(topo.AIExits) > 0 || hasRelays)
 	hasAIDirect := hasAI && len(topo.AIExits) > 0
 	hasAIRelays := hasAI && hasRelays
+
+	strategy := map[string]any{"type": "leastPing"}
+	if len(balCfg.Strategy) > 0 && stringVal(balCfg.Strategy["type"]) != "" {
+		strategy = cloneMap(balCfg.Strategy)
+	}
+	cloneStrategy := func() map[string]any { return cloneMap(strategy) }
 
 	tagD := injectTagPrefix(flowID, "D")
 	tagR := injectTagPrefix(flowID, "R")
@@ -371,13 +377,13 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 			map[string]any{
 				"tag":         "axo-primary",
 				"selector":    []any{tagD},
-				"strategy":    map[string]any{"type": "leastPing"},
+				"strategy":    cloneStrategy(),
 				"fallbackTag": "axo-to-reserve",
 			},
 			map[string]any{
 				"tag":         "axo-reserve",
 				"selector":    []any{tagR},
-				"strategy":    map[string]any{"type": "leastPing"},
+				"strategy":    cloneStrategy(),
 				"fallbackTag": "axo-block",
 			},
 		)
@@ -385,7 +391,7 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 		balancers = append(balancers, map[string]any{
 			"tag":         "axo-primary",
 			"selector":    []any{tagD},
-			"strategy":    map[string]any{"type": "leastPing"},
+			"strategy":    cloneStrategy(),
 			"fallbackTag": "axo-block",
 		})
 	} else {
@@ -393,7 +399,7 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 		balancers = append(balancers, map[string]any{
 			"tag":         "axo-primary",
 			"selector":    []any{tagR},
-			"strategy":    map[string]any{"type": "leastPing"},
+			"strategy":    cloneStrategy(),
 			"fallbackTag": "axo-block",
 		})
 	}
@@ -408,13 +414,13 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 			map[string]any{
 				"tag":         "axo-ai",
 				"selector":    []any{tagAID},
-				"strategy":    map[string]any{"type": "leastPing"},
+				"strategy":    cloneStrategy(),
 				"fallbackTag": "axo-ai-to-reserve",
 			},
 			map[string]any{
 				"tag":         "axo-ai-reserve",
 				"selector":    []any{tagAIR},
-				"strategy":    map[string]any{"type": "leastPing"},
+				"strategy":    cloneStrategy(),
 				"fallbackTag": "axo-block",
 			},
 		)
@@ -427,14 +433,14 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 		balancers = append(balancers, map[string]any{
 			"tag":         "axo-ai",
 			"selector":    []any{tagAID},
-			"strategy":    map[string]any{"type": "leastPing"},
+			"strategy":    cloneStrategy(),
 			"fallbackTag": "axo-block",
 		})
 	} else if hasAIRelays {
 		balancers = append(balancers, map[string]any{
 			"tag":         "axo-ai",
 			"selector":    []any{tagAIR},
-			"strategy":    map[string]any{"type": "leastPing"},
+			"strategy":    cloneStrategy(),
 			"fallbackTag": "axo-block",
 		})
 	}
@@ -491,7 +497,7 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 		map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "axo-primary"},
 	)
 
-	return map[string]any{
+	doc := map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
 		"dns": map[string]any{
 			"tag":           "axo-dns",
@@ -526,12 +532,6 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 			},
 		},
 		"outbounds": outbounds,
-		"observatory": map[string]any{
-			"probeURL":          "https://connectivitycheck.gstatic.com/generate_204",
-			"probeInterval":     "10s",
-			"enableConcurrency": true,
-			"subjectSelector":   obsSelectors,
-		},
 		"routing": map[string]any{
 			"domainStrategy": "AsIs",
 			"balancers":      balancers,
@@ -541,6 +541,37 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology) m
 			"injectHosts": injectList,
 		},
 	}
+
+	// Propagate Flow's balancer pingConfig (sampling, interval, timeout, httpMethod,
+	// destination, connectivity) into burstObservatory when explicitly configured
+	// or when leastLoad is selected; otherwise use fast 10s client observatory.
+	if len(balCfg.PingConfig) > 0 || stringVal(strategy["type"]) == "leastLoad" {
+		pc := map[string]any{
+			"destination": "https://connectivitycheck.gstatic.com/generate_204",
+			"interval":    "30s",
+			"timeout":     "3s",
+			"sampling":    3,
+			"httpMethod":  "GET",
+		}
+		for k, v := range balCfg.PingConfig {
+			if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			pc[k] = v
+		}
+		doc["burstObservatory"] = map[string]any{
+			"pingConfig":      pc,
+			"subjectSelector": obsSelectors,
+		}
+	} else {
+		doc["observatory"] = map[string]any{
+			"probeURL":          "https://connectivitycheck.gstatic.com/generate_204",
+			"probeInterval":     "10s",
+			"enableConcurrency": true,
+			"subjectSelector":   obsSelectors,
+		}
+	}
+	return doc
 }
 
 func buildServerBalancerTemplate() map[string]any {
@@ -734,7 +765,7 @@ func reconcileConfiguratorClientDelivery(
 		}
 
 		tplName := "AXO-" + strings.ToUpper(shortIDPrefix(flowID)) + "-inject"
-		tplDoc := buildInjectHostsTemplate(flowID, mode, topo)
+		tplDoc := buildInjectHostsTemplate(flowID, mode, topo, bundle.BalancerSettings)
 		templateUUID, err = rw.upsertTemplate(ctx, tplName, tplDoc)
 		if err != nil {
 			return "", 0, fmt.Errorf("upsert injectHosts template %s: %w", tplName, err)
