@@ -506,6 +506,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.config.Application.ServeHTTP(w, request)
 			return
 		}
+		if (s.apiPlane != nil || s.agentPlane != nil) && (strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/agent/")) {
+			log.Printf("[native-engine] unhandled %s %s", r.Method, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Axottle-Engine", "native-go")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+			return
+		}
 		http.Error(w, "Axottle core is running; the engine is not configured", http.StatusServiceUnavailable)
 		return
 	}

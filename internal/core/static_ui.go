@@ -51,11 +51,24 @@ func (h *staticUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reqPath := path.Clean("/" + r.URL.Path)
 
-	// 1. Direct exact file match (JS chunks, CSS, images, fonts, RSC .txt, /install/axottle-agent.sh)
+	// 1. Direct exact file match (JS chunks, CSS, images, fonts, RSC .txt, /install/axottle-agent.sh).
+	// Next.js static export emits dynamic chunk directories with percent-encoded brackets
+	// (e.g. %5Bid%5D, %5Bsection%5D) while Go's r.URL.Path auto-decodes them to [id], [section].
+	// Try decoded path, raw escaped path, and bracket-escaped path so both layouts resolve cleanly.
 	if reqPath != "/" {
-		if full, _, ok := h.resolvePath(reqPath); ok {
-			h.serveFile(w, r, full, reqPath)
-			return
+		fileCandidates := []string{reqPath}
+		if esc := path.Clean("/" + r.URL.EscapedPath()); esc != reqPath {
+			fileCandidates = append(fileCandidates, esc)
+		}
+		if strings.ContainsAny(reqPath, "[]") {
+			bracketEsc := strings.NewReplacer("[", "%5B", "]", "%5D").Replace(reqPath)
+			fileCandidates = append(fileCandidates, bracketEsc)
+		}
+		for _, cand := range fileCandidates {
+			if full, _, ok := h.resolvePath(cand); ok {
+				h.serveFile(w, r, full, reqPath)
+				return
+			}
 		}
 	}
 
@@ -94,6 +107,8 @@ func (h *staticUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			candidates = append(candidates, "/new/connection-units/_.html")
 		} else if strings.HasPrefix(trimmed, "/new/nodes/") {
 			candidates = append(candidates, "/new/nodes/_.html")
+		} else if strings.HasPrefix(trimmed, "/new/support/") {
+			candidates = append(candidates, "/new/support/tickets.html")
 		}
 		candidates = append(candidates, "/index.html")
 	}

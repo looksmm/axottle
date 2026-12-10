@@ -826,27 +826,39 @@ func (a *APIPlane) loadNodeGroupDoc(ctx context.Context, gid string) (map[string
 	}
 
 	members := make([]map[string]any, 0)
+	healthyCount := 0
+	eligibleCount := 0
 	mRows, err := a.db.QueryContext(ctx, `
-		SELECT m.node_id, m.enabled, m.drained, m.priority, m.weight, coalesce(n.name,''), coalesce(n.ip,''), coalesce(n.domain,'')
+		SELECT m.node_id, m.enabled, m.drained, m.priority, m.weight,
+		       coalesce(n.name,''), coalesce(n.ip,''), coalesce(n.domain,''),
+		       coalesce(a.status,'offline')
 		FROM node_group_members m
 		LEFT JOIN nodes n ON n.id = m.node_id
+		LEFT JOIN agents a ON a.node_id = m.node_id
 		WHERE m.group_id = $1
 		ORDER BY m.priority ASC, n.name ASC`, gid)
 	if err == nil {
 		for mRows.Next() {
-			var nid, nname, nip, ndom string
+			var nid, nname, nip, ndom, agSt string
 			var enabled, drained bool
 			var prio, weight int
-			if mRows.Scan(&nid, &enabled, &drained, &prio, &weight, &nname, &nip, &ndom) == nil {
+			if mRows.Scan(&nid, &enabled, &drained, &prio, &weight, &nname, &nip, &ndom, &agSt) == nil {
+				if enabled && !drained {
+					eligibleCount++
+					if agSt == "online" {
+						healthyCount++
+					}
+				}
 				members = append(members, map[string]any{
-					"node_id":   nid,
-					"enabled":   enabled,
-					"drained":   drained,
-					"priority":  prio,
-					"weight":    weight,
-					"node_name": nname,
-					"ip":        nip,
-					"domain":    ndom,
+					"node_id":      nid,
+					"enabled":      enabled,
+					"drained":      drained,
+					"priority":     prio,
+					"weight":       weight,
+					"node_name":    nname,
+					"ip":           nip,
+					"domain":       ndom,
+					"agent_status": agSt,
 				})
 			}
 		}
@@ -861,18 +873,23 @@ func (a *APIPlane) loadNodeGroupDoc(ctx context.Context, gid string) (map[string
 	revision := hex.EncodeToString(revSum[:16])
 
 	return map[string]any{
-		"id":               gid,
-		"name":             name,
-		"description":      desc,
-		"type":             typ,
-		"project_id":       projID,
-		"policy":           policy,
-		"graph":            graph,
-		"members":          members,
-		"flow_usage_count": usageCount,
-		"revision":         revision,
-		"created_at":       created,
-		"updated_at":       updated,
+		"id":                      gid,
+		"name":                    name,
+		"description":             desc,
+		"type":                    typ,
+		"project_id":              projID,
+		"policy":                  policy,
+		"graph":                   graph,
+		"members":                 members,
+		"member_count":            len(members),
+		"eligible_count":          eligibleCount,
+		"healthy_count":           healthyCount,
+		"healthy_runtime_members": healthyCount,
+		"usage_count":             usageCount,
+		"flow_usage_count":        usageCount,
+		"revision":                revision,
+		"created_at":              created,
+		"updated_at":              updated,
 	}, projID, nil
 }
 
@@ -907,7 +924,7 @@ func (a *APIPlane) handleListNodeGroups(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"groups": list, "node_groups": list, "items": list})
+	writeJSON(w, http.StatusOK, map[string]any{"groups": list, "node_groups": list, "items": list, "count": len(list)})
 }
 
 func (a *APIPlane) handleGetNodeGroup(w http.ResponseWriter, r *http.Request, gid string) {

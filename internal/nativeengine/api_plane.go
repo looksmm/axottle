@@ -229,6 +229,12 @@ func (a *APIPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 	if a.handleFlows(w, r) {
 		return true
 	}
+	if a.handleRemnawaveFull(w, r) {
+		return true
+	}
+	if a.handleFullEngineCompat(w, r) {
+		return true
+	}
 	return false
 }
 

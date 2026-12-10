@@ -91,6 +91,11 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 	hasUnapplied := activeVer == "" || (draftVer != "" && activeVer != draftVer && status != "applied")
 	var nodeCount int
 	_ = a.db.QueryRowContext(ctx, `SELECT count(DISTINCT node_id) FROM connection_bundle_nodes WHERE bundle_id = $1`, flowID).Scan(&nodeCount)
+	var appliedNodes int
+	_ = a.db.QueryRowContext(ctx, `SELECT count(DISTINCT node_id) FROM node_config_contributions WHERE bundle_id = $1 AND status = 'active'`, flowID).Scan(&appliedNodes)
+	if nodeCount == 0 && appliedNodes > 0 {
+		nodeCount = appliedNodes
+	}
 
 	return map[string]any{
 		"id":                 flowID,
@@ -109,6 +114,9 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 		"metadata":           meta,
 		"balancer_settings":  bal,
 		"node_count":         nodeCount,
+		"nodes_count":        nodeCount,
+		"applied_nodes":      appliedNodes,
+		"routes_healthy":     status == "applied" || appliedNodes > 0,
 		"state": map[string]any{
 			"applied": map[string]any{
 				"transition": "idle",
@@ -163,6 +171,7 @@ func (a *APIPlane) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		"connection_units": list,
 		"units":            list,
 		"items":            list,
+		"count":            len(list),
 	})
 }
 

@@ -24,6 +24,8 @@ func TestStaticUIHandlerRoutesAndFlowToolsInjection(t *testing.T) {
 	mustWrite("new/connection-units/_.html", "<html><head></head><body>flow-editor</body></html>")
 	mustWrite("new/nodes/_.html", "<html><head></head><body>node-view</body></html>")
 	mustWrite("_next/static/chunks/app.js", "console.log('ok');")
+	mustWrite("_next/static/chunks/app/new/connection-units/%5Bid%5D/page-test.js", "console.log('flow-id-chunk');")
+	mustWrite("_next/static/chunks/app/new/nodes/%5Bid%5D/page-node.js", "console.log('node-id-chunk');")
 	mustWrite("install/axottle-agent.sh", "#!/usr/bin/env bash\necho ok\n")
 
 	h := newStaticUIHandler(dir)
@@ -50,6 +52,19 @@ func TestStaticUIHandlerRoutesAndFlowToolsInjection(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_next/static/chunks/missing.js", nil))
 	if rec.Code != 404 {
 		t.Fatalf("expected 404 for missing chunk, got %d", rec.Code)
+	}
+
+	// Percent-encoded dynamic Next.js chunks (%5Bid%5D) resolve both via encoded and decoded URLs
+	for _, u := range []string{
+		"/_next/static/chunks/app/new/connection-units/%5Bid%5D/page-test.js",
+		"/_next/static/chunks/app/new/connection-units/[id]/page-test.js",
+		"/_next/static/chunks/app/new/nodes/%5Bid%5D/page-node.js",
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+			t.Fatalf("expected 200 immutable for dynamic chunk %s, got code=%d body=%q", u, rec.Code, rec.Body.String())
+		}
 	}
 
 	// Installer script served with shell content-type

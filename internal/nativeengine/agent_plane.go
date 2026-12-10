@@ -206,6 +206,14 @@ func (p *AgentPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 	case r.Method == http.MethodPost && path == "/agent/v1/identity":
 		p.handleIdentity(w, r)
 		return true
+	case r.Method == http.MethodGet && path == "/agent/v1/qos-overrides":
+		if _, ok := p.authenticate(r); !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return true
+		}
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusOK, map[string]any{"overrides": []any{}})
+		return true
 	default:
 		return false
 	}
