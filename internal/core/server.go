@@ -300,6 +300,19 @@ func publicPathAllowed(u *url.URL) bool {
 	return false
 }
 
+func (s *Server) serveApplication(w http.ResponseWriter, request *http.Request) {
+	// Forward only the scheme and peer already validated by proxyRequest.
+	for _, key := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "X-Forwarded-Proto"} {
+		request.Header.Del(key)
+	}
+	request.Header.Set("X-Forwarded-Proto", request.URL.Scheme)
+	s.config.Application.ServeHTTP(w, request)
+}
+
+func commonAPIRoute(path string) bool {
+	return path == "/api/v1/setup/admin" || path == "/api/v1/setup/status"
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Internal routes are only reachable over the engine's socket, never via
 	// the public proxy, including unrecognised future internal endpoints.
@@ -371,6 +384,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.agentPlane.Handle(w, request) {
 			return
 		}
+	}
+	if s.config.Application != nil && commonAPIRoute(r.URL.Path) {
+		s.serveApplication(w, request)
+		return
 	}
 	if s.apiPlane != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
 		if strings.HasSuffix(r.URL.Path, "/tasks/sync") {
@@ -516,14 +533,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.config.Application != nil {
-			request := s.proxyRequest(r)
-			// The local API must see only forwarding data verified against the
-			// transport peer, just like the Unix engine proxy does.
-			for _, key := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "X-Forwarded-Proto"} {
-				request.Header.Del(key)
-			}
-			request.Header.Set("X-Forwarded-Proto", request.URL.Scheme)
-			s.config.Application.ServeHTTP(w, request)
+			s.serveApplication(w, request)
 			return
 		}
 		if (s.apiPlane != nil || s.agentPlane != nil) && (strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/agent/")) {

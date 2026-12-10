@@ -128,7 +128,7 @@ func run() error {
 		proxies = strings.Split(trusted, ",")
 	}
 	coreConfig := core.Config{SourceEngine: version.EngineRequired == "source", Version: version.Current(), EngineSocket: socket, TrustedProxies: proxies, DatabaseURL: os.Getenv("AXOTTLE_DB_URL"), StaticUIDir: staticUIDir}
-	if socket == "" && staticUIDir == "" {
+	if socket == "" || (!coreConfig.SourceEngine && coreConfig.DatabaseURL != "") {
 		databaseURL := os.Getenv("AXOTTLE_DB_URL")
 		if databaseURL == "" {
 			databaseURL = "postgres://axottle:axottle_dev@localhost:5432/axottle?sslmode=disable"
@@ -147,7 +147,10 @@ func run() error {
 			return err
 		}
 		defer app.Close()
-		coreConfig.Application, coreConfig.Readiness = app, app.Ready
+		coreConfig.Application = app
+		if socket == "" {
+			coreConfig.Readiness = app.Ready
+		}
 	}
 	handler, err := core.New(coreConfig)
 	if err != nil {

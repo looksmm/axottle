@@ -15,9 +15,6 @@ import (
 func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool {
 	p := r.URL.Path
 	switch {
-	case r.Method == http.MethodGet && p == "/api/v1/setup/status":
-		a.handleSetupStatus(w, r)
-		return true
 	case r.Method == http.MethodPost && p == "/api/v1/client-events":
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		w.WriteHeader(http.StatusNoContent)
@@ -125,22 +122,6 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 		}
 	}
 	return false
-}
-
-func (a *APIPlane) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	var count int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT count(*) FROM admins`).Scan(&count); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
-		return
-	}
-	complete := count > 0
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"setup_complete": complete,
-		"needs_setup":    !complete,
-		"has_admin":      complete,
-		"sealed":         complete,
-	})
 }
 
 func (a *APIPlane) handleAgentReleaseLatest(w http.ResponseWriter, r *http.Request) {

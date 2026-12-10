@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/looksmm/axottle/internal/audit"
 	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/core"
 )
 
 func standaloneDB(t *testing.T) (*Server, Config) {
@@ -201,25 +201,52 @@ func TestStandaloneCoreWithoutPrivateTablesDB(t *testing.T) {
 }
 
 func TestConcurrentStandaloneBootstrapDB(t *testing.T) {
-	s, _ := standaloneDB(t)
-	var wg sync.WaitGroup
-	results := make(chan error, 2)
-	for _, name := range []string{"first", "second"} {
-		wg.Add(1)
-		go func() { defer wg.Done(); results <- s.setup.CreateAdmin(t.Context(), name, "parallel-password") }()
+	s, cfg := standaloneDB(t)
+	public := func(app *Server) *core.Server {
+		h, err := core.New(core.Config{Version: "test", DatabaseURL: cfg.DatabaseURL, Application: app})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+		return h
 	}
-	wg.Wait()
-	close(results)
-	success := 0
-	for err := range results {
-		if err == nil {
-			success++
-		} else {
-			t.Logf("bootstrap refusal: %v", err)
+	h := public(s)
+	create := func(h http.Handler, username, token string) int {
+		r := httptest.NewRequest("POST", "/api/v1/setup/admin", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"parallel-password"}`, username)))
+		r.Header.Set("X-Axottle-Setup-Token", token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	token := s.setupTokenForTest()
+	if got := create(h, "first", ""); got != 403 {
+		t.Fatalf("unconfirmed setup: HTTP %d", got)
+	}
+	results := make(chan int, 2)
+	for _, name := range []string{"first", "second"} {
+		go func() { results <- create(h, name, token) }()
+	}
+	winners := 0
+	for range 2 {
+		switch code := <-results; code {
+		case 201:
+			winners++
+		case 403, 409:
+		default:
+			t.Fatalf("unexpected setup response: HTTP %d", code)
 		}
 	}
-	if success != 1 {
-		t.Fatalf("bootstrap winners=%d", success)
+	var owners int
+	if err := s.db.QueryRow("SELECT count(*) FROM admins WHERE is_bootstrap_superuser").Scan(&owners); err != nil || owners != 1 || winners != 1 {
+		t.Fatalf("owners=%d successful requests=%d error=%v", owners, winners, err)
+	}
+	restarted, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if got := create(public(restarted), "late", token); got != 403 {
+		t.Fatalf("setup after restart: HTTP %d", got)
 	}
 }
 

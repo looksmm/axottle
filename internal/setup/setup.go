@@ -125,12 +125,12 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password string) er
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1616531331)`); err != nil {
 		return err
 	}
-	var count int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM admins").Scan(&count); err != nil {
-		return fmt.Errorf("read bootstrap administrator: %w", err)
+	var sealed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admins) OR EXISTS(SELECT 1 FROM setup_state WHERE key='sealed' AND completed)`).Scan(&sealed); err != nil {
+		return fmt.Errorf("read bootstrap state: %w", err)
 	}
-	if count > 0 {
-		return fmt.Errorf("admin already created")
+	if sealed {
+		return fmt.Errorf("setup is sealed")
 	}
 
 	// The install-time account is the protected bootstrap superuser (§3): full
@@ -154,14 +154,13 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password string) er
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO setup_state(key,completed,data_json,updated_at) VALUES('sealed',TRUE,'{"sealed":true}'::jsonb,NOW()) ON CONFLICT(key) DO UPDATE SET completed=TRUE,updated_at=NOW()`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO setup_state(key,completed,data_json,updated_at) VALUES('sealed',TRUE,'{"sealed":true}'::jsonb,NOW()), ('admin',TRUE,jsonb_build_object('username',$1::text),NOW()) ON CONFLICT(key) DO UPDATE SET completed=TRUE,data_json=EXCLUDED.data_json,updated_at=NOW()`, username); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
-	s.markStepComplete(ctx, "admin", map[string]string{"username": username})
 	s.logger.Info("setup: admin created", "username", username)
 	return nil
 }

@@ -24,9 +24,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 
 	// --- Setup & Auth extras ---
 	switch {
-	case r.Method == http.MethodPost && p == "/api/v1/setup/admin":
-		a.handleSetupAdmin(w, r)
-		return true
 	case r.Method == http.MethodPost && p == "/api/v1/auth/change-password":
 		a.handleChangePassword(w, r)
 		return true
@@ -496,43 +493,6 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	}
 
 	return false
-}
-
-func (a *APIPlane) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
-	var count int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT count(*) FROM admins`).Scan(&count); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
-		return
-	}
-	if count > 0 {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "setup is already complete"})
-		return
-	}
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := decodeJSONLimit(r, &req, 16<<10); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Password) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password (min 8 chars) are required"})
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "password hash failed"})
-		return
-	}
-	id := "adm_" + randomHex(12)
-	_, err = a.db.ExecContext(r.Context(), `
-		INSERT INTO admins (id, username, password_hash, role, display_name, status, is_bootstrap_superuser, global_projects, permissions, created_at)
-		VALUES ($1, $2, $3, 'admin', $2, 'active', true, true, '["*"]'::jsonb, now())`,
-		id, strings.TrimSpace(req.Username), string(hash),
-	)
-	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "admin already exists"})
-		return
-	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusCreated, map[string]string{"status": "admin created"})
 }
 
 func (a *APIPlane) handleChangePassword(w http.ResponseWriter, r *http.Request) {

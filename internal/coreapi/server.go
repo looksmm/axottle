@@ -256,7 +256,12 @@ func (s *Server) setupStatus(w http.ResponseWriter, r *http.Request) {
 		failure(w, 500, "setup state unavailable")
 		return
 	}
-	respond(w, 200, state)
+	respond(w, 200, struct {
+		*setup.State
+		NeedsSetup bool `json:"needs_setup"`
+		HasAdmin   bool `json:"has_admin"`
+		Sealed     bool `json:"sealed"`
+	}{state, !state.SetupComplete, state.AdminCreated, s.setup.IsSealed(r.Context())})
 }
 func (s *Server) setupAdmin(w http.ResponseWriter, r *http.Request) {
 	if s.setup.IsSealed(r.Context()) {
