@@ -91,3 +91,29 @@ func TestNativeProjectConnectionScopeDB(t *testing.T) {
 	}
 	checkList(token, "", "", 403)
 }
+
+func TestNativeProjectListStandaloneAndInventoryDB(t *testing.T) {
+	p := openNativePanel(t)
+	w := call(p.http, "POST", "/api/v1/projects", `{"name":"First"}`, p.owner, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	check := func(want int) {
+		t.Helper()
+		w := call(p.http, "GET", "/api/v1/projects", "", p.owner, "")
+		var result struct {
+			Projects []struct {
+				Name  string
+				Count *int `json:"node_count"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); w.Code != 200 || err != nil || len(result.Projects) != 1 || result.Projects[0].Name != "First" || result.Projects[0].Count == nil || *result.Projects[0].Count != want {
+			t.Fatalf("want First with %d nodes, got %d %s", want, w.Code, w.Body)
+		}
+	}
+	check(0)
+	if _, err := p.app.db.Exec(`CREATE TABLE nodes(project_id text, status text); INSERT INTO nodes SELECT id,'active' FROM projects; INSERT INTO nodes SELECT id,'removed' FROM projects`); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}

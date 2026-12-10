@@ -411,9 +411,17 @@ func (a *APIPlane) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var hasInventory bool
+	if err := a.db.QueryRowContext(r.Context(), `SELECT to_regclass('nodes') IS NOT NULL`).Scan(&hasInventory); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "inventory unavailable"})
+		return
+	}
+	count := "0"
+	if hasInventory {
+		count = "(SELECT count(*) FROM nodes n WHERE n.project_id = p.id AND n.status <> 'removed')"
+	}
 	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT p.id, p.name, coalesce(p.description,''), p.created_at, p.updated_at,
-		       (SELECT count(*) FROM nodes n WHERE n.project_id = p.id AND n.status <> 'removed') AS node_count
+		SELECT p.id, p.name, coalesce(p.description,''), p.created_at, p.updated_at, `+count+` AS node_count
 		FROM projects p
 		WHERE $1 OR p.id IN (SELECT project_id FROM admin_projects WHERE admin_id = $2)
 		ORDER BY p.created_at ASC`,
