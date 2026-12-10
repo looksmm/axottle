@@ -187,6 +187,7 @@ func applyCertResultToNode(ctx context.Context, db *sql.DB, nodeID string, resul
 	var res struct {
 		Test      bool   `json:"test"`
 		Domain    string `json:"domain"`
+		CertPath  string `json:"cert_path"`
 		ExpiresAt string `json:"expires_at"`
 	}
 	if json.Unmarshal(resultRaw, &res) != nil || res.Test {
@@ -200,19 +201,33 @@ func applyCertResultToNode(ctx context.Context, db *sql.DB, nodeID string, resul
 	if days < 0 {
 		days = 0
 	}
-	dnsJSON, _ := json.Marshal([]string{res.Domain})
-	if res.Domain == "" {
-		dnsJSON = []byte("[]")
+	source := "certbot"
+	if strings.TrimSpace(res.CertPath) != "" {
+		source = "file:" + strings.TrimSpace(res.CertPath)
 	}
-	_, _ = db.ExecContext(ctx, `
-		UPDATE nodes
-		SET cert_issuer = COALESCE(NULLIF(cert_issuer, ''), 'Let''s Encrypt'),
-		    cert_not_after = COALESCE(cert_not_after, $2),
-		    cert_days_left = COALESCE(cert_days_left, $3),
-		    cert_dns_names = COALESCE(cert_dns_names, $4::jsonb),
-		    cert_checked_at = COALESCE(cert_checked_at, now()),
-		    cert_source = COALESCE(NULLIF(cert_source, ''), 'certbot'),
-		    cert_last_error = NULL
-		WHERE id = $1 AND cert_not_after IS NULL`,
-		nodeID, exp, days, string(dnsJSON))
+	domain := strings.TrimSpace(res.Domain)
+	if domain != "" {
+		_, _ = db.ExecContext(ctx, `
+			UPDATE nodes
+			SET cert_issuer = COALESCE(NULLIF(cert_issuer, ''), 'Let''s Encrypt'),
+			    cert_not_after = COALESCE(cert_not_after, $2),
+			    cert_days_left = COALESCE(cert_days_left, $3),
+			    cert_dns_names = CASE WHEN cert_dns_names IS NULL OR cardinality(cert_dns_names)=0 THEN ARRAY[$4]::text[] ELSE cert_dns_names END,
+			    cert_checked_at = COALESCE(cert_checked_at, now()),
+			    cert_source = COALESCE(NULLIF(cert_source, ''), $5),
+			    cert_last_error = NULL
+			WHERE id = $1 AND cert_not_after IS NULL`,
+			nodeID, exp, days, domain, source)
+	} else {
+		_, _ = db.ExecContext(ctx, `
+			UPDATE nodes
+			SET cert_issuer = COALESCE(NULLIF(cert_issuer, ''), 'Let''s Encrypt'),
+			    cert_not_after = COALESCE(cert_not_after, $2),
+			    cert_days_left = COALESCE(cert_days_left, $3),
+			    cert_checked_at = COALESCE(cert_checked_at, now()),
+			    cert_source = COALESCE(NULLIF(cert_source, ''), $4),
+			    cert_last_error = NULL
+			WHERE id = $1 AND cert_not_after IS NULL`,
+			nodeID, exp, days, source)
+	}
 }
