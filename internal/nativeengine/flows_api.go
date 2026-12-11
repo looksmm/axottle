@@ -426,16 +426,22 @@ func (a *APIPlane) handleGetFlowGraph(w http.ResponseWriter, r *http.Request, fl
 	draftVer, _ := doc["draft_version_id"].(string)
 	ctx := r.Context()
 
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "graph unavailable"})
+		return
+	}
+	defer tx.Rollback()
 	var graphID, verID, status, layoutRaw string
 	var updated time.Time
-	err = a.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, coalesce(version_id,''), coalesce(status,'draft'), coalesce(layout_json::text,'{}'), updated_at
 		FROM flow_graphs
 		WHERE bundle_id = $1 AND ($2 = '' OR version_id = $2)
 		ORDER BY updated_at DESC LIMIT 1`, flowID, draftVer,
 	).Scan(&graphID, &verID, &status, &layoutRaw, &updated)
 	if err != nil {
-		err = a.db.QueryRowContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			SELECT id, coalesce(version_id,''), coalesce(status,'draft'), coalesce(layout_json::text,'{}'), updated_at
 			FROM flow_graphs WHERE bundle_id = $1 ORDER BY updated_at DESC LIMIT 1`, flowID,
 		).Scan(&graphID, &verID, &status, &layoutRaw, &updated)
@@ -446,14 +452,21 @@ func (a *APIPlane) handleGetFlowGraph(w http.ResponseWriter, r *http.Request, fl
 	}
 
 	blocks := make([]map[string]any, 0)
-	bRows, err := a.db.QueryContext(ctx, `
+	bRows, err := tx.QueryContext(ctx, `
 		SELECT id, type, position_x, position_y, coalesce(status,'ok'), coalesce(data_json::text,'{}')
 		FROM flow_blocks WHERE graph_id = $1 ORDER BY id ASC`, graphID)
-	if err == nil {
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "graph unavailable"})
+		return
+	}
+	{
 		for bRows.Next() {
 			var bid, btype, bst, dataRaw string
 			var px, py float64
-			if bRows.Scan(&bid, &btype, &px, &py, &bst, &dataRaw) == nil {
+			if err := bRows.Scan(&bid, &btype, &px, &py, &bst, &dataRaw); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "invalid graph block"})
+				return
+			} else {
 				data := map[string]any{}
 				_ = json.Unmarshal([]byte(dataRaw), &data)
 				blocks = append(blocks, map[string]any{
@@ -468,19 +481,30 @@ func (a *APIPlane) handleGetFlowGraph(w http.ResponseWriter, r *http.Request, fl
 				})
 			}
 		}
+		if err := bRows.Err(); err != nil {
+			writeJSON(w, 503, map[string]string{"error": "graph unavailable"})
+			return
+		}
 		_ = bRows.Close()
 	}
 
 	edges := make([]map[string]any, 0)
-	eRows, err := a.db.QueryContext(ctx, `
+	eRows, err := tx.QueryContext(ctx, `
 		SELECT id, source_block_id, target_block_id, coalesce(edge_type,'flow'),
 		       coalesce((condition_json->>'priority')::int, 100), coalesce(condition_json::text,'{}')
 		FROM flow_edges WHERE graph_id = $1 ORDER BY id ASC`, graphID)
-	if err == nil {
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "graph unavailable"})
+		return
+	}
+	{
 		for eRows.Next() {
 			var eid, src, tgt, etype, condRaw string
 			var prio int
-			if eRows.Scan(&eid, &src, &tgt, &etype, &prio, &condRaw) == nil {
+			if err := eRows.Scan(&eid, &src, &tgt, &etype, &prio, &condRaw); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "invalid graph edge"})
+				return
+			} else {
 				cond := map[string]any{}
 				_ = json.Unmarshal([]byte(condRaw), &cond)
 				edges = append(edges, map[string]any{
@@ -495,12 +519,17 @@ func (a *APIPlane) handleGetFlowGraph(w http.ResponseWriter, r *http.Request, fl
 				})
 			}
 		}
+		if err := eRows.Err(); err != nil {
+			writeJSON(w, 503, map[string]string{"error": "graph unavailable"})
+			return
+		}
 		_ = eRows.Close()
 	}
 
 	layout := map[string]any{}
 	_ = json.Unmarshal([]byte(layoutRaw), &layout)
 	w.Header().Set("X-Axottle-Engine", "native-go")
+	w.Header().Set("X-Axottle-Graph-Stamp", graphID+"@"+updated.Format(time.RFC3339Nano))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":         graphID,
 		"bundle_id":  flowID,
@@ -522,7 +551,7 @@ func (a *APIPlane) handlePutFlowGraph(w http.ResponseWriter, r *http.Request, fl
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	doc, projID, err := a.loadFlowDoc(r.Context(), flowID)
+	_, projID, err := a.loadFlowDoc(r.Context(), flowID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
@@ -555,16 +584,6 @@ func (a *APIPlane) handlePutFlowGraph(w http.ResponseWriter, r *http.Request, fl
 	}
 
 	ctx := r.Context()
-	draftVer, _ := doc["draft_version_id"].(string)
-	var graphID string
-	err = a.db.QueryRowContext(ctx, `
-		SELECT id FROM flow_graphs WHERE bundle_id = $1 AND ($2 = '' OR version_id = $2)
-		ORDER BY updated_at DESC LIMIT 1`, flowID, draftVer).Scan(&graphID)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "graph not found"})
-		return
-	}
-
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
@@ -572,11 +591,33 @@ func (a *APIPlane) handlePutFlowGraph(w http.ResponseWriter, r *http.Request, fl
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	stamp := r.Header.Get("X-Axottle-Graph-Stamp")
+	if stamp == "" {
+		writeJSON(w, http.StatusPreconditionRequired, map[string]string{"error": "read the graph before saving"})
+		return
+	}
+	var graphID, draftVer string
+	var updated time.Time
+	err = tx.QueryRowContext(ctx, `SELECT g.id, coalesce(b.draft_version_id,''), g.updated_at
+		FROM connection_bundles b JOIN flow_graphs g ON g.bundle_id=b.id
+		WHERE b.id=$1 AND b.project_id=$2 AND (b.draft_version_id IS NULL OR g.version_id=b.draft_version_id)
+		ORDER BY g.updated_at DESC LIMIT 1 FOR UPDATE OF b,g`, flowID, projID).Scan(&graphID, &draftVer, &updated)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "draft unavailable, reload the graph"})
+		return
+	}
+	id, version, _ := strings.Cut(stamp, "@")
+	base, err := time.Parse(time.RFC3339Nano, version)
+	if id != graphID || err != nil || !base.Equal(updated) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "graph changed, reload before saving"})
+		return
+	}
+
 	layoutBytes, _ := json.Marshal(req.Layout)
 	if len(layoutBytes) == 0 || string(layoutBytes) == "null" {
 		layoutBytes = []byte("{}")
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE flow_graphs SET layout_json = $2::jsonb, updated_at = now() WHERE id = $1`, graphID, string(layoutBytes)); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE flow_graphs SET layout_json = $2::jsonb, updated_at = greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id = $1`, graphID, string(layoutBytes)); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update graph"})
 		return
 	}

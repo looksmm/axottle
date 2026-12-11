@@ -319,3 +319,63 @@ func TestNativeSystemdSnapshotDB(t *testing.T) {
 		t.Fatalf("summary: %d %s", w.Code, w.Body)
 	}
 }
+
+func graphPanel(t *testing.T) nativeTestPanel {
+	t.Helper()
+	p := openNativePanel(t)
+	_, err := p.app.db.Exec(`INSERT INTO projects(id,name) VALUES ('pa','A');
+	CREATE TABLE connection_bundles(id text primary key,name text,display_name text,description text,server_description text,status text,work_state text,mode text,ownership text,active_version_id text,draft_version_id text,internal_squad_id text,project_id text, metadata_json jsonb,balancer_settings_json jsonb,created_at timestamptz default now(),updated_at timestamptz default now());
+	CREATE TABLE connection_bundle_versions(id text primary key,bundle_id text,graph_snapshot_json jsonb);
+	CREATE TABLE flow_graphs(id text primary key,bundle_id text,version_id text,status text,layout_json jsonb,created_at timestamptz default now(),updated_at timestamptz default now());
+	CREATE TABLE flow_blocks(id text primary key,bundle_id text,graph_id text,type text,position_x float8,position_y float8,data_json jsonb,status text,created_at timestamptz,updated_at timestamptz);
+	CREATE TABLE flow_edges(id text primary key,bundle_id text,graph_id text,source_block_id text,target_block_id text,edge_type text,priority int,condition_json jsonb,created_at timestamptz,updated_at timestamptz);
+	INSERT INTO connection_bundles(id,name,draft_version_id,project_id) VALUES ('flow','Test','draft','pa');
+	INSERT INTO connection_bundle_versions VALUES ('draft','flow','{}');
+	INSERT INTO flow_graphs(id,bundle_id,version_id) VALUES ('graph','flow','draft')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestGraphConcurrentSaveDB(t *testing.T) {
+	p := graphPanel(t)
+	const route = "/api/v1/connection-units/flow/graph?project_id=pa"
+	get := func() string {
+		w := call(p.http, "GET", route, "", p.owner, "")
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+		return w.Header().Get("X-Axottle-Graph-Stamp")
+	}
+	put := func(stamp string, x int) *httptest.ResponseRecorder {
+		doc := fmt.Sprintf(`{"layout":{"zoom":2},"blocks":[{"id":"a","type":"test","position_x":%d},{"id":"b","type":"test"}],"edges":[{"id":"e","source_block_id":"a","target_block_id":"b","condition":{"priority":3}}]}`, x)
+		req := httptest.NewRequest("PUT", route, strings.NewReader(doc))
+		req.Header.Set("Authorization", "Bearer "+p.owner)
+		req.Header.Set("X-Axottle-Graph-Stamp", stamp)
+		w := httptest.NewRecorder()
+		p.http.ServeHTTP(w, req)
+		return w
+	}
+	base := get()
+	if base == "" {
+		t.Fatal("missing stamp")
+	}
+	if w := put("", 1); w.Code != 428 {
+		t.Fatal(w.Code, w.Body)
+	}
+	first := put(base, 7)
+	if first.Code != 200 {
+		t.Fatal(first.Code, first.Body)
+	}
+	if w := put(base, 9); w.Code != 409 {
+		t.Fatal(w.Code, w.Body)
+	}
+	w := call(p.http, "GET", route, "", p.owner, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"position_x":7`) || !strings.Contains(w.Body.String(), `"target_block_id":"b"`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := put(get(), 9); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+}

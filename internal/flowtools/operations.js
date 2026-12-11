@@ -566,10 +566,27 @@ function opsControls(){
 // Keep fetch interception strictly to read-deduplication, WARP async status
 // polling, and SelfSteal site publication notification. Flow compile/apply
 // runs natively in the Go engine with zero client-side interception.
+function graphVersions(send){
+  const versions=new Map();
+  return async function(input,init={}){
+    const url=new URL(typeof input==='string'||input instanceof URL?input:input.url,location.href);
+    const method=(init.method||input.method||'GET').toUpperCase();
+    if(url.origin!==location.origin||!/^\/api\/v1\/connection-units\/[\w-]+\/graph$/.test(url.pathname)||!['GET','PUT'].includes(method))return send(input,init);
+    const headers=new Headers(init.headers||input.headers);
+    const key=(headers.get('X-Axottle-Project')||url.searchParams.get('project_id')||'')+url.pathname;
+    const field='X-Axottle-Graph-Stamp';
+    const base=versions.get(key);
+    if(method==='PUT'&&base&&!headers.has(field))headers.set(field,base);
+    const result=await send(input,method==='PUT'?{...init,headers}:init);
+    const stamp=result.headers.get(field);
+    if(result.ok&&stamp&&(method==='GET'||versions.get(key)===base))versions.set(key,stamp);
+    return result;
+  };
+}
 function watchNativeRequests(){
   if(typeof window==='undefined'||typeof window.fetch!=='function')return;
   const rawFetch=window.fetch.bind(window);
-  const send=typeof panelReads==='function'?panelReads(rawFetch):rawFetch;
+  const send=graphVersions(typeof panelReads==='function'?panelReads(rawFetch):rawFetch);
   window.fetch=function(input,init={}){
     try{
       const warp=typeof nativeWarpStatus==='function'?nativeWarpStatus(input,init):null;
