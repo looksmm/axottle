@@ -744,7 +744,13 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 	if body.FinishedAt != nil && !body.FinishedAt.IsZero() {
 		finishedAt = body.FinishedAt.UTC()
 	}
-	updated, err := p.db.ExecContext(ctx, `
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "task storage unavailable"})
+		return
+	}
+	defer tx.Rollback()
+	updated, err := tx.ExecContext(ctx, `
 		UPDATE agent_tasks
 		SET status = $2,
 		    agent_id = $3,
@@ -765,13 +771,17 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 		return
 	}
 
-	// Wake any synchronous caller waiting for this task to finish.
-	p.notifyTaskDone(taskID)
-
-	// Sync netaddr.inventory results into node_ips so IPv4/IPv6 inventory stays fresh.
 	if status == "succeeded" && kind == "netaddr.inventory" && ident.NodeID != "" {
-		go p.syncNodeIPInventory(ident.NodeID, resJSON)
+		if err := syncNodeIPInventory(ctx, tx, ident.NodeID, resJSON, finishedAt); err != nil {
+			writeJSON(w, 503, map[string]string{"error": "network inventory write failed"})
+			return
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, 503, map[string]string{"error": "task commit failed"})
+		return
+	}
+	p.notifyTaskDone(taskID)
 	if p.onTaskCompleted != nil {
 		go func(id, k, st string) {
 			hCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -784,76 +794,76 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (p *AgentPlane) syncNodeIPInventory(nodeID, resJSON string) {
-	var parsed struct {
+func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, finished time.Time) error {
+	var report struct {
+		Status    string
+		Checked   time.Time `json:"checked_at"`
+		Partial   bool
 		Addresses []struct {
-			IP        string `json:"ip"`
-			Family    string `json:"family"`
-			Interface string `json:"interface"`
-			Scope     string `json:"scope"`
-			IsPrimary bool   `json:"is_primary"`
-		} `json:"addresses"`
-		Interfaces json.RawMessage `json:"interfaces"`
-		Routes     json.RawMessage `json:"routes"`
-		Rules      json.RawMessage `json:"rules"`
+			IP, Iface, Interface string
+			IsPrimary            *bool `json:"is_primary"`
+		}
+		Interfaces, Routes, Rules json.RawMessage
 	}
-	if json.Unmarshal([]byte(resJSON), &parsed) != nil {
-		return
+	if json.Unmarshal([]byte(raw), &report) != nil || (report.Status != "" && report.Status != "ok" && report.Status != "partial") || report.Addresses == nil {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for _, a := range parsed.Addresses {
-		ip := strings.TrimSpace(a.IP)
-		if net.ParseIP(ip) == nil {
+	if report.Checked.IsZero() {
+		report.Checked = finished
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,87))`, nodeID); err != nil {
+		return err
+	}
+	var last sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT max(checked_at) FROM node_network_state WHERE node_id=$1`, nodeID).Scan(&last); err != nil {
+		return err
+	}
+	if last.Valid && !report.Checked.After(last.Time) {
+		return nil
+	}
+	arr := func(v json.RawMessage) any {
+		if len(v) > 0 && v[0] == '[' {
+			return string(v)
+		}
+		return nil
+	}
+	ifaces, routes, rules := arr(report.Interfaces), arr(report.Routes), arr(report.Rules)
+	full := report.Status == "ok" && !report.Partial && ifaces != nil && routes != nil && rules != nil
+	seen := []string{}
+	for _, a := range report.Addresses {
+		ip := net.ParseIP(strings.TrimSpace(a.IP))
+		if ip == nil {
+			full = false
 			continue
 		}
-		fam := a.Family
-		if fam == "" {
-			if strings.Contains(ip, ":") {
-				fam = "v6"
-			} else {
-				fam = "v4"
-			}
+		family := "v6"
+		if ip.To4() != nil {
+			family = "v4"
 		}
-		_, _ = p.db.ExecContext(ctx, `
-			INSERT INTO node_ips (node_id, ip, family, iface, is_primary, present, last_seen_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, true, now(), now())
-			ON CONFLICT (node_id, ip) DO UPDATE SET
-				family = EXCLUDED.family,
-				iface = CASE WHEN EXCLUDED.iface <> '' THEN EXCLUDED.iface ELSE node_ips.iface END,
-				is_primary = EXCLUDED.is_primary,
-				present = true,
-				last_seen_at = now(),
-				updated_at = now()`,
-			nodeID, ip, fam, a.Interface, a.IsPrimary,
-		)
+		iface := a.Iface
+		if iface == "" {
+			iface = a.Interface
+		}
+		seen = append(seen, ip.String())
+		if _, err := tx.ExecContext(ctx, `INSERT INTO node_ips(node_id,ip,family,iface,is_primary,present,last_seen_at,updated_at)
+			VALUES($1,$2,$3,$4,coalesce($5::boolean,false),true,$6,now())
+			ON CONFLICT(node_id,ip) DO UPDATE SET family=excluded.family,iface=coalesce(nullif(excluded.iface,''),node_ips.iface),is_primary=coalesce($5::boolean,node_ips.is_primary),present=true,last_seen_at=$6,updated_at=now()`, nodeID, ip.String(), family, iface, a.IsPrimary, report.Checked); err != nil {
+			return err
+		}
 	}
-	if len(parsed.Interfaces) > 0 || len(parsed.Routes) > 0 || len(parsed.Rules) > 0 {
-		ifaces := "[]"
-		if len(parsed.Interfaces) > 0 && json.Valid(parsed.Interfaces) {
-			ifaces = string(parsed.Interfaces)
+	if full {
+		if _, err := tx.ExecContext(ctx, `UPDATE node_ips SET present=false,updated_at=now() WHERE node_id=$1 AND present AND NOT(split_part(ip::text,'/',1)=ANY($2::text[]))`, nodeID, seen); err != nil {
+			return err
 		}
-		routes := "[]"
-		if len(parsed.Routes) > 0 && json.Valid(parsed.Routes) {
-			routes = string(parsed.Routes)
-		}
-		rules := "[]"
-		if len(parsed.Rules) > 0 && json.Valid(parsed.Rules) {
-			rules = string(parsed.Rules)
-		}
-		_, _ = p.db.ExecContext(ctx, `
-			INSERT INTO node_network_state (node_id, status, reason, interfaces_json, routes_json, rules_json, checked_at)
-			VALUES ($1, 'ok', '', $2::jsonb, $3::jsonb, $4::jsonb, now())
-			ON CONFLICT (node_id) DO UPDATE SET
-				status = 'ok',
-				reason = '',
-				interfaces_json = CASE WHEN $2 <> '[]' THEN $2::jsonb ELSE node_network_state.interfaces_json END,
-				routes_json = CASE WHEN $3 <> '[]' THEN $3::jsonb ELSE node_network_state.routes_json END,
-				rules_json = CASE WHEN $4 <> '[]' THEN $4::jsonb ELSE node_network_state.rules_json END,
-				checked_at = now()`,
-			nodeID, ifaces, routes, rules,
-		)
 	}
+	state := "partial"
+	if full {
+		state = "ok"
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO node_network_state(node_id,status,reason,interfaces_json,routes_json,rules_json,checked_at)
+		VALUES($1,$2,'',coalesce($3::jsonb,'[]'),coalesce($4::jsonb,'[]'),coalesce($5::jsonb,'[]'),$6)
+		ON CONFLICT(node_id) DO UPDATE SET status=$2,reason='',interfaces_json=coalesce($3::jsonb,node_network_state.interfaces_json),routes_json=coalesce($4::jsonb,node_network_state.routes_json),rules_json=coalesce($5::jsonb,node_network_state.rules_json),checked_at=$6`, nodeID, state, ifaces, routes, rules, report.Checked)
+	return err
 }
 
 func (p *AgentPlane) handleMetrics(w http.ResponseWriter, r *http.Request) {
