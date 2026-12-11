@@ -25,8 +25,13 @@ import (
 
 const Repository = "looksmm/axottle"
 const repositoryURL = "https://github.com/" + Repository
-const statePath = "/var/lib/axottle-fork/status.json"
-const requestPath = "/run/axottle-fork/request"
+
+var statePath = "/var/lib/axottle-fork/status.json"
+var requestPath = "/run/axottle-fork/request"
+
+var releaseChannelURL = repositoryURL
+var releaseKeyPath = "/usr/local/lib/axottle-fork/release.pub"
+var errInvalidManifest = errors.New("release manifest verification failed")
 
 type channelState struct {
 	Latest  int       `json:"latest"`
@@ -98,19 +103,19 @@ type releaseManifest struct {
 }
 
 func getLatest(ctx context.Context) (int, error) {
-	raw, err := fetchSmall(ctx, repositoryURL+"/releases/latest/download/fork-manifest.json", 8192)
+	raw, err := fetchSmall(ctx, releaseChannelURL+"/releases/latest/download/fork-manifest.json", 8192)
 	if err != nil {
 		return 0, err
 	}
 	var m releaseManifest
 	if json.Unmarshal(raw, &m) != nil || m.Repository != Repository || m.Base != version.Current() || m.Sequence < 1 || m.Sequence > 999999 {
-		return 0, errors.New("invalid release")
+		return 0, errInvalidManifest
 	}
-	sig, err := fetchSmall(ctx, repositoryURL+"/releases/download/"+tag(m.Sequence)+"/fork-manifest.sig", 1024)
+	sig, err := fetchSmall(ctx, releaseChannelURL+"/releases/download/"+tag(m.Sequence)+"/fork-manifest.sig", 1024)
 	if err != nil {
 		return 0, err
 	}
-	pub, err := os.ReadFile("/usr/local/lib/axottle-fork/release.pub")
+	pub, err := os.ReadFile(releaseKeyPath)
 	if err != nil {
 		return 0, err
 	}
@@ -128,7 +133,7 @@ func getLatest(ctx context.Context) (int, error) {
 	}
 	h := sha256.Sum256(raw)
 	if err = rsa.VerifyPKCS1v15(k, crypto.SHA256, h[:], sig); err != nil {
-		return 0, err
+		return 0, errInvalidManifest
 	}
 	return m.Sequence, nil
 }
@@ -162,7 +167,7 @@ func checkedState(r *http.Request, s channelState, refresh bool) (channelState, 
 			return s, nil
 		}
 		if s.Status != "updating" {
-			s.Latest = max(s.Latest, checks.number)
+			s.Latest = checks.number
 			s.Checked = checks.when
 			if s.Latest > installedBuild() {
 				s.Status = "available"
@@ -271,7 +276,11 @@ func PanelRoute(w http.ResponseWriter, r *http.Request, read Reader) bool {
 	}
 	s, err = checkedState(r, s, r.URL.Path == "/api/v1/panel/check")
 	if err != nil {
-		response(w, 502, map[string]string{"error": "Не удалось проверить подписанный релиз looksmm/axottle."})
+		if errors.Is(err, errInvalidManifest) {
+			response(w, 422, map[string]string{"code": "invalid_manifest", "error": "Манифест релиза отклонён."})
+		} else {
+			response(w, 502, map[string]string{"code": "channel_unavailable", "error": "Канал обновлений недоступен."})
+		}
 		return true
 	}
 	if r.URL.Path == "/api/v1/panel/upgrade" {

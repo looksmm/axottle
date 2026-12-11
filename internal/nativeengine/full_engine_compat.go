@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/looksmm/axottle/internal/version"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -43,47 +42,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "linked": false, "configured": false})
 		return true
-	case strings.HasPrefix(p, "/api/v1/panel/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		cur := version.Current()
-		rev := version.CurrentCommit()
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		switch p {
-		case "/api/v1/panel/version":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"version": cur, "commit": rev, "fork": "looksmm/axottle", "standalone": true, "mode": "native-go",
-			})
-		case "/api/v1/panel/check":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"current_version": cur, "latest_version": cur, "update_available": false, "commit": rev,
-			})
-		case "/api/v1/panel/update-config":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"config": map[string]any{
-					"mode":         "fork",
-					"github_owner": "looksmm",
-					"github_repo":  "axottle",
-					"channel":      "fork",
-					"auto_check":   false,
-				},
-				"source_unpinned": false,
-				"has_token":       false,
-				"channel":         "fork",
-				"auto_check":      false,
-				"repository":      "looksmm/axottle",
-			})
-		case "/api/v1/panel/upgrade/status":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"running": false, "status": "idle", "current_version": cur,
-			})
-		default:
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok": true, "status": "idle", "version": cur,
-			})
-		}
-		return true
+
 	}
 
 	// --- Projects CRUD ---

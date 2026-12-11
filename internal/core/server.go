@@ -437,7 +437,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.agentPolicies.Serve(w, request, s.readJSON)
 		return
 	}
-	if hasBackend && flowtools.Build != "dev" && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
 		return
 	}
 	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/connection-units/") {
