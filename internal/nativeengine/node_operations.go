@@ -65,11 +65,17 @@ func (a *APIPlane) handleNodeOperations(w http.ResponseWriter, r *http.Request) 
 
 	// GET /api/v1/nodes/{id}/geo-asset-state
 	case len(parts) == 2 && parts[1] == "geo-asset-state" && r.Method == http.MethodGet:
+		if a.HasEngine {
+			return false
+		}
 		a.handleGetNodeGeoAssetState(w, r, nodeID)
 		return true
 
 	// POST /api/v1/nodes/{id}/geo-asset-sync | geo-asset-assignment | geo-asset-rollback
 	case len(parts) == 2 && (parts[1] == "geo-asset-sync" || parts[1] == "geo-asset-assignment" || parts[1] == "geo-asset-rollback") && (r.Method == http.MethodPost || r.Method == http.MethodPut):
+		if a.HasEngine && parts[1] != "geo-asset-sync" {
+			return false
+		}
 		a.handleNodeGeoAssetAction(w, r, nodeID, parts[1])
 		return true
 
@@ -103,8 +109,7 @@ func (a *APIPlane) handleNodeOperations(w http.ResponseWriter, r *http.Request) 
 			return true
 		}
 	case len(parts) == 3 && parts[1] == "network" && (parts[2] == "reconcile" || parts[2] == "plan") && r.Method == http.MethodPost:
-		a.handleRefreshNodeNetwork(w, r, nodeID)
-		return true
+		return a.engineOnly(w, r)
 
 	// Agent operational reads: enrollment-tokens & queue
 	case len(parts) == 3 && parts[1] == "agent" && parts[2] == "enrollment-tokens" && r.Method == http.MethodGet:
@@ -158,29 +163,30 @@ func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, pa
 		return "", nil, err.Error(), err
 	}
 	taskID := "tk_" + randomHex(12)
+	if err := validateTaskSize(taskID, kind, payloadBytes); err != nil {
+		return "", nil, err.Error(), err
+	}
 	if actor == "" {
 		actor = "admin"
 	}
-
-	var doneCh chan struct{}
-	var unsub func()
-	if a.agents != nil {
-		doneCh, unsub = a.agents.SubscribeTaskDone(taskID)
-		defer unsub()
-	}
-
 	_, err = a.db.ExecContext(ctx, `
-		INSERT INTO agent_tasks (id, node_id, kind, payload_json, status, created_by, created_at, updated_at)
-		VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, now(), now())`,
-		taskID, nodeID, kind, string(payloadBytes), actor,
-	)
+        INSERT INTO agent_tasks (id, node_id, kind, payload_json, status, created_by, created_at, updated_at)
+        VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, now(), now())`,
+		taskID, nodeID, kind, string(payloadBytes), actor)
 	if err != nil {
 		return "", nil, err.Error(), err
 	}
+	return a.waitAgentTask(ctx, nodeID, taskID, timeout)
+}
+
+func (a *APIPlane) waitAgentTask(ctx context.Context, nodeID, taskID string, timeout time.Duration) (string, map[string]any, string, error) {
+	var doneCh chan struct{}
 	if a.agents != nil {
+		var unsub func()
+		doneCh, unsub = a.agents.SubscribeTaskDone(taskID)
+		defer unsub()
 		a.agents.NotifyTarget(nodeID)
 	}
-
 	deadline := time.Now().Add(timeout)
 	for {
 		item, err := a.loadNodeTask(ctx, nodeID, taskID)
@@ -286,22 +292,22 @@ func (a *APIPlane) handleGetNodeGeoAssetState(w http.ResponseWriter, r *http.Req
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	var customGeoRaw, geoStatus, profileID string
+	var customGeoRaw, geoStatus, profileID, syncError string
 	var updatedAt sql.NullTime
 	err := a.db.QueryRowContext(r.Context(), `
-		SELECT coalesce(n.custom_geo_files::text,'[]'), coalesce(ncs.geoasset_status,'unknown'), ncs.updated_at,coalesce(assignment.profile_id,'')
+		SELECT coalesce(n.custom_geo_files::text,'[]'), coalesce(nullif(assignment.last_sync_status,''),ncs.geoasset_status,'unknown'), coalesce(assignment.last_sync_finished_at,ncs.updated_at),coalesce(assignment.profile_id,''),coalesce(assignment.last_sync_error,'')
 		FROM nodes n
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
 		LEFT JOIN geo_asset_assignments assignment ON assignment.node_id=n.id
  WHERE n.id = $1`, nodeID,
-	).Scan(&customGeoRaw, &geoStatus, &updatedAt, &profileID)
+	).Scan(&customGeoRaw, &geoStatus, &updatedAt, &profileID, &syncError)
 	if err != nil {
 		storageFailure(w)
 		return
 	}
 	assignments := []map[string]string{}
 	if profileID != "" {
-		assignments = append(assignments, map[string]string{"node_id": nodeID, "profile_id": profileID})
+		assignments = append(assignments, map[string]string{"node_id": nodeID, "profile_id": profileID, "last_sync_status": geoStatus, "last_sync_error": syncError})
 	}
 	files := []any{}
 	_ = json.Unmarshal([]byte(customGeoRaw), &files)
@@ -312,6 +318,9 @@ func (a *APIPlane) handleGetNodeGeoAssetState(w http.ResponseWriter, r *http.Req
 		"custom_files": files,
 		"profile_id":   profileID,
 		"assignments":  assignments,
+	}
+	if len(assignments) > 0 {
+		out["assignment"] = assignments[0]
 	}
 	if updatedAt.Valid {
 		out["updated_at"] = updatedAt.Time
@@ -666,7 +675,7 @@ func (a *APIPlane) handleAddNodeAddress(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusCreated, a.buildNodeNetworkDoc(r.Context(), nodeID))
+	a.writeNodeNetwork(w, r, nodeID, http.StatusCreated, "")
 }
 
 func (a *APIPlane) handleUpdateNodeAddress(w http.ResponseWriter, r *http.Request, nodeID, addrParam string) {
@@ -699,7 +708,7 @@ func (a *APIPlane) handleUpdateNodeAddress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
+	a.writeNodeNetwork(w, r, nodeID, http.StatusOK, "")
 }
 
 func (a *APIPlane) handleDeleteNodeAddress(w http.ResponseWriter, r *http.Request, nodeID, addrParam string) {
@@ -732,7 +741,7 @@ func (a *APIPlane) handleDeleteNodeAddress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
+	a.writeNodeNetwork(w, r, nodeID, http.StatusOK, "")
 }
 
 func (a *APIPlane) handleListNodeEnrollmentTokens(w http.ResponseWriter, r *http.Request, nodeID string) {
@@ -904,11 +913,31 @@ func (a *APIPlane) handleNodeScannerGuardAction(w http.ResponseWriter, r *http.R
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
+	if r.ContentLength != 0 {
+		var request map[string]any
+		if err := decodeJSONLimit(r, &request, 16<<10); err != nil || request == nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid scanner guard request"})
+			return
+		}
+		action := strField(request, "action")
+		if len(request) > 0 && (len(request) != 1 || (action != "refresh" && action != "status")) {
+			writeJSON(w, 501, map[string]any{"ok": false, "error": "scanner guard configuration is not supported by this agent"})
+			return
+		}
+	}
 	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "scanner_guard.status", map[string]any{"reason": "panel_refresh"}, op.Username, 30*time.Second)
+	code := http.StatusOK
+	if err != nil || errMsg != "" {
+		code = http.StatusBadGateway
+		if strings.Contains(errMsg, "not supported") {
+			code = http.StatusNotImplemented
+		}
+	} else if strField(res, "state") == "" {
+		code = http.StatusBadGateway
+		errMsg = "agent returned no scanner guard state"
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": err == nil && errMsg == "", "task_id": taskID, "result": res, "error": errMsg,
-	})
+	writeJSON(w, code, map[string]any{"ok": code == http.StatusOK, "task_id": taskID, "result": res, "error": errMsg})
 }
 
 func (a *APIPlane) handleDeployNodeSelfsteal(w http.ResponseWriter, r *http.Request, nodeID string) {

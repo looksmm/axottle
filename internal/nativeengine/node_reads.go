@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/looksmm/axottle/internal/version"
 )
 
 func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool {
@@ -22,69 +20,14 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 	case r.Method == http.MethodGet && p == "/api/v1/agent/releases/latest":
 		a.handleAgentReleaseLatest(w, r)
 		return true
-	case r.Method == http.MethodGet && p == "/api/v1/connection-units/haproxy-park/bindings":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
+	case r.Method == http.MethodGet && (p == "/api/v1/geo-assets/profiles" || p == "/api/v1/abuse/qos-overrides"):
+		if a.HasEngine {
+			return false
 		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"bindings": []any{}, "items": []any{}})
+		a.handleProjectInventory(w, r, p == "/api/v1/geo-assets/profiles")
 		return true
-	case r.Method == http.MethodGet && p == "/api/v1/telegram-proxies":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"proxies": []any{}, "items": []any{}})
-		return true
-	case r.Method == http.MethodGet && p == "/api/v1/providers/accounts":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"accounts": []any{}, "items": []any{}})
-		return true
-	case r.Method == http.MethodGet && p == "/api/v1/support/proxies":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, []any{})
-		return true
-	case r.Method == http.MethodGet && p == "/api/v1/telepurte/inventory/status":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"installed": false, "status": "not_configured"})
-		return true
-	case r.Method == http.MethodGet && p == "/api/v1/onboarding":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"completed": true, "steps": []any{}})
-		return true
-	case r.Method == http.MethodPost && p == "/api/v1/auth/telegram-channel-invite/claim":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"claimed": true})
-		return true
-	case r.Method == http.MethodGet && (p == "/api/v1/geo-assets/profiles" || p == "/api/v1/transit-pool-policies" || p == "/api/v1/abuse/qos-overrides" || p == "/api/v1/connection-units/reality-target-scans" || p == "/api/v1/connection-units/reality-target-candidates"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "profiles": []any{}, "policies": []any{}, "incidents": []any{}, "overrides": []any{}, "scans": []any{}, "candidates": []any{}})
-		return true
-	case r.Method == http.MethodGet && (p == "/api/v1/agent/cloud-init-campaign" || p == "/api/v1/agent/fleet-enrollment"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "configured": false, "active": false, "campaign": nil, "enrollment": nil})
-		return true
+	case p == "/api/v1/telepurte/inventory/status" || p == "/api/v1/auth/telegram-channel-invite/claim":
+		return a.engineOnly(w, r)
 	}
 
 	if rest, ok := strings.CutPrefix(p, "/api/v1/nodes/"); ok && r.Method == http.MethodGet {
@@ -101,12 +44,7 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 			a.handleGetNodeSuppression(w, r, nodeID)
 			return true
 		case len(parts) == 2 && parts[1] == "scanner-guard":
-			if _, ok := a.requireOperator(w, r); !ok {
-				return true
-			}
-			w.Header().Set("X-Axottle-Engine", "native-go")
-			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "state": "disabled", "ipv4": 0, "ipv6": 0})
-			return true
+			return a.engineOnly(w, r)
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "metrics":
 			a.handleGetNodeMetrics(w, r, nodeID)
 			return true
@@ -220,20 +158,16 @@ func (a *APIPlane) handleAgentReleaseLatest(w http.ResponseWriter, r *http.Reque
 	if _, ok := a.requireOperator(w, r); !ok {
 		return
 	}
-	cur := version.Current()
-	rev := version.CurrentCommit()
-	agentVer := cur
-	if len(rev) >= 12 {
-		agentVer = "looksmm-" + rev[:12]
+	var target, tag string
+	if a.RolloutPolicy != nil {
+		target, tag = a.RolloutPolicy.Release()
+	}
+	if target == "" {
+		writeJSON(w, 503, map[string]string{"error": "no signed Agent release paired with this panel"})
+		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":    agentVer,
-		"tag_name":   agentVer,
-		"repository": "looksmm/axottle",
-		"source":     "fork",
-		"checked_at": time.Now().UTC().Format(time.RFC3339),
-	})
+	writeJSON(w, 200, map[string]any{"version": target, "tag_name": tag, "repository": "looksmm/axottle", "source": "paired", "checked_at": time.Now().UTC()})
 }
 
 func (a *APIPlane) handleGetNodeEvents(w http.ResponseWriter, r *http.Request, nodeID string) {
@@ -420,4 +354,40 @@ func (a *APIPlane) handleGetNodeAgentHost(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host": host,
 	})
+}
+
+func writeInventory(w http.ResponseWriter, row *sql.Row, key string) {
+	var items json.RawMessage
+	if err := row.Scan(&items); err != nil || !json.Valid(items) {
+		storageFailure(w)
+		return
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, 200, map[string]any{key: items, "items": items})
+}
+
+func (a *APIPlane) handleProjectInventory(w http.ResponseWriter, r *http.Request, geo bool) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	pid, ok := a.requireProject(w, r, op)
+	if !ok {
+		return
+	}
+	if geo {
+		if !op.Can("nodes.view") {
+			writeJSON(w, 403, map[string]string{"error": "permission required"})
+			return
+		}
+		writeInventory(w, a.db.QueryRowContext(r.Context(), `SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY name,id),'[]') FROM geo_asset_profiles p WHERE project_id=$1`, pid), "profiles")
+		return
+	}
+	if !op.Can("abuse.view") {
+		writeJSON(w, 403, map[string]string{"error": "permission required"})
+		return
+	}
+	writeInventory(w, a.db.QueryRowContext(r.Context(), `SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.created_at DESC,q.id),'[]')
+        FROM abuse_qos_overrides q JOIN nodes n ON q.node_id=n.id WHERE n.project_id=$1
+        AND q.state='active' AND q.revoked_at IS NULL AND (q.expires_at IS NULL OR q.expires_at>now())`, pid), "overrides")
 }

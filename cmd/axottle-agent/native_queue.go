@@ -131,7 +131,9 @@ func nativeHeartbeat(ctx context.Context, c *http.Client, origin, key string, po
 		return err
 	}
 	heartbeat := map[string]any{"agent_version": version.Current(), "arch": runtime.GOARCH, "os_family": runtime.GOOS, "hostname": host, "health_hint": "ok"}
-	for name, enabled := range nativeCapabilities(policy) {
+	caps := nativeCapabilities(policy)
+	heartbeat["capabilities"] = caps
+	for name, enabled := range caps {
 		heartbeat[name] = enabled
 	}
 	res, err := nativeRequest(ctx, c, origin, key, "POST", "/agent/v1/heartbeat", heartbeat)

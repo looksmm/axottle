@@ -80,49 +80,22 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 	}
 	var releaseDetail any
 	switch t.Kind {
-	case "security_services.detect", "capabilities.recheck", "capabilities.provision", "netaddr.inventory":
+	case "security_services.detect", "capabilities.recheck", "netaddr.inventory":
 		var q struct{ Reason string }
 		if err = strictTask(t.Payload, &q); err == nil {
 			switch t.Kind {
 			case "security_services.detect":
 				result.Result, err = detectSecurityServices(ctx, policy)
-			case "capabilities.recheck", "capabilities.provision":
+			case "capabilities.recheck":
 				result.Result = capabilityReport(policy)
 			case "netaddr.inventory":
 				result.Result, err = nodeIPInventory(ctx)
 			}
 		}
-	case "scanner_guard.status":
-		var q struct{ Reason string }
-		if err = strictTask(t.Payload, &q); err == nil {
-			result.Result = map[string]any{
-				"state":   "disabled",
-				"backend": "nftables",
-				"ipv4":    0,
-				"ipv6":    0,
-				"logs":    []any{},
-				"config": map[string]any{
-					"enabled":           false,
-					"logging":           false,
-					"sources":           []string{"antiscanner"},
-					"allowlist":         []string{},
-					"update_hours":      6,
-					"protect_forwarded": true,
-				},
-			}
-		}
-	case "abuse.log_excerpt":
-		var q struct {
-			Lines    int    `json:"lines"`
-			UserUUID string `json:"user_uuid"`
-			Reason   string `json:"reason"`
-		}
-		if err = strictTask(t.Payload, &q); err == nil {
-			result.Result = map[string]any{
-				"lines":   []any{},
-				"entries": []any{},
-			}
-		}
+	case "scanner_guard.status", "capabilities.provision", "abuse.log_excerpt":
+		// This build cannot observe or execute these operations. Never turn
+		// unsupported work into an empty or disabled success report.
+		err = fmt.Errorf("operation %s is not supported by this agent", t.Kind)
 	case "cert.inspect":
 		result.Result, err = inspectNodeCert(ctx, policy, t.Payload)
 	case "cert.issue":

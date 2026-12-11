@@ -121,6 +121,9 @@ func New(cfg Config) (*Server, error) {
 		s.agentPlane.StartMaintenance(mCtx)
 		s.apiPlane = nativeengine.NewAPIPlane(s.database, s.agentPlane)
 		s.apiPlane.Secrets = cfg.Secrets
+		s.apiPlane.HasEngine = s.engine != nil
+		s.apiPlane.RolloutPolicy = &s.agentPolicies
+		s.agentPolicies.Rollout = s.apiPlane.PollRollout
 		s.localReality.PostTask = s.postJSON
 		if s.engine != nil {
 			s.engine.ApplyReceipt = applyreceipt.Store(s.database)

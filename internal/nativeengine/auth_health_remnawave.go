@@ -292,13 +292,36 @@ func (a *APIPlane) requireProject(w http.ResponseWriter, r *http.Request, op *Op
 	return pid, ok
 }
 
+// Only current observations describe live routes. Deployment state is
+// independent, and a pending reconciliation invalidates the observation.
+const observedUnitSQL = `CASE WHEN hus.last_checked_at IS NULL
+ OR hus.last_checked_at < now() - interval '15 minutes'
+ OR EXISTS (SELECT 1 FROM core_flow_apply_operations o WHERE o.flow_id=cb.id
+ AND o.project_id=cb.project_id AND o.status='reconciliation_required')
+ THEN 'unknown' ELSE coalesce(hus.overall_status,'unknown') END`
+
+// A project view includes every node. A selected Flow can use both explicit
+// bundle membership and active contributions from shared exit profiles.
+func healthFlowFilter(r *http.Request) string {
+	if id := r.URL.Query().Get("flow_id"); id != "" {
+		return id
+	}
+	return r.URL.Query().Get("connection_unit_id")
+}
+
+const healthNodeFilter = ` AND ($2='' OR EXISTS (
+    SELECT 1 FROM connection_bundles b WHERE b.id=$2 AND b.project_id=n.project_id AND
+    (EXISTS (SELECT 1 FROM connection_bundle_nodes bn WHERE bn.bundle_id=b.id AND bn.node_id=n.id)
+     OR EXISTS (SELECT 1 FROM node_config_contributions c WHERE c.bundle_id=b.id AND c.node_id=n.id AND c.status='active'))
+))`
+
 const openIncidentScope = `FROM nodes n
 		LEFT JOIN agents a ON a.node_id = n.id
 		WHERE n.status <> 'removed'
 		  AND ($1 = '' OR n.project_id = $1)
 		  AND coalesce(a.status, 'offline') <> 'online'
 		  AND NOT EXISTS(SELECT 1 FROM node_suppressions ns WHERE ns.node_id = n.id AND ns.state = 'active' AND ns.suppress_health AND (ns.expires_at IS NULL OR ns.expires_at > now()))
-		  AND NOT EXISTS(SELECT 1 FROM health_incident_mutes m WHERE m.node_id = n.id AND m.problem_key = 'agent_offline')`
+		  AND NOT EXISTS(SELECT 1 FROM health_incident_mutes m WHERE m.node_id = n.id AND m.problem_key = 'agent_offline')` + healthNodeFilter
 
 func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 	op, ok := a.requireOperator(w, r)
@@ -320,7 +343,7 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		FROM nodes n
 		LEFT JOIN agents a ON a.node_id = n.id
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
-		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)`, pid)
+		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)`+healthNodeFilter, pid, healthFlowFilter(r))
 	if err != nil {
 		storageFailure(w)
 		return
@@ -354,12 +377,12 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = rows.Close()
 
-	var totalUnits, healthyUnits, degradedUnits int
+	var totalUnits, healthyUnits, degradedUnits, criticalUnits int
 	uRows, err := a.db.QueryContext(ctx, `
-		SELECT coalesce(hus.overall_status, CASE WHEN cb.status = 'applied' THEN 'healthy' ELSE 'unknown' END)
+		SELECT `+observedUnitSQL+`
 		FROM connection_bundles cb
 		LEFT JOIN health_unit_status hus ON hus.connection_unit_id = cb.id
-		WHERE ($1 = '' OR cb.project_id = $1)`, pid)
+		WHERE ($1 = '' OR cb.project_id = $1) AND ($2='' OR cb.id=$2)`, pid, healthFlowFilter(r))
 	if err != nil {
 		storageFailure(w)
 		return
@@ -374,7 +397,9 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		totalUnits++
 		if st == "healthy" || st == "ok" {
 			healthyUnits++
-		} else if st == "degraded" || st == "critical" || st == "down" {
+		} else if st == "critical" || st == "down" {
+			criticalUnits++
+		} else if st == "degraded" || st == "warning" {
 			degradedUnits++
 		}
 	}
@@ -385,11 +410,15 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 	_ = uRows.Close()
 
 	overall := "healthy"
-	if degradedNodes > 0 || degradedUnits > 0 {
+	if criticalUnits > 0 {
+		overall = "critical"
+	} else if degradedNodes > 0 || degradedUnits > 0 {
 		overall = "degraded"
+	} else if totalUnits > healthyUnits {
+		overall = "unknown"
 	}
 	var incidentsCount int
-	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid).Scan(&incidentsCount); err != nil {
+	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid, healthFlowFilter(r)).Scan(&incidentsCount); err != nil {
 		storageFailure(w)
 		return
 	}
@@ -416,8 +445,8 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		"total":    totalUnits,
 		"healthy":  healthyUnits,
 		"degraded": degradedUnits,
-		"critical": 0,
-		"unknown":  max(0, totalUnits-healthyUnits-degradedUnits),
+		"critical": criticalUnits,
+		"unknown":  max(0, totalUnits-healthyUnits-degradedUnits-criticalUnits),
 	}
 	warpSummary := map[string]any{
 		"total":    0,
@@ -451,6 +480,7 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		"units_total":      totalUnits,
 		"units_healthy":    healthyUnits,
 		"units_degraded":   degradedUnits,
+		"units_critical":   criticalUnits,
 		"summary": map[string]any{
 			"overall_status":     overall,
 			"score":              score,
@@ -471,6 +501,7 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 			"units_total":        totalUnits,
 			"units_healthy":      healthyUnits,
 			"units_degraded":     degradedUnits,
+			"units_critical":     criticalUnits,
 		},
 		"checked_at": time.Now().UTC().Format(time.RFC3339),
 	})
@@ -490,7 +521,7 @@ func (a *APIPlane) handleHealthIncidents(w http.ResponseWriter, r *http.Request)
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT n.id, n.name, coalesce(a.status, 'offline'), a.last_heartbeat_at
 		`+openIncidentScope+`
-		ORDER BY n.name ASC`, pid)
+		ORDER BY n.name ASC`, pid, healthFlowFilter(r))
 	if err != nil {
 		storageFailure(w)
 		return
@@ -668,7 +699,7 @@ func (a *APIPlane) handleHealthConnectionUnits(w http.ResponseWriter, r *http.Re
 		return
 	}
 	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT cb.id, cb.name, coalesce(hus.overall_status, CASE WHEN cb.status = 'applied' THEN 'healthy' ELSE 'unknown' END),
+		SELECT cb.id, cb.name, `+observedUnitSQL+`,
 		       coalesce(hus.components_json::text, '{}'), coalesce(hus.last_failure_cause, ''),
 		       coalesce(hus.last_failure_message, ''), coalesce(hus.failure_streak, 0), hus.last_checked_at
 		FROM connection_bundles cb
@@ -685,23 +716,32 @@ func (a *APIPlane) handleHealthConnectionUnits(w http.ResponseWriter, r *http.Re
 		var id, name, overall, compRaw, cause, msg string
 		var streak int
 		var checked sql.NullTime
-		if rows.Scan(&id, &name, &overall, &compRaw, &cause, &msg, &streak, &checked) == nil {
-			comp := map[string]any{}
-			_ = json.Unmarshal([]byte(compRaw), &comp)
-			item := map[string]any{
-				"connection_unit_id":   id,
-				"name":                 name,
-				"overall_status":       overall,
-				"components":           comp,
-				"last_failure_cause":   cause,
-				"last_failure_message": msg,
-				"failure_streak":       streak,
-			}
-			if checked.Valid {
-				item["last_checked_at"] = checked.Time
-			}
-			list = append(list, item)
+		if err := rows.Scan(&id, &name, &overall, &compRaw, &cause, &msg, &streak, &checked); err != nil {
+			storageFailure(w)
+			return
 		}
+		comp := map[string]any{}
+		if json.Unmarshal([]byte(compRaw), &comp) != nil {
+			storageFailure(w)
+			return
+		}
+		item := map[string]any{
+			"connection_unit_id":   id,
+			"name":                 name,
+			"overall_status":       overall,
+			"components":           comp,
+			"last_failure_cause":   cause,
+			"last_failure_message": msg,
+			"failure_streak":       streak,
+		}
+		if checked.Valid {
+			item["last_checked_at"] = checked.Time
+		}
+		list = append(list, item)
+	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"units": list, "items": list})
@@ -721,19 +761,22 @@ func (a *APIPlane) handleHealthConnectionUnitOne(w http.ResponseWriter, r *http.
 	var streak int
 	var checked sql.NullTime
 	err := a.db.QueryRowContext(r.Context(), `
-		SELECT cb.name, coalesce(hus.overall_status, CASE WHEN cb.status = 'applied' THEN 'healthy' ELSE 'unknown' END),
+		SELECT cb.name, `+observedUnitSQL+`,
 		       coalesce(hus.components_json::text, '{}'), coalesce(hus.last_failure_cause, ''),
 		       coalesce(hus.last_failure_message, ''), coalesce(hus.failure_streak, 0), hus.last_checked_at
 		FROM connection_bundles cb
 		LEFT JOIN health_unit_status hus ON hus.connection_unit_id = cb.id
 		WHERE cb.id = $1 AND ($2 = '' OR cb.project_id = $2)`, unitID, pid,
 	).Scan(&name, &overall, &compRaw, &cause, &msg, &streak, &checked)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "flow not found"})
 		return
 	}
 	comp := map[string]any{}
-	_ = json.Unmarshal([]byte(compRaw), &comp)
+	if err != nil || json.Unmarshal([]byte(compRaw), &comp) != nil {
+		storageFailure(w)
+		return
+	}
 	out := map[string]any{
 		"connection_unit_id":   unitID,
 		"name":                 name,

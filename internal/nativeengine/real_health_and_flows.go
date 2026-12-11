@@ -260,96 +260,149 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 	if !allowed {
 		return
 	}
-	var targetType, targetID, actionType string
-	err := a.db.QueryRowContext(r.Context(), `
-		UPDATE health_actions SET status='running',updated_at=now() WHERE id=$2 AND status='proposed' AND `+healthActionInProject+`
- RETURNING target_type,target_id,action_type`, pid, actID).Scan(&targetType, &targetID, &actionType)
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer tx.Rollback()
+	var targetType, targetID, actionType, status, taskID, reason string
+	err = tx.QueryRowContext(ctx, `SELECT target_type,target_id,action_type,status,coalesce(linked_task_id,''),coalesce(error_message,'')
+        FROM health_actions WHERE id=$2 AND `+healthActionInProject+` FOR UPDATE`, pid, actID).Scan(&targetType, &targetID, &actionType, &status, &taskID, &reason)
 	if errors.Is(err, sql.ErrNoRows) {
-		var status, task string
-		err = a.db.QueryRowContext(r.Context(), `SELECT status,coalesce(linked_task_id,'') FROM health_actions WHERE id=$2 AND `+healthActionInProject, pid, actID).Scan(&status, &task)
-		if errors.Is(err, sql.ErrNoRows) {
-			writeJSON(w, 404, map[string]string{"error": "health action not found"})
-			return
-		}
-		if err != nil {
-			storageFailure(w)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": status == "succeeded", "id": actID, "status": status, "linked_task_id": task})
+		writeJSON(w, 404, map[string]string{"error": "health action not found"})
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "health action lookup failed"})
+		storageFailure(w)
 		return
 	}
 
-	var linkedTask, execErr string
-	var taskRes map[string]any
-	finalStatus := "succeeded"
+	var result map[string]any
+	respond := func(code int) {
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, code, map[string]any{"ok": status == "succeeded", "id": actID, "action_type": actionType, "status": status, "linked_task_id": taskID, "result": result, "error_message": reason})
+	}
+	if status != "proposed" {
+		if status == "running" && taskID != "" {
+			if err = settleHealthTasks(ctx, tx, taskID); err != nil {
+				storageFailure(w)
+				return
+			}
+			err = tx.QueryRowContext(ctx, "SELECT status,error_message FROM health_actions WHERE id=$1", actID).Scan(&status, &reason)
+			if err != nil || tx.Commit() != nil {
+				storageFailure(w)
+				return
+			}
+		}
+		respond(200)
+		return
+	}
 
+	// Local work and its final status share one transaction. For a remote
+	// action publish the task and its link atomically, before notifying the node.
+	status = "succeeded"
+	var timeout time.Duration
 	switch actionType {
 	case "restart_remnanode", "view_remnanode_logs":
-		kind := "service.restart"
-		payload := map[string]any{"service": "remnanode"}
-		timeout := 45 * time.Second
+		if targetType != "node" {
+			status, reason = "failed", "expected node target"
+			break
+		}
+		kind, payload := "service.restart", `{"service":"docker:remnanode"}`
+		timeout = 45 * time.Second
 		if actionType == "view_remnanode_logs" {
-			kind = "logs.tail"
-			payload = map[string]any{"source": "docker:remnanode", "lines": 120}
+			kind, payload = "logs.tail", `{"source":"docker:remnanode","lines":120}`
 			timeout = 30 * time.Second
 		}
-		var taskErr error
-		linkedTask, taskRes, execErr, taskErr = a.runAgentTaskSync(r.Context(), targetID, kind, payload, op.Username, timeout)
-		if taskErr != nil {
-			finalStatus = "failed"
-		}
+		taskID = "tk_" + randomHex(12)
+		_, err = tx.ExecContext(ctx, `INSERT INTO agent_tasks(id,node_id,kind,payload_json,status,created_by,created_at,updated_at)
+            VALUES($1,$2,$3,$4::jsonb,'pending',$5,now(),now())`, taskID, targetID, kind, payload, op.Username)
+		status = "running"
 	case "drain_node":
-		if targetID != "" {
-			result, err := a.db.ExecContext(r.Context(), `UPDATE node_group_members SET drained = true WHERE node_id = $1 AND node_id IN (SELECT id FROM nodes WHERE project_id=$2)`, targetID, pid)
-			if err != nil {
-				finalStatus, execErr = "failed", "drain update failed"
-			} else if count, err := result.RowsAffected(); err != nil || count == 0 {
-				finalStatus, execErr = "failed", "node has no pool memberships"
+		if targetType != "node" {
+			status, reason = "failed", "expected node target"
+			break
+		}
+		var res sql.Result
+		res, err = tx.ExecContext(ctx, `UPDATE node_group_members SET drained=true WHERE node_id=$1
+            AND group_id IN (SELECT id FROM node_groups WHERE project_id=$2)`, targetID, pid)
+		if err == nil {
+			var n int64
+			n, err = res.RowsAffected()
+			if n == 0 {
+				status, reason = "failed", "node has no pool memberships"
 			}
 		}
 	case "recheck":
-		if err := a.refreshAgentFreshness(r.Context(), pid); err != nil {
-			finalStatus, execErr = "failed", "agent status update failed"
-		}
+		err = refreshAgentFreshness(ctx, tx, pid)
 	default:
-		finalStatus, execErr = "failed", "unsupported recovery action"
+		status, reason = "failed", "unsupported recovery action"
 	}
-
-	finish, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	defer cancel()
-	result, err := a.db.ExecContext(finish, `
-		UPDATE health_actions
-		SET status = $3, linked_task_id = NULLIF($4,''), error_message = $5, executed_at = now(), updated_at = now()
-		WHERE id = $2 AND status='running' AND `+healthActionInProject, pid, actID, finalStatus, linkedTask, execErr)
-	if !changedRow(w, result, err) {
+	if err != nil {
+		storageFailure(w)
 		return
 	}
-	a.recordAudit(finish, op, "health.action.execute", targetType, targetID, actionType, "Выполнено действие восстановления: "+actionType, finalStatus == "succeeded")
+	updated, err := tx.ExecContext(ctx, `UPDATE health_actions SET status=$2, linked_task_id=nullif($3,''),error_message=$4,
+        executed_at=CASE WHEN $2='running' THEN NULL ELSE now() END,updated_at=now() WHERE id=$1 AND status='proposed'`, actID, status, taskID, reason)
+	if !changedRow(w, updated, err) {
+		return
+	}
+	if tx.Commit() != nil {
+		storageFailure(w)
+		return
+	}
 
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             finalStatus == "succeeded",
-		"id":             actID,
-		"action_type":    actionType,
-		"status":         finalStatus,
-		"linked_task_id": linkedTask,
-		"result":         taskRes,
-		"error_message":  execErr,
-	})
+	if taskID != "" {
+		_, result, _, _ = a.waitAgentTask(ctx, targetID, taskID, timeout)
+		// The task row is authoritative even when the HTTP client has left.
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := settleHealthTasks(finish, a.db, taskID); err != nil {
+			storageFailure(w)
+			return
+		}
+		if err := a.db.QueryRowContext(finish, "SELECT status,error_message FROM health_actions WHERE id=$1", actID).Scan(&status, &reason); err != nil {
+			storageFailure(w)
+			return
+		}
+		if status == "running" {
+			respond(http.StatusAccepted)
+			return
+		}
+	}
+	a.recordAudit(ctx, op, "health.action.execute", targetType, targetID, actionType, "Выполнено действие восстановления: "+actionType, status == "succeeded")
+	respond(200)
+}
+
+type healthExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// Recover the result after a timeout, a dropped client or a failed final write.
+// Never enqueue a second remote action during reconciliation.
+func settleHealthTasks(ctx context.Context, db healthExecutor, taskID string) error {
+	_, err := db.ExecContext(ctx, `UPDATE health_actions h SET
+        status=CASE WHEN t.status='succeeded' THEN 'succeeded' ELSE 'failed' END,
+        error_message=CASE WHEN t.status='succeeded' THEN '' ELSE coalesce(nullif(t.error_message,''),'agent task '||t.status) END,
+        executed_at=coalesce(t.finished_at,now()),updated_at=now()
+        FROM agent_tasks t WHERE h.status='running' AND h.linked_task_id=t.id AND h.target_type='node' AND h.target_id=t.node_id
+        AND h.action_type IN ('restart_remnanode','view_remnanode_logs') AND t.status IN ('succeeded','failed','canceled') AND ($1='' OR t.id=$1)`, taskID)
+	return err
 }
 
 func (a *APIPlane) refreshAgentFreshness(ctx context.Context, pid string) error {
-	if _, err := a.db.ExecContext(ctx, `
+	return refreshAgentFreshness(ctx, a.db, pid)
+}
+func refreshAgentFreshness(ctx context.Context, db healthExecutor, pid string) error {
+	if _, err := db.ExecContext(ctx, `
 		UPDATE agents
 		SET status = 'offline', updated_at = now()
 		WHERE status = 'online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < now() - interval '120 seconds' AND node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid); err != nil {
 		return err
 	}
-	_, err := a.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 		UPDATE node_current_status ncs
 		SET agent_status = coalesce(ag.status, 'offline'), updated_at = now()
 		FROM agents ag WHERE ag.node_id = ncs.node_id AND ag.node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid)

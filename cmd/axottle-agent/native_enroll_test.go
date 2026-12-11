@@ -119,7 +119,7 @@ func TestAutoEnrollFromEnvCreatesStateAndPolicy(t *testing.T) {
 	}
 }
 
-func TestProductionTasksCapabilitiesScannerAndAbuse(t *testing.T) {
+func TestProductionTasksRejectUnavailableOperations(t *testing.T) {
 	p := nativePolicy{nodeServices: true, ManagedEgressNode: "node-1"}
 	for _, kind := range []string{"capabilities.provision", "scanner_guard.status", "abuse.log_excerpt"} {
 		res := executeProductionTask(context.Background(), productionTask{
@@ -127,11 +127,8 @@ func TestProductionTasksCapabilitiesScannerAndAbuse(t *testing.T) {
 			Kind:    kind,
 			Payload: json.RawMessage(`{"reason":"test"}`),
 		}, p)
-		if res.Status != "succeeded" {
-			t.Fatalf("kind %s failed: status=%s err=%s", kind, res.Status, res.Error)
-		}
-		if res.Result == nil {
-			t.Fatalf("kind %s returned nil result", kind)
+		if res.Status != "failed" || !strings.Contains(res.Error, kind) || res.Result != nil {
+			t.Fatalf("unsupported task %s: %+v", kind, res)
 		}
 	}
 }

@@ -11,11 +11,19 @@ import (
 	"github.com/looksmm/axottle/internal/db"
 )
 
-// handleFullEngineCompat implements the remaining real Postgres-backed CRUD
-// endpoints (accounts, password change, TOTP status, projects CRUD, global
-// search, pool members CRUD, node domains/selfsteal, health analytics/mute,
-// security egress/detectors) plus schema-accurate responses for optional
-// commercial subsystems so zero UI routes ever hit 404 or 503.
+// engineOnly leaves the body and headers intact for the paired Engine.
+// Standalone panels must not acknowledge an operation they cannot execute.
+func (a *APIPlane) engineOnly(w http.ResponseWriter, r *http.Request) bool {
+	if a.HasEngine {
+		return false
+	}
+	if _, ok := a.requireOperator(w, r); ok {
+		w.Header().Set("X-Axottle-Engine", "native-go")
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "operation requires the paired Engine"})
+	}
+	return true
+}
+
 func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request) bool {
 	p := r.URL.Path
 
@@ -35,13 +43,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		})
 		return true
 	case strings.HasPrefix(p, "/api/v1/auth/telegram"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "linked": false, "configured": false})
-		return true
-
+		return a.engineOnly(w, r)
 	}
 
 	// --- Projects CRUD ---
@@ -69,12 +71,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		a.handleGlobalSearch(w, r)
 		return true
 	case r.Method == http.MethodPost && p == "/api/v1/search/hit":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-		return true
+		return a.engineOnly(w, r)
 	}
 
 	// --- Pool Members CRUD (/api/v1/node-groups/{id}/members...) ---
@@ -137,15 +134,9 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 				a.handlePutExistingSelfsteal(w, r, nodeID)
 				return true
 			case len(parts) == 4 && parts[1] == "selfsteal" && parts[2] == "existing" && parts[3] == "inspect" && r.Method == http.MethodPost:
-				a.handleGetNodeExistingSelfsteal(w, r, nodeID)
-				return true
-			case len(parts) >= 2 && (parts[1] == "censor-check" || parts[1] == "runtime-probe" || parts[1] == "verify" || parts[1] == "scanner-guard" || parts[1] == "selfsteal" || parts[1] == "enroll"):
-				if _, ok := a.requireOperator(w, r); !ok {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": nodeID, "status": "idle", "items": []any{}, "checks": []any{}})
-				return true
+				return a.engineOnly(w, r)
+			case parts[1] == "censor-check" || parts[1] == "runtime-probe" || parts[1] == "verify" || parts[1] == "scanner-guard" || parts[1] == "selfsteal" || parts[1] == "enroll":
+				return a.engineOnly(w, r)
 			}
 		}
 	}
@@ -158,258 +149,34 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	case p == "/api/v1/health/incidents/mute" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
 		a.handleMuteIncident(w, r)
 		return true
-	case r.Method == http.MethodGet && p == "/api/v1/health/recovery/actions/catalog":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"actions": []any{}, "items": []any{}})
-		return true
-	case strings.HasPrefix(p, "/api/v1/health/connection-units/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		if strings.HasSuffix(p, "/recovery/autonomy") {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"version": 1,
-				"policy": map[string]any{
-					"mode":              "manual",
-					"allowed_actions":   []any{},
-					"plan_versions":     map[string]any{},
-					"route_rules":       []any{},
-					"confirmations":     2,
-					"cooldown_seconds":  300,
-					"max_runs_per_hour": 3,
-				},
-				"runtime": map[string]any{
-					"paused":         false,
-					"runs_last_hour": 0,
-				},
-				"safe_actions":             []any{},
-				"eligible_actions":         []any{},
-				"route_options":            []any{},
-				"execution_blocked_reason": "",
-			})
-			return true
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"sources":  []any{},
-			"events":   []any{},
-			"items":    []any{},
-			"plans":    []any{},
-			"runs":     []any{},
-			"reports":  []any{},
-			"flows":    []any{},
-			"failures": []any{},
-			"totals":   map[string]any{"affected_flows": 0, "visible_failures": 0, "suppressed_failures": 0, "total_failures": 0},
-		})
-		return true
-	case strings.HasPrefix(p, "/api/v1/health/external-providers"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"providers": []any{}, "items": []any{}})
-		return true
-	}
-
-	// --- Connection Units secondary views (proxy-park, haproxy-park, import, reality-target-*, verification, sub-actions) ---
-	switch {
-	case strings.HasPrefix(p, "/api/v1/connection-units/proxy-park"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items": []any{}, "proxies": []any{}, "groups": []any{}, "bindings": []any{}, "count": 0,
-			"summary": map[string]any{"total": 0, "healthy": 0, "available": 0},
-		})
-		return true
-	case strings.HasPrefix(p, "/api/v1/connection-units/haproxy-park"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"bindings": []any{}, "items": []any{}, "count": 0})
-		return true
-	case strings.HasPrefix(p, "/api/v1/connection-units/import"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "candidates": []any{}, "imports": []any{}})
-		return true
-	case strings.HasPrefix(p, "/api/v1/connection-units/reality-target-"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"candidates": []any{}, "scans": []any{}, "items": []any{}, "count": 0})
-		return true
-	case strings.HasPrefix(p, "/api/v1/connection-units/verification"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "profiles": []any{}, "template": map[string]any{}, "status": "idle"})
-		return true
-	}
-	if rest, ok := strings.CutPrefix(p, "/api/v1/connection-units/"); ok {
-		parts := strings.Split(rest, "/")
-		if len(parts) >= 2 && agentIDPattern.MatchString(parts[0]) && parts[1] != "compile" && parts[1] != "compile-plan" && parts[1] != "apply" && parts[1] != "xray-json" {
-			if _, ok := a.requireOperator(w, r); !ok {
-				return true
-			}
-			w.Header().Set("X-Axottle-Engine", "native-go")
-			if parts[1] == "subscription" {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"ok":                 true,
-					"connection_unit_id": parts[0],
-					"rule": map[string]any{
-						"version":      1,
-						"enabled":      true,
-						"mode":         "default",
-						"display_name": "",
-						"description":  "",
-						"squads":       []any{},
-					},
-					"events":  []any{},
-					"history": []any{},
-					"items":   []any{},
-				})
-				return true
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok": true, "connection_unit_id": parts[0], "status": "idle",
-				"scenarios": []any{}, "items": []any{}, "checks": []any{}, "events": []any{},
-			})
-			return true
-		}
-	}
-
-	// --- Agent fleet / releases / rollouts ---
-	switch {
 	case r.Method == http.MethodPost && p == "/api/v1/agent/releases/refresh":
 		a.handleAgentReleaseLatest(w, r)
 		return true
-	case strings.HasPrefix(p, "/api/v1/agent/update-rollouts"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"rollouts": []any{}, "items": []any{}})
-		return true
-	case strings.HasPrefix(p, "/api/v1/agent/cloud-init-campaign") || strings.HasPrefix(p, "/api/v1/agent/fleet-enrollment"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"active": false, "campaign": nil, "enrollment": nil, "items": []any{}})
-		return true
 	}
 
-	// --- Security, Backups, Onboarding, Abuse, Optional Subsystems ---
-	switch {
-	case strings.HasPrefix(p, "/api/v1/onboarding"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
+	if rest, ok := strings.CutPrefix(p, "/api/v1/connection-units/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 2 {
+			switch parts[1] {
+			case "compile", "compile-plan", "apply", "xray-json":
+				return false
+			}
 		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"completed": true, "enabled": false, "configured": false, "steps": []any{}})
-		return true
-	case strings.HasPrefix(p, "/api/v1/security/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false, "status": "ok", "detectors": []any{}, "ports": []any{},
-			"rules": []any{}, "items": []any{}, "nodes": []any{},
-		})
-		return true
-	case strings.HasPrefix(p, "/api/v1/abuse/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false, "incidents": []any{}, "signals": []any{}, "overrides": []any{},
-			"identities": []any{}, "items": []any{}, "summary": map[string]any{"open": 0, "total": 0},
-		})
-		return true
-	case p == "/api/v1/telepurte/setup" || strings.HasPrefix(p, "/api/v1/telepurte/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false, "configured": false, "installed": false, "status": "not_installed",
-			"installation": map[string]any{"status": "not_installed"},
-			"nodes":        []any{}, "cloudflare_zones": []any{}, "items": []any{},
-		})
-		return true
-	case p == "/api/v1/support/channels" || p == "/api/v1/support/account-channels" || p == "/api/v1/support/forum/rejections":
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, []any{})
-		return true
-	case p == "/api/v1/support/meta":
-		op, ok := a.requireOperator(w, r)
-		if !ok {
-			return true
-		}
-		perms := op.Permissions
-		if op.IsAdmin {
-			perms = []string{"*", "support.view", "support.manage", "support.operate", "support.settings", "support.ai"}
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false, "configured": false, "status": "not_configured",
-			"me": map[string]any{
-				"id":          op.ID,
-				"username":    op.Username,
-				"role":        op.Role,
-				"permissions": perms,
-			},
-			"counters": map[string]any{"open": 0, "pending": 0, "total": 0},
-		})
-		return true
-	case p == "/api/v1/performance-profiles" || p == "/api/v1/openflux" ||
-		strings.HasPrefix(p, "/api/v1/cdn-provider") ||
-		strings.HasPrefix(p, "/api/v1/censor-check/") ||
-		strings.HasPrefix(p, "/api/v1/decoy/") ||
-		strings.HasPrefix(p, "/api/v1/geo-assets/") ||
-		strings.HasPrefix(p, "/api/v1/integrations/cloudflare") ||
-		strings.HasPrefix(p, "/api/v1/settings/") ||
-		strings.HasPrefix(p, "/api/v1/security-profiles") ||
-		strings.HasPrefix(p, "/api/v1/transit-pool-policies") ||
-		strings.HasPrefix(p, "/api/v1/telegram-proxies") ||
-		strings.HasPrefix(p, "/api/v1/internal-tokens") ||
-		strings.HasPrefix(p, "/api/v1/mcp/") ||
-		strings.HasPrefix(p, "/api/v1/notifications/telegram") ||
-		strings.HasPrefix(p, "/api/v1/providers/") ||
-		strings.HasPrefix(p, "/api/v1/statuspage/") ||
-		strings.HasPrefix(p, "/api/v1/subscription-page") ||
-		p == "/api/v1/subscription-presentation" ||
-		strings.HasPrefix(p, "/api/v1/support/"):
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false, "configured": false, "installed": false, "status": "not_configured",
-			"items": []any{}, "profiles": []any{}, "accounts": []any{}, "providers": []any{},
-			"instances": []any{}, "tickets": []any{}, "channels": []any{}, "agents": []any{},
-			"connections": []any{}, "keys": []any{}, "bundles": []any{}, "events": []any{},
-			"provisions": []any{}, "proxies": []any{}, "deployments": []any{}, "templates": []any{},
-			"counters": map[string]any{"open": 0, "pending": 0, "total": 0},
-		})
-		return true
+		return a.engineOnly(w, r)
 	}
-
+	for _, root := range []string{
+		"health/recovery/actions/catalog", "health/connection-units", "health/external-providers",
+		"agent/update-rollouts", "agent/cloud-init-campaign", "agent/fleet-enrollment", "onboarding",
+		"security", "abuse", "telepurte", "performance-profiles", "openflux", "cdn-provider", "censor-check",
+		"decoy", "geo-assets", "integrations/cloudflare", "settings", "security-profiles", "transit-pool-policies",
+		"telegram-proxies", "internal-tokens", "mcp", "notifications/telegram", "providers", "statuspage",
+		"subscription-page", "subscription-presentation", "support",
+	} {
+		path := "/api/v1/" + root
+		if p == path || strings.HasPrefix(p, path+"/") {
+			return a.engineOnly(w, r)
+		}
+	}
 	return false
 }
 
@@ -607,17 +374,7 @@ func (a *APIPlane) handleAddPoolMember(w http.ResponseWriter, r *http.Request, g
 	if weight <= 0 {
 		weight = 100
 	}
-	_, err := a.db.ExecContext(r.Context(), `
-		INSERT INTO node_group_members (node_id, group_id, enabled, drained, priority, weight, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now())
-		ON CONFLICT (node_id, group_id) DO UPDATE SET enabled = EXCLUDED.enabled, drained = EXCLUDED.drained, priority = EXCLUDED.priority, weight = EXCLUDED.weight`,
-		req.NodeID, gid, enabled, req.Drained, req.Priority, weight,
-	)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to add pool member"})
-		return
-	}
-	a.handleGetNodeGroup(w, r, gid)
+	a.mutatePoolMember(w, r, op, gid, req.NodeID, "add", enabled, req.Drained, req.Priority, weight)
 }
 
 func (a *APIPlane) handleUpdatePoolMember(w http.ResponseWriter, r *http.Request, gid, nodeID string) {
@@ -639,20 +396,7 @@ func (a *APIPlane) handleUpdatePoolMember(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	_, err := a.db.ExecContext(r.Context(), `
-		UPDATE node_group_members
-		SET enabled = COALESCE($3, enabled),
-		    drained = COALESCE($4, drained),
-		    priority = COALESCE($5, priority),
-		    weight = COALESCE($6, weight)
-		WHERE group_id = $1 AND node_id = $2`,
-		gid, nodeID, req.Enabled, req.Drained, req.Priority, req.Weight,
-	)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update member"})
-		return
-	}
-	a.handleGetNodeGroup(w, r, gid)
+	a.mutatePoolMember(w, r, op, gid, nodeID, "update", req.Enabled, req.Drained, req.Priority, req.Weight)
 }
 
 func (a *APIPlane) handleDeletePoolMember(w http.ResponseWriter, r *http.Request, gid, nodeID string) {
@@ -664,8 +408,7 @@ func (a *APIPlane) handleDeletePoolMember(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM node_group_members WHERE group_id = $1 AND node_id = $2`, gid, nodeID)
-	a.handleGetNodeGroup(w, r, gid)
+	a.mutatePoolMember(w, r, op, gid, nodeID, "delete")
 }
 
 func (a *APIPlane) handleCreateNodeDomain(w http.ResponseWriter, r *http.Request, nodeID string) {
@@ -774,7 +517,7 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 	ctx := r.Context()
 
 	var freshMetricNodes, totalAppliedNodes, openIncidents int
-	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid).Scan(&openIncidents); err != nil {
+	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid, healthFlowFilter(r)).Scan(&openIncidents); err != nil {
 		storageFailure(w)
 		return
 	}
@@ -783,7 +526,7 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 		FROM nodes n
 		JOIN node_current_status ncs ON ncs.node_id = n.id
 		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)
-		  AND ncs.updated_at >= now() - interval '15 minutes'`, pid).Scan(&freshMetricNodes); err != nil {
+		  AND ncs.updated_at >= now() - interval '15 minutes'`+healthNodeFilter, pid, healthFlowFilter(r)).Scan(&freshMetricNodes); err != nil {
 		storageFailure(w)
 		return
 	}
@@ -791,7 +534,7 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT cb.id, cb.name, coalesce(cb.status,'draft'), coalesce(cb.work_state,'draft_saved'),
 		       coalesce(cb.active_version_id,''), coalesce(cb.draft_version_id,''),
-		       coalesce(hus.overall_status, CASE WHEN cb.status = 'applied' THEN 'healthy' ELSE 'unknown' END),
+		       `+observedUnitSQL+`,
 		       hus.last_checked_at,
  coalesce(stats.applied,0),coalesce(stats.util,0),stats.cert,coalesce(probes.latency,0)
 		FROM connection_bundles cb
@@ -806,8 +549,8 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
  SELECT connection_unit_id,percentile_cont(0.95) WITHIN GROUP(ORDER BY latency_ms) AS latency
  FROM synthetic_probes WHERE checked_at>=now()-interval '24 hours' AND latency_ms>0 GROUP BY connection_unit_id
  ) probes ON probes.connection_unit_id=cb.id
- WHERE ($1 = '' OR cb.project_id = $1)
-		ORDER BY cb.name ASC`, pid)
+ WHERE ($1 = '' OR cb.project_id = $1) AND ($2='' OR cb.id=$2)
+		ORDER BY cb.name ASC`, pid, healthFlowFilter(r))
 	units := make([]map[string]any, 0)
 	healthy := 0
 	if err != nil {
@@ -837,7 +580,9 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 			cellStatus = "critical"
 		}
 		freshness := "fresh"
-		if !checkedAt.Valid || time.Since(checkedAt.Time) > 15*time.Minute {
+		if !checkedAt.Valid {
+			freshness = "unknown"
+		} else if time.Since(checkedAt.Time) > 15*time.Minute {
 			freshness = "stale"
 		}
 		capStatus := "ok"
@@ -887,7 +632,7 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 			"overall_status":     overall,
 			"status":             cellStatus,
 			"applied_nodes":      appliedCount,
-			"routes_healthy":     cellStatus == "ok" || cbSt == "applied",
+			"routes_healthy":     cellStatus == "ok" && freshness == "fresh",
 			"capacity": map[string]any{
 				"status":                  capStatus,
 				"freshness":               freshness,

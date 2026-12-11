@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/looksmm/axottle/internal/agenttasks"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -94,6 +95,9 @@ func (p *AgentPlane) StartMaintenance(ctx context.Context) {
 					SET agent_status = 'offline', updated_at = now()
 					FROM agents a
 					WHERE a.node_id = ncs.node_id AND a.status = 'offline' AND ncs.agent_status = 'online'`)
+				if err := settleHealthTasks(mCtx, p.db, ""); err != nil && mCtx.Err() == nil {
+					log.Printf("native-agent: reconcile health actions: %v", err)
+				}
 				if lastPrune.IsZero() || now.Sub(lastPrune) >= time.Hour {
 					_, _ = p.db.ExecContext(mCtx, `DELETE FROM node_metrics WHERE ts < now() - interval '7 days'`)
 					lastPrune = now
@@ -207,12 +211,15 @@ func (p *AgentPlane) Handle(w http.ResponseWriter, r *http.Request) bool {
 		p.handleIdentity(w, r)
 		return true
 	case r.Method == http.MethodGet && path == "/agent/v1/qos-overrides":
-		if _, ok := p.authenticate(r); !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		ident, ok := p.authenticate(r)
+		if !ok || ident.NodeID == "" {
+			writeJSON(w, 401, map[string]string{"error": "node registration required"})
 			return true
 		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"overrides": []any{}})
+		writeInventory(w, p.db.QueryRowContext(r.Context(), `SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'id',id,'node_id',node_id,'user_uuid',user_uuid,'rate_kbps',rate_kbps,'expires_at',expires_at) ORDER BY id),'[]')
+            FROM abuse_qos_overrides WHERE (node_id=$1 OR node_id IS NULL) AND state='active' AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at>now())`, ident.NodeID), "overrides")
 		return true
 	default:
 		return false
@@ -485,7 +492,7 @@ func (p *AgentPlane) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for k, v := range payload {
-		if strings.HasPrefix(k, "can_") {
+		if _, ok := v.(bool); ok && (strings.HasPrefix(k, "can_") || strings.HasPrefix(k, "has_") || strings.HasPrefix(k, "decoy_")) {
 			caps[k] = v
 		}
 	}
@@ -606,6 +613,19 @@ type leasedTaskEnvelope struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+var errTaskSize = errors.New("task exceeds agent envelope limit")
+
+func validateTaskSize(id, kind string, payload json.RawMessage) error {
+	wire, err := json.Marshal(leasedTaskEnvelope{ID: id, Kind: kind, Payload: payload})
+	if err != nil {
+		return err
+	}
+	if len(wire)+1 > agenttasks.EnvelopeLimit(kind) {
+		return errTaskSize
+	}
+	return nil
+}
+
 func (p *AgentPlane) leaseNextTask(ctx context.Context, ident AgentIdentity) (*leasedTaskEnvelope, error) {
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -646,6 +666,19 @@ func (p *AgentPlane) leaseNextTask(ctx context.Context, ident AgentIdentity) (*l
 		return nil, err
 	}
 
+	// Older panels and external producers may have queued oversized tasks.
+	// End the task once instead of leasing it again every five minutes.
+	if sizeErr := validateTaskSize(id, kind, json.RawMessage(payloadRaw)); sizeErr != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_tasks SET status='failed',agent_id=$2,
+          error_message=$3, finished_at=now(), updated_at=now(),lease_expires_at=NULL WHERE id=$1`, id, ident.ID, sizeErr.Error()); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		p.notifyTaskDone(id)
+		return nil, nil
+	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE agent_tasks
 		SET status = 'leased',
@@ -773,8 +806,18 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 
 	if status == "succeeded" && kind == "netaddr.inventory" && ident.NodeID != "" {
 		if err := syncNodeIPInventory(ctx, tx, ident.NodeID, resJSON, finishedAt); err != nil {
-			writeJSON(w, 503, map[string]string{"error": "network inventory write failed"})
-			return
+			var rejected inventoryRejection
+			if !errors.As(err, &rejected) {
+				writeJSON(w, 503, map[string]string{"error": "network inventory write failed"})
+				return
+			}
+			// Acknowledge delivery, but don't report a discarded snapshot as a
+			// successful refresh to the panel or consumers of the task history.
+			status = "failed"
+			if _, err := tx.ExecContext(ctx, `UPDATE agent_tasks SET status='failed',error_message=$2 WHERE id=$1`, taskID, rejected.Error()); err != nil {
+				writeJSON(w, 503, map[string]string{"error": "task storage unavailable"})
+				return
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -794,20 +837,30 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+type inventoryRejection string
+
+func (e inventoryRejection) Error() string { return string(e) }
+
 func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, finished time.Time) error {
 	var report struct {
-		Status    string
-		Checked   time.Time `json:"checked_at"`
-		Partial   bool
-		Addresses []struct {
+		Status, Reason string
+		Checked        time.Time `json:"checked_at"`
+		Partial        bool
+		Addresses      []struct {
 			IP, Iface, Interface string
 			IsPrimary            *bool `json:"is_primary"`
 			PrefixLen            *int  `json:"prefix_len"`
 		}
 		Interfaces, Routes, Rules json.RawMessage
 	}
-	if json.Unmarshal([]byte(raw), &report) != nil || (report.Status != "" && report.Status != "ok" && report.Status != "partial") || report.Addresses == nil {
-		return nil
+	if json.Unmarshal([]byte(raw), &report) != nil {
+		return inventoryRejection("invalid network inventory")
+	}
+	if report.Status != "" && report.Status != "ok" && report.Status != "partial" {
+		return inventoryRejection("network inventory " + report.Status + ": " + report.Reason)
+	}
+	if report.Addresses == nil {
+		return inventoryRejection("missing network addresses")
 	}
 	if report.Checked.IsZero() {
 		report.Checked = finished
@@ -819,8 +872,8 @@ func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, fi
 	if err := tx.QueryRowContext(ctx, `SELECT max(checked_at) FROM node_network_state WHERE node_id=$1`, nodeID).Scan(&last); err != nil {
 		return err
 	}
-	if last.Valid && !report.Checked.After(last.Time) {
-		return nil
+	if last.Valid && !report.Checked.Truncate(time.Microsecond).After(last.Time) {
+		return inventoryRejection("network inventory superseded by an equal or newer snapshot")
 	}
 	arr := func(v json.RawMessage) any {
 		if len(v) > 0 && v[0] == '[' {
@@ -871,8 +924,8 @@ func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, fi
 		state = "ok"
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO node_network_state(node_id,status,reason,interfaces_json,routes_json,rules_json,checked_at)
-		VALUES($1,$2,'',coalesce($3::jsonb,'[]'),coalesce($4::jsonb,'[]'),coalesce($5::jsonb,'[]'),$6)
-		ON CONFLICT(node_id) DO UPDATE SET status=$2,reason='',interfaces_json=coalesce($3::jsonb,node_network_state.interfaces_json),routes_json=coalesce($4::jsonb,node_network_state.routes_json),rules_json=coalesce($5::jsonb,node_network_state.rules_json),checked_at=$6`, nodeID, state, ifaces, routes, rules, report.Checked)
+		VALUES($1,$2,$7,coalesce($3::jsonb,'[]'),coalesce($4::jsonb,'[]'),coalesce($5::jsonb,'[]'),$6)
+		ON CONFLICT(node_id) DO UPDATE SET status=$2,reason=$7,interfaces_json=coalesce($3::jsonb,node_network_state.interfaces_json),routes_json=coalesce($4::jsonb,node_network_state.routes_json),rules_json=coalesce($5::jsonb,node_network_state.rules_json),checked_at=$6`, nodeID, state, ifaces, routes, rules, report.Checked, report.Reason)
 	return err
 }
 

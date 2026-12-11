@@ -1,10 +1,12 @@
 package flowtools
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,9 +42,11 @@ type nodePolicy struct {
 	Changed       time.Time  `json:"changed_at"`
 }
 type AgentPolicies struct {
-	Dir  string
-	mu   sync.Mutex
-	seen map[string]nodePoll
+	// Rollout is consulted only after validating the existing enrollment proof.
+	Rollout func(ctx context.Context, project, key, state string) (string, error)
+	Dir     string
+	mu      sync.Mutex
+	seen    map[string]nodePoll
 }
 
 type nodePoll struct {
@@ -74,6 +78,31 @@ func pollProof(id, node, prefix string) string {
 	h := sha256.Sum256([]byte("axottle-agent-poll-v1/" + id + "/" + node + "/" + prefix))
 	return hex.EncodeToString(h[:])
 }
+func (s *AgentPolicies) Release() (string, string) { return availableSourceAgent(), "flow-" + Build }
+
+// RegisterRollout binds an existing registration to its schedule without
+// enabling automatic updates. The database, not this file, holds the order.
+func (s *AgentPolicies) RegisterRollout(project, node, id, prefix string) (string, error) {
+	if !identifier.MatchString(id) || !identifier.MatchString(node) || len(prefix) != 12 {
+		return "", errors.New("invalid agent registration")
+	}
+	key := enrollmentHandle(id, node, prefix)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, err := s.load(key)
+	if err != nil {
+		return "", err
+	}
+	if p.Node != "" && (p.Node != node || p.Project != project) {
+		return "", errors.New("agent registration changed")
+	}
+	if p.Enabled || p.SourceTarget != "" {
+		return "", errors.New("agent already has an independent update policy")
+	}
+	p.Node, p.Project, p.Proof = node, project, pollProof(id, node, prefix)
+	return key, s.store(key, p)
+}
+
 func (s *AgentPolicies) load(key string) (nodePolicy, error) {
 	var p nodePolicy
 	data, err := os.ReadFile(filepath.Join(s.Dir, key+".json"))
@@ -218,6 +247,18 @@ func (s *AgentPolicies) Serve(w http.ResponseWriter, r *http.Request, read Reade
 			policy["source_version"], policy["source_tag"] = available, "flow-"+Build
 			if p.SourceTarget == available && p.SourceAttempt != "" {
 				policy["source_attempt"] = p.SourceAttempt
+			}
+		}
+		if s.Rollout != nil && manager != "" && p.Node != "" && !p.Enabled && p.SourceTarget == "" && availableSourceAgent() != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			attempt, err := s.Rollout(ctx, p.Project, key, s.seen[key].State)
+			cancel()
+			if err != nil {
+				w.WriteHeader(503)
+				return
+			}
+			if attempt != "" {
+				policy["source_version"], policy["source_tag"], policy["source_attempt"] = availableSourceAgent(), "flow-"+Build, attempt
 			}
 		}
 		if manager != "" && p.Requested != "" && p.RequestedTag != "" {

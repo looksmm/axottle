@@ -68,54 +68,14 @@ func (a *APIPlane) handleRemnawaveFull(w http.ResponseWriter, r *http.Request) b
 					a.handleRemnawaveTest(w, r, connID)
 					return true
 				}
-			case "database-setup":
-				if !a.requireConnectionRead(w, r, connID) {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "configured": false, "status": "not_configured"})
-				return true
-			case "metrics":
-				if !a.requireConnectionRead(w, r, connID) {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "metrics": []any{}})
-				return true
-			case "backup-profiles":
-				if !a.requireConnectionRead(w, r, connID) {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"profiles": []any{}, "items": []any{}})
-				return true
-			case "update":
-				if !a.requireConnectionRead(w, r, connID) {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"update_available": false, "status": "up_to_date"})
-				return true
-			case "diagnostics":
-				if !a.requireConnectionRead(w, r, connID) {
-					return true
-				}
-				w.Header().Set("X-Axottle-Engine", "native-go")
-				writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "status": "ok", "checks": []any{}})
-				return true
+			case "database-setup", "metrics", "backup-profiles", "update", "diagnostics":
+				return a.engineOnly(w, r)
 			}
 		}
 	}
-
 	if strings.HasPrefix(p, "/api/v1/remnawave/backup-profiles") || strings.HasPrefix(p, "/api/v1/remnawave/backups") || strings.HasPrefix(p, "/api/v1/remnawave/migrations") {
-		if _, ok := a.requireOperator(w, r); !ok {
-			return true
-		}
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "profiles": []any{}, "backups": []any{}, "migrations": []any{}})
-		return true
+		return a.engineOnly(w, r)
 	}
-
 	return false
 }
 

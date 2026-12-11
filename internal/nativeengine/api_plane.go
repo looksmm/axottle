@@ -69,9 +69,15 @@ func (o *Operator) CanAccessProject(projectID string) bool {
 // Postgres (auth/me, projects, node agent, task queue async/sync, metrics, services)
 // so core requests no longer depend on the closed Axottle Engine.
 type APIPlane struct {
-	Secrets *secretstore.Service
-	db      *sql.DB
-	agents  *AgentPlane
+	RolloutPolicy interface {
+		Release() (string, string)
+		RegisterRollout(project, node, agent, prefix string) (string, error)
+	}
+	// When paired, let the Engine authenticate and serve operations it owns.
+	HasEngine bool
+	Secrets   *secretstore.Service
+	db        *sql.DB
+	agents    *AgentPlane
 
 	regionMu         sync.Mutex
 	pendingRegions   map[string]*RegionCheckJob
@@ -737,6 +743,10 @@ func (a *APIPlane) handleCreateNodeTask(w http.ResponseWriter, r *http.Request, 
 	}
 
 	taskID := "tk_" + randomHex(12)
+	if err := validateTaskSize(taskID, kind, json.RawMessage(payloadRaw)); err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+		return
+	}
 	actor := op.Username
 	if actor == "" {
 		actor = "admin"

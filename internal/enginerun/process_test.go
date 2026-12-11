@@ -34,8 +34,8 @@ func TestStopReapsChildAndPassesSocket(t *testing.T) {
 	record := filepath.Join(dir, "socket")
 	stopped := filepath.Join(dir, "stopped")
 	t.Setenv("AXOTTLE_ENGINE_SOCKET", "untrusted-inherited-value")
-	binary := fixture(t, "v1.0.0", `printf '%s' "$AXOTTLE_ENGINE_SOCKET" > '`+record+`'
-trap 'printf stopped > "`+stopped+`"; exit 0' TERM
+	binary := fixture(t, "v1.0.0", `trap 'printf stopped > "`+stopped+`"; exit 0' TERM
+printf '%s' "$AXOTTLE_ENGINE_SOCKET" > '`+record+`'
 while :; do sleep 0.05; done`)
 	p, err := Start(context.Background(), binary, "v1.0.0", "/tmp/expected.sock", io.Discard)
 	if err != nil {

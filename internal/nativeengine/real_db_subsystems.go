@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -121,7 +122,10 @@ func (a *APIPlane) handleRealDBSubsystems(w http.ResponseWriter, r *http.Request
 		a.handleListProviderBundles(w, r)
 		return true
 
-	// --- Agent Update Rollouts (real 5 rollouts + 25 rollout nodes) ---
+	// Fork rollouts use the signed node schedule, separately from Engine jobs.
+	case r.Method == http.MethodPost && p == "/api/v1/agent/update-rollouts":
+		a.createRollout(w, r)
+		return true
 	case r.Method == http.MethodGet && p == "/api/v1/agent/update-rollouts":
 		a.handleListAgentRollouts(w, r)
 		return true
@@ -137,6 +141,9 @@ func (a *APIPlane) handleRealDBSubsystems(w http.ResponseWriter, r *http.Request
 		a.handleGetTelepurteState(w, r)
 		return true
 	case p == "/api/v1/support/settings":
+		if a.HasEngine {
+			return false
+		}
 		if r.Method == http.MethodGet {
 			a.handleGetSupportSettings(w, r)
 			return true
@@ -852,16 +859,32 @@ func (a *APIPlane) handleListProviderBundles(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": list, "items": list, "count": len(list)})
 }
 
+// Engine history has no project_id. Only show orders whose complete set
+// of nodes can still be attributed to the selected project.
+const legacyRolloutScope = `EXISTS (
+ SELECT 1 FROM agent_update_rollout_nodes r LEFT JOIN nodes n ON n.id=r.node_id
+ WHERE r.rollout_id=job.id HAVING bool_and(n.project_id IS NOT DISTINCT FROM $1)
+)`
+
 func (a *APIPlane) handleListAgentRollouts(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	project, ok := a.requireProject(w, r, op)
+	if !ok {
+		return
+	}
+	list, err := a.listRollouts(r.Context(), project)
+	if err != nil {
+		storageFailure(w)
 		return
 	}
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT id, coalesce(requested_version,''), coalesce(target_version,''), coalesce(status,''),
 		       max_parallel, canary_size, stop_on_failure, coalesce(error_message,''),
 		       coalesce(created_by,''), created_at, updated_at, finished_at
-		FROM agent_update_rollouts ORDER BY created_at DESC LIMIT 30`)
-	list := make([]map[string]any, 0)
+		FROM agent_update_rollouts job WHERE `+legacyRolloutScope+` ORDER BY created_at DESC LIMIT 30`, project)
 	if err != nil {
 		storageFailure(w)
 		return
@@ -893,11 +916,44 @@ func (a *APIPlane) handleListAgentRollouts(w http.ResponseWriter, r *http.Reques
 	}
 	_ = rows.Close()
 	w.Header().Set("X-Axottle-Engine", "native-go")
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i]["created_at"].(time.Time).After(list[j]["created_at"].(time.Time))
+	})
+	if len(list) > 30 {
+		list = list[:30]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"rollouts": list, "items": list})
 }
 
 func (a *APIPlane) handleGetAgentRollout(w http.ResponseWriter, r *http.Request, rid string) {
-	if _, ok := a.requireOperator(w, r); !ok {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	project, ok := a.requireProject(w, r, op)
+	if !ok {
+		return
+	}
+	if strings.HasPrefix(rid, "fork_") {
+		present, err := a.rolloutTable(r.Context())
+		if err != nil {
+			storageFailure(w)
+			return
+		}
+		if !present {
+			writeJSON(w, 404, map[string]string{"error": "rollout not found"})
+			return
+		}
+		job, _, err := a.refreshRollout(r.Context(), project, rid, "", "")
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, 404, map[string]string{"error": "rollout not found"})
+			return
+		}
+		if err != nil {
+			storageFailure(w)
+			return
+		}
+		writeJSON(w, 200, job.view())
 		return
 	}
 	var reqV, tgtV, st, errMsg, by string
@@ -905,7 +961,7 @@ func (a *APIPlane) handleGetAgentRollout(w http.ResponseWriter, r *http.Request,
 	err := a.db.QueryRowContext(r.Context(), `
 		SELECT coalesce(requested_version,''), coalesce(target_version,''), coalesce(status,''),
 		       coalesce(error_message,''), coalesce(created_by,''), created_at, updated_at
-		FROM agent_update_rollouts WHERE id = $1`, rid,
+		FROM agent_update_rollouts job WHERE job.id=$2 AND `+legacyRolloutScope, project, rid,
 	).Scan(&reqV, &tgtV, &st, &errMsg, &by, &cr, &up)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "rollout not found"})
@@ -919,7 +975,7 @@ func (a *APIPlane) handleGetAgentRollout(w http.ResponseWriter, r *http.Request,
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT r.node_id, coalesce(n.name,''), r.ordinal, coalesce(r.phase,''), coalesce(r.status,''), coalesce(r.reason,'')
 		FROM agent_update_rollout_nodes r LEFT JOIN nodes n ON n.id = r.node_id
-		WHERE r.rollout_id = $1 ORDER BY r.ordinal ASC`, rid)
+		WHERE r.rollout_id = $1 AND n.project_id=$2 ORDER BY r.ordinal ASC`, rid, project)
 	if err != nil {
 		storageFailure(w)
 		return
