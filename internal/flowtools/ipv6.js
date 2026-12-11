@@ -22,7 +22,14 @@ async function ipv6Api(flow, method = 'GET', body, edge = '') {
 }
 
 function transitControls(before, flow) {
-  mountButton(before.parentElement, 'ipv6', 'IPv6 каскадов', b => openTransitEditor(b, flow), before);
+  const button=mountButton(before.parentElement, 'ipv6', 'IPv6 каскадов', b => openTransitEditor(b, flow), before,'md');
+  if(button.firstElementChild)return;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  for(const [key,value] of Object.entries({viewBox:'0 0 24 24',width:'16',height:'16',fill:'none',stroke:'currentColor','stroke-width':'2','stroke-linejoin':'round','aria-hidden':'true'}))svg.setAttribute(key,value);
+  svg.style.flexShrink='0';
+  const network=document.createElementNS(svg.namespaceURI,'path');
+  network.setAttribute('d','M9 2h6v6H9z M2 16h6v6H2z M16 16h6v6h-6z M12 8v4 M5 16v-4h14v4');
+  svg.append(network);button.prepend(svg);
 }
 
 function openTransitEditor(trigger, flow, edge = '') {

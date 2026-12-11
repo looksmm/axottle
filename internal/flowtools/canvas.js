@@ -8,8 +8,8 @@ const element = (tag, text, classes = '') => {
   return el;
 };
 // The React Button and canvas actions share the same size, color and focus tokens.
-function flowButton(title,variant='outline') {
-  const b=element('button',title,[nativeButtonTheme.base,nativeButtonTheme.variants[variant],nativeButtonTheme.sizes.sm].join(' '));
+function flowButton(title,variant='outline',size='sm') {
+  const b=element('button',title,[nativeButtonTheme.base,nativeButtonTheme.variants[variant],nativeButtonTheme.sizes[size]].join(' '));
   b.type='button';
   return b;
 }

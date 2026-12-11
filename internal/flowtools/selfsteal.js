@@ -5,10 +5,10 @@ const diagText = 'text-[12px] text-[var(--axo-text-muted)]';
 const diagBox = 'grid min-w-0 gap-1 rounded-lg border border-[var(--axo-border)] bg-[var(--axo-surface)] p-2';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const activeChecks = new WeakMap();
-function mountButton(parent, key, title, action, before) {
+function mountButton(parent, key, title, action, before, size='sm') {
   let button = [...parent.children].find(e => e.dataset.axoCheck === key);
   if (!button) {
-    button = flowButton(title);button.setAttribute('aria-haspopup','dialog');
+    button = flowButton(title,'outline',size);button.setAttribute('aria-haspopup','dialog');
     button.type = 'button';button.dataset.axoCheck = key;
     if (before) before.before(button);else parent.append(button);
   }
