@@ -91,3 +91,7 @@
 | axottle-core-linux-arm64 | `5f0ad0f5b0eb63cf97cc582245c99519c4f3c69436e6624cffd9ed8b621a93c4` |
 | looksmm-agent-linux-amd64 | `d975d9850d40d1412a2abc6a0b975f490262ff99c574afa03641c4e80280b09a` |
 | looksmm-agent-linux-arm64 | `8708bf3f7c45c9a50b5e3c2c381a8954fbda358430aa7020f4e0636d33a1610d` |
+
+## Проверка обновления до flow-100
+
+На Linux ARM64 штатный механизм установил подписанный `flow-100` из публичного канала поверх `flow-99`. После перезапуска с Engine v2.0.5 действующая сессия владельца открыла ранее созданный проект. Для восьми опубликованных файлов сверены SHA-256, для манифеста проверена подпись. [Релиз flow-100](https://github.com/looksmm/axottle/releases/tag/flow-100)
