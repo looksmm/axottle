@@ -379,3 +379,25 @@ func TestGraphConcurrentSaveDB(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 }
+
+func TestGraphRestoreReplacesCompilerDraftDB(t *testing.T) {
+	p := graphPanel(t)
+	_, err := p.app.db.Exec(`UPDATE connection_bundles SET active_version_id='active';
+	INSERT INTO connection_bundle_versions VALUES
+	('active','flow','{"layout":{"zoom":2},"blocks":[{"id":"a","type":"entry","data":{"port":443}}],"edges":[]}'),
+	('older','flow','{"layout":{"zoom":3},"blocks":[{"id":"a","type":"entry","data":{"port":8443}}],"edges":[]}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ path, body, src, port string }{{"discard-draft", "{}", "active", "443"}, {"rollback", `{"version_id":"older"}`, "older", "8443"}} {
+		w := call(p.http, "POST", "/api/v1/connection-units/flow/"+c.path+"?project_id=pa", c.body, p.owner, "")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"port":`+c.port) {
+			t.Fatal(c.path, w.Code, w.Body)
+		}
+		var matches bool
+		err = p.app.db.QueryRow(`SELECT d.graph_snapshot_json=s.graph_snapshot_json AND g.layout_json=s.graph_snapshot_json->'layout' FROM connection_bundle_versions d,connection_bundle_versions s,flow_graphs g WHERE d.id='draft' AND s.id=$1 AND g.id='graph'`, c.src).Scan(&matches)
+		if err != nil || !matches {
+			t.Fatal(c.path, matches, err)
+		}
+	}
+}

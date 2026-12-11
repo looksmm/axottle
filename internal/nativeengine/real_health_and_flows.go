@@ -872,9 +872,15 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var lockedID string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM connection_bundles WHERE id=$1 AND project_id=$2 FOR UPDATE`, unitID, projectID).Scan(&lockedID); err != nil {
+	var draft, active string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(draft_version_id,''), coalesce(active_version_id,'') FROM connection_bundles WHERE id=$1 AND project_id=$2 FOR UPDATE`, unitID, projectID).Scan(&draft, &active); err != nil {
 		return err
+	}
+	if draft == "" || draft == active {
+		return errors.New("no separate draft version")
+	}
+	if workState == "clean" {
+		versionID = active
 	}
 	var snapRaw string
 	err = tx.QueryRowContext(ctx, `
@@ -887,6 +893,7 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 	}
 
 	var snap struct {
+		Layout json.RawMessage `json:"layout"`
 		Blocks []struct {
 			ID        string         `json:"id"`
 			Type      string         `json:"type"`
@@ -910,7 +917,7 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 
 	var graphID string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id FROM flow_graphs WHERE bundle_id = $1 ORDER BY updated_at DESC LIMIT 1`, unitID,
+		SELECT id FROM flow_graphs WHERE bundle_id = $1 AND version_id=$2 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`, unitID, draft,
 	).Scan(&graphID); err != nil {
 		return errors.New("draft graph not found")
 	}
@@ -964,8 +971,19 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 		}
 	}
 
-	_, _ = tx.ExecContext(ctx, `UPDATE flow_graphs SET updated_at = now() WHERE id = $1`, graphID)
-	_, _ = tx.ExecContext(ctx, `UPDATE connection_bundles SET work_state = $2, updated_at = now() WHERE id = $1`, unitID, workState)
+	if len(snap.Layout) == 0 || string(snap.Layout) == "null" {
+		snap.Layout = json.RawMessage("{}")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flow_graphs SET layout_json=$2::jsonb, updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$1`, graphID, string(snap.Layout)); err != nil {
+		return err
+	}
+	var saved string
+	if err := tx.QueryRowContext(ctx, `UPDATE connection_bundle_versions SET graph_snapshot_json=$3::jsonb WHERE id=$1 AND bundle_id=$2 RETURNING id`, draft, unitID, snapRaw).Scan(&saved); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE connection_bundles SET work_state=$2,status=CASE WHEN $2='clean' THEN 'applied' ELSE 'ready_to_apply' END, updated_at=now() WHERE id=$1`, unitID, workState); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
