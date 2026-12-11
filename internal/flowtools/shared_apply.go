@@ -1255,7 +1255,8 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 }
 
 func (a activeTransitInbound) isTransit() bool {
-	return !a.ClientTransport && !strings.Contains(a.Tag, "-client-")
+	return !a.ClientTransport && !strings.Contains(a.Tag, "-client-") &&
+		(a.Tag == "" || isExitManagedInboundTag(a.Tag))
 }
 
 func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID string) *activeTransitInbound {
@@ -3624,6 +3625,12 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 			return nil, err
 		}
 		for _, in := range frag.Inbounds {
+			// A transit contribution stores the full merged node profile. Mirror
+			// buildPerExitNodeConfig: preserved entry listeners belong to other
+			// roles and must not shadow exits or trigger service-user lookups.
+			if !isExitManagedInboundTag(in.Tag) {
+				continue
+			}
 			sid := ""
 			if len(in.Stream.Reality.ShortIDs) > 0 {
 				sid = in.Stream.Reality.ShortIDs[0]
@@ -3634,13 +3641,14 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 			}
 			seen[key] = true
 			item := activeTransitInbound{
-				BundleID:   bundleID,
-				NodeID:     nodeID,
-				Tag:        in.Tag,
-				Listen:     in.Listen,
-				Port:       in.Port,
-				PrivateKey: in.Stream.Reality.PrivateKey,
-				ShortID:    sid,
+				BundleID:        bundleID,
+				NodeID:          nodeID,
+				Tag:             in.Tag,
+				ClientTransport: strings.Contains(in.Tag, "-client-"),
+				Listen:          in.Listen,
+				Port:            in.Port,
+				PrivateKey:      in.Stream.Reality.PrivateKey,
+				ShortID:         sid,
 			}
 			if len(in.Stream.Reality.Names) > 0 {
 				item.ServerName = in.Stream.Reality.Names[0]
