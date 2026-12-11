@@ -70,6 +70,7 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 		next.ServeHTTP(w, r)
 		return
 	}
+	if code:=flowAccess(r,read,flow,project);code!=http.StatusOK{w.WriteHeader(code);return}
 	if actor.Username == "" {
 		actor.Username = "admin"
 	}
@@ -90,6 +91,13 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 			"message": err.Error(),
 		})
 	}
+}
+
+func flowAccess(r *http.Request, read Reader, flow, project string) int {
+	var doc struct {ID string;Project string `json:"project_id"`}
+	if code:=read(r,"/api/v1/connection-units/"+flow,&doc); code!=http.StatusOK{return code}
+	if doc.ID!=flow||doc.Project!=project{return http.StatusForbidden}
+	return http.StatusOK
 }
 
 type compiledPlanDoc struct {

@@ -40,6 +40,7 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 	if code := read(r, "/api/v1/auth/me", &actor); code != http.StatusOK {
 		return false
 	}
+	if code:=flowAccess(r,read,flow,project);code!=http.StatusOK{w.WriteHeader(code);return true}
 	if r.Method == http.MethodPost {
 		if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
 			return false
