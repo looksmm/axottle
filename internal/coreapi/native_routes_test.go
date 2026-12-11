@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -234,4 +235,61 @@ func TestNativeRemnawaveCredentialMigrationDB(t *testing.T) {
 		t.Fatal("rotate HTTP", w.Code)
 	}
 	check(v.ID, "fixture-changed")
+}
+
+func TestNativeRemnawaveSyncDB(t *testing.T) {
+	p := openNativePanel(t)
+	mode := "ok"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode == "outage" || (mode == "partial" && r.URL.Path == "/api/internal-squads") {
+			w.WriteHeader(503)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/nodes":
+			io.WriteString(w, `{"response":[{"uuid":"n1","isConnected":true}]}`)
+		case "/api/config-profiles":
+			io.WriteString(w, `{"response":{"configProfiles":[]}}`)
+		case "/api/internal-squads":
+			io.WriteString(w, `{"response":{"internalSquads":[]}}`)
+		}
+	}))
+	defer upstream.Close()
+	_, err := p.app.db.Exec(`INSERT INTO projects(id,name) VALUES ('pa','A'); CREATE TABLE remnawave_connections(id text primary key, project_id text, api_url text,api_token_encrypted text,status text,last_sync_at timestamptz,last_test_at timestamptz,created_at timestamptz default now());
+	CREATE TABLE remnawave_nodes_snapshot(id text,connection_id text,remnawave_node_id text,name text,status text,raw_json jsonb,updated_at timestamptz);
+	CREATE TABLE nodes(id text,project_id text,remnawave_node_id text,connection_id text); CREATE TABLE node_current_status(node_id text, remnawave_status text,updated_at timestamptz);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.app.db.Exec("INSERT INTO remnawave_connections(id,project_id,api_url,api_token_encrypted) VALUES ('first','pa','http://example.invalid','fixture'),('selected','pa',$1,'fixture')", upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	for _, tc := range []struct {
+		mode, status string
+		code         int
+	}{{"ok", "connected", 200}, {"partial", "partial", 502}, {"outage", "error", 502}} {
+		mode = tc.mode
+		w := call(p.http, "POST", "/api/v1/remnawave/connections/selected/sync", "{}", p.owner, "")
+		var out struct {
+			Status string
+			Synced string `json:"synced_at"`
+			Squads *int   `json:"squads_count"`
+		}
+		if w.Code != tc.code || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Status != tc.status {
+			t.Fatalf("sync: %d %s", w.Code, w.Body)
+		}
+		if mode == "ok" {
+			last = out.Synced
+			if last == "" || out.Squads == nil || *out.Squads != 0 {
+				t.Fatal("missing empty result")
+			}
+		} else if out.Synced != last || out.Squads != nil {
+			t.Fatal("incorrect partial/failed result")
+		}
+	}
+	var conn string
+	if err := p.app.db.QueryRow("SELECT connection_id FROM remnawave_nodes_snapshot WHERE remnawave_node_id='n1'").Scan(&conn); err != nil || conn != "selected" {
+		t.Fatal(conn, err)
+	}
 }

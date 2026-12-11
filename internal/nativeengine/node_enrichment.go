@@ -530,16 +530,31 @@ func (a *APIPlane) syncRemnawaveNodesSnapshot(ctx context.Context, projectID str
 	if !ok {
 		return 0
 	}
-	updated := 0
+	count, err := a.saveRemnawaveNodes(ctx, projectID, connID, rawList)
+	if err != nil {
+		return 0
+	}
+	return count
+}
+
+func (a *APIPlane) saveRemnawaveNodes(ctx context.Context, projectID, connID string, rawList []any) (int, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var locked string
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM remnawave_connections WHERE id=$1 AND project_id=$2 FOR UPDATE", connID, projectID).Scan(&locked); err != nil {
+		return 0, err
+	}
+	seen := make([]string, 0, len(rawList))
 	for _, item := range rawList {
 		m, _ := item.(map[string]any)
-		if m == nil {
-			continue
-		}
+
 		rwUUID := strings.TrimSpace(strField(m, "uuid"))
 		name := strings.TrimSpace(strField(m, "name"))
 		if rwUUID == "" {
-			continue
+			return 0, fmt.Errorf("node snapshot missing uuid")
 		}
 		isConn, _ := m["isConnected"].(bool)
 		isDis, _ := m["isDisabled"].(bool)
@@ -550,32 +565,42 @@ func (a *APIPlane) syncRemnawaveNodesSnapshot(ctx context.Context, projectID str
 			rwStatus = "connected"
 		}
 		rawBytes, _ := json.Marshal(m)
-		res, err := a.db.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE remnawave_nodes_snapshot
 			SET name = $3, status = $4, raw_json = $5::jsonb, updated_at = now()
 			WHERE connection_id = $1 AND remnawave_node_id = $2`,
 			connID, rwUUID, name, rwStatus, string(rawBytes))
-		if err == nil {
-			if n, _ := res.RowsAffected(); n == 0 {
-				_, _ = a.db.ExecContext(ctx, `
-					INSERT INTO remnawave_nodes_snapshot (id, connection_id, remnawave_node_id, name, status, raw_json, updated_at)
-					VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())`,
-					randomHex(16), connID, rwUUID, name, rwStatus, string(rawBytes))
-			}
-			updated++
+		if err != nil {
+			return 0, err
 		}
-		_, _ = a.db.ExecContext(ctx, `
+		if n, _ := res.RowsAffected(); n == 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO remnawave_nodes_snapshot (id, connection_id, remnawave_node_id, name, status, raw_json, updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6::jsonb,now())`, randomHex(16), connID, rwUUID, name, rwStatus, string(rawBytes)); err != nil {
+				return 0, err
+			}
+		}
+		seen = append(seen, rwUUID)
+		_, err = tx.ExecContext(ctx, `
 			UPDATE node_current_status ncs
 			SET remnawave_status = $2, updated_at = now()
 			FROM nodes n
-			WHERE n.id = ncs.node_id AND n.remnawave_node_id = $1`, rwUUID, rwStatus)
+			WHERE n.id = ncs.node_id AND n.remnawave_node_id = $1 AND n.project_id=$3 AND n.connection_id=$4`, rwUUID, rwStatus, projectID, connID)
+		if err != nil {
+			return 0, err
+		}
 		if cc := strings.ToUpper(strings.TrimSpace(strField(m, "countryCode"))); len(cc) == 2 {
-			_, _ = a.db.ExecContext(ctx, `
+			_, err = tx.ExecContext(ctx, `
 				UPDATE nodes
 				SET country_code = $2, country_name = CASE WHEN coalesce(country_name,'') = '' THEN $3 ELSE country_name END
-				WHERE remnawave_node_id = $1 AND coalesce(country_code,'') = ''`,
-				rwUUID, cc, countryCodeToName(cc))
+				WHERE remnawave_node_id = $1 AND coalesce(country_code,'') = '' AND project_id=$4 AND connection_id=$5`,
+				rwUUID, cc, countryCodeToName(cc), projectID, connID)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
-	return updated
+	if _, err := tx.ExecContext(ctx, `DELETE FROM remnawave_nodes_snapshot WHERE connection_id=$1 AND NOT(remnawave_node_id=ANY($2::text[]))`, connID, seen); err != nil {
+		return 0, err
+	}
+	return len(seen), tx.Commit()
 }

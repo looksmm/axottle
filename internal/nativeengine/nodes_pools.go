@@ -172,6 +172,9 @@ const nodeSelectColumns = `
 			SELECT status, raw_json, updated_at
 			FROM remnawave_nodes_snapshot
 			WHERE remnawave_node_id = n.remnawave_node_id AND n.remnawave_node_id <> ''
+			  AND connection_id IN (SELECT c.id FROM remnawave_connections c WHERE c.project_id=n.project_id
+			      AND (c.id=n.connection_id OR (coalesce(n.connection_id,'')='' AND NOT EXISTS
+			          (SELECT 1 FROM remnawave_connections other WHERE other.project_id=n.project_id AND other.id<>c.id))))
 			ORDER BY updated_at DESC LIMIT 1
 		) rns ON true`
 

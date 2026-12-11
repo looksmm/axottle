@@ -1066,45 +1066,57 @@ func (a *APIPlane) handleRemnawaveSync(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 
-	nodesCount, profilesCount, squadsCount := 0, 0, 0
-	if doc, code, err := fetchRemnawaveJSON(r.Context(), apiURL, token, "/api/nodes"); err == nil && code == http.StatusOK {
-		if list, ok := doc["response"].([]any); ok {
-			nodesCount = len(list)
+	out := map[string]any{"connection_id": cid}
+	failed := []string{}
+	for _, resource := range []struct{ path, key, field string }{
+		{"/api/nodes", "", "nodes_count"},
+		{"/api/config-profiles", "configProfiles", "config_profiles_count"},
+		{"/api/internal-squads", "internalSquads", "squads_count"},
+	} {
+		doc, code, err := fetchRemnawaveJSON(r.Context(), apiURL, token, resource.path)
+		value := doc["response"]
+		if resource.key != "" {
+			nested, _ := value.(map[string]any)
+			value = nested[resource.key]
 		}
-	}
-	if doc, code, err := fetchRemnawaveJSON(r.Context(), apiURL, token, "/api/config-profiles"); err == nil && code == http.StatusOK {
-		if respObj, ok := doc["response"].(map[string]any); ok {
-			if list, ok := respObj["configProfiles"].([]any); ok {
-				profilesCount = len(list)
+		list, valid := value.([]any)
+		if err == nil && code == 200 && valid {
+			if resource.path == "/api/nodes" {
+				_, err = a.saveRemnawaveNodes(r.Context(), pid, cid, list)
+			}
+			if err == nil {
+				out[resource.field] = len(list)
+				continue
 			}
 		}
+		failed = append(failed, resource.path)
 	}
-	if doc, code, err := fetchRemnawaveJSON(r.Context(), apiURL, token, "/api/internal-squads"); err == nil && code == http.StatusOK {
-		if respObj, ok := doc["response"].(map[string]any); ok {
-			if list, ok := respObj["internalSquads"].([]any); ok {
-				squadsCount = len(list)
-			}
-		}
+	status, code := "connected", http.StatusOK
+	success := len(failed) == 0
+	if !success {
+		status, code = "partial", http.StatusBadGateway
 	}
-
+	if len(failed) == 3 {
+		status = "error"
+	}
+	var lastSync sql.NullTime
+	err = a.db.QueryRowContext(r.Context(), `UPDATE remnawave_connections SET status=CASE WHEN $3 THEN 'connected' ELSE 'error' END,
+		last_sync_at=CASE WHEN $3 THEN now() ELSE last_sync_at END,last_test_at=now() WHERE id=$1 AND project_id=$2 RETURNING last_sync_at`, cid, pid, success).Scan(&lastSync)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "sync result could not be saved"})
+		return
+	}
 	rwCacheMu.Lock()
 	delete(rwCache, "squads:"+cid)
 	rwCacheMu.Unlock()
-
-	a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
-
-	_, _ = a.db.ExecContext(r.Context(), `
-		UPDATE remnawave_connections SET status = 'connected', last_sync_at = now(), last_test_at = now() WHERE id = $1`, cid)
-	a.recordAudit(r.Context(), op, "remnawave.sync", "remnawave_connection", cid, cid, "Синхронизация с Remnawave", true)
-
+	a.recordAudit(r.Context(), op, "remnawave.sync", "remnawave_connection", cid, cid, "Синхронизация с Remnawave: "+status, success)
+	out["ok"], out["status"], out["failed_resources"] = success, status, failed
+	if !success {
+		out["error"] = "Remnawave sync " + status
+	}
+	if lastSync.Valid {
+		out["synced_at"] = lastSync.Time
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                    true,
-		"connection_id":         cid,
-		"status":                "connected",
-		"nodes_count":           nodesCount,
-		"config_profiles_count": profilesCount,
-		"squads_count":          squadsCount,
-		"synced_at":             time.Now().UTC().Format(time.RFC3339),
-	})
+	writeJSON(w, code, out)
 }
