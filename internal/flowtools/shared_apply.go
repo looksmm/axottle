@@ -504,10 +504,25 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	if err != nil {
 		return true, fmt.Errorf("load active transit inbounds: %w", err)
 	}
-	_ = resolveTransitClientUUIDs(ctx, rw, activeTransit)
-	transitClientUUID := pickStableTransitClientUUID(activeTransit)
-	if transitClientUUID == "" {
-		transitClientUUID = generateUUIDv4()
+	// Only resolve credentials on nodes referenced by this plan. A missing
+	// legacy user on an unrelated exit must not prevent applying this Flow.
+	targets := make(map[string][]activeTransitInbound)
+	if transitProfile != nil {
+		for _, node := range transitProfile.NodeIDs {
+			targets[node] = activeTransit[node]
+		}
+	}
+	for _, nodes := range entryProfile.OutboundNodeIDs {
+		for _, node := range nodes {
+			targets[node] = activeTransit[node]
+		}
+	}
+	if err := resolveTransitClientUUIDs(ctx, rw, targets); err != nil {
+		return true, fmt.Errorf("resolve transit clients: %w", err)
+	}
+	transitClientUUID, err := flowTransitClientUUID(flow, targets)
+	if err != nil {
+		return true, err
 	}
 
 	// Load selected configurator mode for this Flow (default: inject_hosts)
@@ -520,13 +535,35 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
 	clientTransport := extractEntryClientTransport(entryProfile)
 
+	// Inspect all entries before modifying exit profiles or recording an apply.
+	draftPorts := draftGraphPorts(draftGraphRaw)
+	inspectedByNode := make(map[string]map[int]portInspectState)
+	for _, node := range entryProfile.NodeIDs {
+		if nodesByID[node].RemnawaveNodeID == "" {
+			return true, fmt.Errorf("входная нода %s не привязана к Remnawave", node)
+		}
+		inbound, block, err := pickEntryInbound(entryProfile, node)
+		if err != nil {
+			return true, err
+		}
+		port := intendedEntryPort(inbound, draftPorts[block])
+		candidates := append([]int{port}, alternateEntryPorts[:]...)
+		inspected := s.inspectNodePorts(r, read, node, candidates)
+		inspectedByNode[node] = inspected
+		if inspected[port].OccupiedByOther {
+			if chosen, _ := resolveSafeEntryPort(port, nil, nodesByID[node], inspected); chosen == 0 {
+				response(w, http.StatusConflict, map[string]any{"code": "no_available_entry_port", "node_id": node, "ports": candidates, "message": "Входные порты заняты или недоступны"})
+				return true, nil
+			}
+		}
+	}
 	frozenDraft, frozenGraph, err := recordApplyIntent(ctx, s.Database, project, flow, planID, plan.Revision, bundle.DraftVersionID, draftGraphRaw)
 	if err != nil {
 		return true, fmt.Errorf("cannot start apply; finish the pending plan first: %w", err)
 	}
 	bundle.DraftVersionID = frozenDraft
 	draftGraphRaw = frozenGraph
-	draftPorts := draftGraphPorts(frozenGraph)
+	draftPorts = draftGraphPorts(frozenGraph)
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
 	//    connect directly), preserved live credentials, matching client-transport chained inbounds
@@ -633,16 +670,12 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		// Restore user's intended port from draft (e.g. 443) if Engine bumped it (e.g. 1443),
 		// then verify via config signals + live agent listener.inspect that entryPort is not
 		// already occupied by a non-Xray process (e.g. nginx SelfSteal on exit nodes like PO-1).
-		if wantPort := draftPorts[blockID]; wantPort > 0 {
-			rawInbound["port"] = wantPort
-		}
-		entryPort := intVal(rawInbound["port"])
-		if entryPort <= 0 {
-			entryPort = 443
-			rawInbound["port"] = 443
-		}
-		inspectedPorts := s.inspectNodePorts(r, read, entryNodeID, []int{entryPort, 2053, 8443, 9443, 2083, 2087, 2096})
-		if safePort, reason := resolveSafeEntryPort(entryPort, existingProfCfg, nm, inspectedPorts); safePort != entryPort {
+		entryPort := intendedEntryPort(rawInbound, draftPorts[blockID])
+		rawInbound["port"] = entryPort
+		inspectedPorts := inspectedByNode[entryNodeID]
+		if safePort, reason := resolveSafeEntryPort(entryPort, existingProfCfg, nm, inspectedPorts); safePort == 0 {
+			return true, fmt.Errorf("нода %s: нет доступного входного порта", nm.Name)
+		} else if safePort != entryPort {
 			log.Printf("shared-transit entry port adjusted on %s: %d -> %d (%s)", nm.Name, entryPort, safePort, reason)
 			entryPort = safePort
 			rawInbound["port"] = entryPort
@@ -1176,15 +1209,15 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 	return outbounds, rules, balancers, obsSelectors, nil
 }
 
+func (a activeTransitInbound) isTransit() bool {
+	return !a.ClientTransport && !strings.Contains(a.Tag, "-client-")
+}
+
 func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID string) *activeTransitInbound {
-	// Never select client-only transport inbounds (e.g. exit-*-client-xhttp) for server-to-server transit.
-	isTransit := func(a activeTransitInbound) bool {
-		return !a.ClientTransport && !strings.Contains(a.Tag, "-client-")
-	}
 	// 1. Exact port + shortId match (preserves DIRECT vs WARP role binding!).
 	if shortID != "" {
 		for i := range list {
-			if isTransit(list[i]) && list[i].Port == port && list[i].ShortID == shortID {
+			if list[i].isTransit() && list[i].Port == port && list[i].ShortID == shortID {
 				return &list[i]
 			}
 		}
@@ -1192,24 +1225,21 @@ func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID
 	// 2. Port + SNI match.
 	if sni != "" {
 		for i := range list {
-			if isTransit(list[i]) && list[i].Port == port && strings.EqualFold(list[i].ServerName, sni) {
+			if list[i].isTransit() && list[i].Port == port && strings.EqualFold(list[i].ServerName, sni) {
 				return &list[i]
 			}
 		}
 	}
 	// 3. Port match.
 	for i := range list {
-		if isTransit(list[i]) && list[i].Port == port {
+		if list[i].isTransit() && list[i].Port == port {
 			return &list[i]
 		}
 	}
 	for i := range list {
-		if isTransit(list[i]) {
+		if list[i].isTransit() {
 			return &list[i]
 		}
-	}
-	if len(list) > 0 {
-		return &list[0]
 	}
 	return nil
 }
@@ -2001,7 +2031,7 @@ func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active 
 	cache := map[string]string{}
 	for nid, list := range active {
 		for i := range list {
-			if list[i].ClientUUID != "" {
+			if !list[i].isTransit() || (list[i].ClientUUID != "" && !strings.HasPrefix(list[i].ClientUUID, "<")) {
 				continue
 			}
 			uname := "axottle-cu-" + shortIDPrefix(list[i].BundleID) + "-transit"
@@ -2010,6 +2040,9 @@ func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active 
 				fetched, err := rw.getUserVlessUUID(ctx, uname)
 				if err != nil {
 					return fmt.Errorf("lookup %s: %w", uname, err)
+				}
+				if fetched == "" || strings.HasPrefix(fetched, "<") {
+					return fmt.Errorf("missing transit UUID for %s", uname)
 				}
 				cache[uname] = fetched
 				uid = fetched
@@ -3336,6 +3369,18 @@ func (s *LocalReality) inspectNodePorts(r *http.Request, read Reader, nodeID str
 	}
 }
 
+var alternateEntryPorts = [...]int{2053, 8443, 9443, 2083, 2087, 2096}
+
+func intendedEntryPort(inbound map[string]any, draft int) int {
+	if draft > 0 {
+		return draft
+	}
+	if port := intVal(inbound["port"]); port > 0 {
+		return port
+	}
+	return 443
+}
+
 func resolveSafeEntryPort(desiredPort int, liveCfg map[string]any, nm nodeMeta, inspected map[int]portInspectState) (int, string) {
 	occupiedByNonXray := portIsSelfStealTargetInConfig(liveCfg, nm, desiredPort)
 	if st, ok := inspected[desiredPort]; ok {
@@ -3355,7 +3400,7 @@ func resolveSafeEntryPort(desiredPort int, liveCfg map[string]any, nm nodeMeta, 
 		}
 	}
 	// Priority 2: pick the first free (or Xray-owned) candidate port reported by listener.inspect.
-	for _, cand := range []int{2053, 8443, 9443, 2083, 2087, 2096} {
+	for _, cand := range alternateEntryPorts {
 		if cand == desiredPort {
 			continue
 		}
@@ -3363,10 +3408,7 @@ func resolveSafeEntryPort(desiredPort int, liveCfg map[string]any, nm nodeMeta, 
 			return cand, "avoided_occupied_port"
 		}
 	}
-	if desiredPort != 2053 {
-		return 2053, "avoided_selfsteal_port"
-	}
-	return 8443, "avoided_selfsteal_port"
+	return 0, "no_available_entry_port"
 }
 
 func (s *LocalReality) ensureEntryPortUFW(r *http.Request, read Reader, nodeID string, nm nodeMeta, port int) {
@@ -3421,15 +3463,55 @@ func sanitizeProfileSuffix(name, fallbackID string) string {
 	return out
 }
 
-func pickStableTransitClientUUID(active map[string][]activeTransitInbound) string {
-	for _, list := range active {
-		for _, item := range list {
-			if item.ClientUUID != "" && !strings.HasPrefix(item.ClientUUID, "<") {
-				return item.ClientUUID
+// An existing exit retains its own credentials. Only a new exit needs to
+// inherit an identity, and only from this Flow's server-to-server inbounds.
+func flowTransitClientUUID(flow string, targets map[string][]activeTransitInbound) (string, error) {
+	local := make(map[string][]activeTransitInbound)
+	needsClient := false
+	for node, list := range targets {
+		live := false
+		for _, in := range list {
+			if !in.isTransit() {
+				continue
+			}
+			live = true
+			if in.BundleID == flow {
+				local[node] = append(local[node], in)
+			}
+		}
+		if !live {
+			needsClient = true
+		}
+	}
+	selected := pickStableTransitClientUUID(local)
+	if selected == "" {
+		return generateUUIDv4(), nil
+	}
+	if needsClient {
+		for _, list := range local {
+			for _, in := range list {
+				if in.ClientUUID != "" && !strings.HasPrefix(in.ClientUUID, "<") && in.ClientUUID != selected {
+					return "", errors.New("у Flow несколько транзитных UUID. Выберите единый профиль перед добавлением новой ноды")
+				}
 			}
 		}
 	}
-	return ""
+	return selected, nil
+}
+
+func pickStableTransitClientUUID(active map[string][]activeTransitInbound) string {
+	// Go does not guarantee map iteration order. Preserve the same client
+	// across repeated compiles of an unchanged set of active inbounds.
+	selected := ""
+	for _, list := range active {
+		for _, item := range list {
+			id := item.ClientUUID
+			if id != "" && !strings.HasPrefix(id, "<") && (selected == "" || id < selected) {
+				selected = id
+			}
+		}
+	}
+	return selected
 }
 
 func generateUUIDv4() string {
@@ -3446,7 +3528,7 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 		FROM node_config_contributions c
 		JOIN connection_bundles b ON b.id = c.bundle_id
 		WHERE c.status='active' AND c.profile_role='transit' AND b.project_id=$1
-		ORDER BY c.updated_at DESC`,
+		ORDER BY c.updated_at DESC, c.id`,
 		project,
 	)
 	if err != nil {
