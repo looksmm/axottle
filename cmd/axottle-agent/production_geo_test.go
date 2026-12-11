@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/looksmm/axottle/internal/agenttasks"
 )
 
 func TestNativeGeoSyncAndVerification(t *testing.T) {
@@ -43,6 +45,14 @@ func TestNativeGeoSyncAndVerification(t *testing.T) {
 	}
 	if r := task("geo.verify", file).(geoResult[geoCheck]); !r.Files[0].Match {
 		t.Fatal(r)
+	}
+	raw, err := json.Marshal(agenttasks.GeoRequest{Files: []agenttasks.GeoFile{file}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := executeProductionTask(t.Context(), productionTask{ID: "geo-contract", Kind: agenttasks.GeoSync, Payload: raw}, nativePolicy{Geo: p})
+	if report.Status != "succeeded" || report.Result.(geoResult[geoWrite]).Files[0].Status != "skipped_same_hash" {
+		t.Fatalf("panel sync: %+v", report)
 	}
 	file.SHA = strings.Repeat("a", 64)
 	if r := sync(file); r.Status != "failed" || r.Error == "" {

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/looksmm/axottle/internal/agenttasks"
 )
 
 // handleNodeOperations serves real operational actions on nodes, domains,
@@ -147,11 +149,14 @@ func agentTaskError(status, message string) error {
 	return errors.New(message)
 }
 
-func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, payload map[string]any, actor string, timeout time.Duration) (string, map[string]any, string, error) {
+func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, payload any, actor string, timeout time.Duration) (string, map[string]any, string, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
-	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", nil, err.Error(), err
+	}
 	taskID := "tk_" + randomHex(12)
 	if actor == "" {
 		actor = "admin"
@@ -164,7 +169,7 @@ func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, pa
 		defer unsub()
 	}
 
-	_, err := a.db.ExecContext(ctx, `
+	_, err = a.db.ExecContext(ctx, `
 		INSERT INTO agent_tasks (id, node_id, kind, payload_json, status, created_by, created_at, updated_at)
 		VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, now(), now())`,
 		taskID, nodeID, kind, string(payloadBytes), actor,
@@ -333,15 +338,7 @@ func (a *APIPlane) handleNodeGeoAssetAction(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "GeoAssets assignment and rollback require the full Engine", "action": action})
 		return
 	}
-	var payload struct {
-		Dir   string `json:"dir,omitempty"`
-		Files []struct {
-			Name string `json:"name"`
-			URL  string `json:"url"`
-			SHA  string `json:"sha256,omitempty"`
-			Size int64  `json:"size_bytes,omitempty"`
-		} `json:"files"`
-	}
+	var payload agenttasks.GeoRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeJSONLimit(r, &payload, 64<<10); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "invalid GeoAssets request"})
@@ -363,7 +360,7 @@ func (a *APIPlane) handleNodeGeoAssetAction(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, 409, map[string]string{"error": "expected 1 to 64 GeoAssets files"})
 		return
 	}
-	taskID, res, message, err := a.runAgentTaskSync(r.Context(), nodeID, "geo.sync", map[string]any{"dir": payload.Dir, "files": payload.Files}, op.Username, 45*time.Second)
+	taskID, res, message, err := a.runAgentTaskSync(r.Context(), nodeID, agenttasks.GeoSync, payload, op.Username, 45*time.Second)
 	if err == nil {
 		files, _ := res["files"].([]any)
 		if len(files) != len(payload.Files) {
@@ -945,8 +942,8 @@ func (a *APIPlane) handleVerifyDecoyDeployment(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	var nodeID, domain, slug string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(d.node_id,''),d.domain,t.slug FROM decoy_site_deployments d JOIN decoy_site_templates t ON t.id=d.template_id WHERE d.id=$1`, depID).Scan(&nodeID, &domain, &slug); err != nil {
+	var nodeID, domain, slug, version string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(d.node_id,''),d.domain,t.slug,coalesce(d.metadata_json->>'active_version','') FROM decoy_site_deployments d JOIN decoy_site_templates t ON t.id=d.template_id WHERE d.id=$1`, depID).Scan(&nodeID, &domain, &slug, &version); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			storageFailure(w)
 			return
@@ -958,7 +955,24 @@ func (a *APIPlane) handleVerifyDecoyDeployment(w http.ResponseWriter, r *http.Re
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "decoy.verify", map[string]any{"domain": domain, "slug": slug, "deployment_id": depID}, op.Username, 30*time.Second)
+	request := agenttasks.SiteVerification{Deployment: depID, Slug: slug, Version: version}
+	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "decoy.verify", request, op.Username, 30*time.Second)
+	if err == nil {
+		active := strField(res, "active_version")
+		digest := strField(res, "local_index_sha256")
+		raw, digestErr := hex.DecodeString(digest)
+		drift, reported := res["drift_detected"].(bool)
+		if strField(res, "deployment_id") != depID || strField(res, "slug") != slug || active == "" || (version != "" && version != active) || !reported || drift || digestErr != nil || len(raw) != 32 {
+			errMsg = "agent could not confirm the expected active site"
+		} else if domain != "" {
+			// Verify public content against the exact local version observed in the first task.
+			request.Version, request.SHA, request.Domain = active, digest, domain
+			taskID, res, errMsg, err = a.runAgentTaskSync(r.Context(), nodeID, "decoy.verify", request, op.Username, 30*time.Second)
+			if err == nil && (res["public_ok"] != true || strField(res, "deployment_id") != depID || strField(res, "slug") != slug || strField(res, "active_version") != active || strField(res, "local_index_sha256") != digest || res["drift_detected"] != false) {
+				errMsg = "agent could not confirm the published site"
+			}
+		}
+	}
 	okVerify := err == nil && errMsg == ""
 	if okVerify {
 		result, err := a.db.ExecContext(r.Context(), `UPDATE decoy_site_deployments SET deploy_status = 'deployed', last_checked_at = now(), updated_at = now() WHERE id = $1`, depID)
@@ -994,7 +1008,12 @@ func (a *APIPlane) handleDeleteDecoyDeployment(w http.ResponseWriter, r *http.Re
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	taskID, _, message, taskErr := a.runAgentTaskSync(r.Context(), nodeID, "decoy.remove", map[string]any{"slug": slug, "deployment_id": depID}, op.Username, 45*time.Second)
+	taskID, receipt, message, taskErr := a.runAgentTaskSync(r.Context(), nodeID, "decoy.remove", map[string]any{"slug": slug, "deployment_id": depID}, op.Username, 45*time.Second)
+	_, confirmed := receipt["removed"].(bool)
+	if taskErr == nil && (!confirmed || strField(receipt, "slug") != slug || strField(receipt, "deployment_id") != depID) {
+		taskErr = errors.New("agent did not confirm removal of this deployment")
+		message = taskErr.Error()
+	}
 	if taskErr != nil {
 		a.recordAudit(r.Context(), op, "selfsteal.delete", "node", nodeID, domain, "Удаление SelfSteal сайта", false)
 		writeJSON(w, 502, map[string]any{"error": message, "task_id": taskID})

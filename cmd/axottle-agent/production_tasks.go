@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/looksmm/axottle/internal/agenttasks"
 	"github.com/looksmm/axottle/internal/networkstatus"
 	"github.com/looksmm/axottle/internal/servicestatus"
 )
@@ -168,7 +169,7 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		if v, ok := result.Result.(verifiedSite); ok && v.Version != "" {
 			releaseDetail = v
 		}
-	case "geo.sync", "geo.verify":
+	case agenttasks.GeoSync, "geo.verify":
 		result.Result, err = nativeGeo(ctx, t, policy.Geo, geoHTTPClient())
 	case "qos.apply", "qos.revoke":
 		result.Result, err = nativeQoSAction(ctx, policy, t)

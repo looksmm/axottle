@@ -365,7 +365,10 @@ func (a *APIPlane) handleHealthRecheck(w http.ResponseWriter, r *http.Request) {
 	if !allowed {
 		return
 	}
-	a.refreshAgentFreshness(r.Context(), pid)
+	if err := a.refreshAgentFreshness(r.Context(), pid); err != nil {
+		storageFailure(w)
+		return
+	}
 	a.recordAudit(r.Context(), op, "health.recheck", "health", "global", "Health Recheck", "Запущена перепроверка состояния нод", true)
 	a.handleHealthSummary(w, r)
 }

@@ -109,7 +109,10 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		if !allowed {
 			return true
 		}
-		a.refreshAgentFreshness(r.Context(), pid)
+		if err := a.refreshAgentFreshness(r.Context(), pid); err != nil {
+			storageFailure(w)
+			return true
+		}
 		synced := a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{

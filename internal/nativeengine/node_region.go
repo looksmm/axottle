@@ -367,11 +367,11 @@ func (a *APIPlane) startNodeRegionCheck(ctx context.Context, nodeID, projectID s
 		a.pendingRegions = make(map[string]*RegionCheckJob)
 	}
 	a.pendingRegions[current.AgentID] = job
+	res := *job
 	a.regionMu.Unlock()
 
-	a.persistRegionJobState(nodeID, current.AgentID, projectID, job.ID, "pending", current.Rows, &started, current.FinishedAt)
-	res := *job
-	res.Rows = enrichRegionRows(job.Rows)
+	a.persistRegionJobState(nodeID, current.AgentID, projectID, res.ID, "pending", current.Rows, &started, current.FinishedAt)
+	res.Rows = enrichRegionRows(res.Rows)
 	return res, nil
 }
 

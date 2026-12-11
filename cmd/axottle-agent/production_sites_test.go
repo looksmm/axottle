@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/looksmm/axottle/internal/agenttasks"
 )
 
 const exampleSiteDomain = "site.example.org"
@@ -39,6 +41,14 @@ func TestSitePublishRollbackAndReplay(t *testing.T) {
 	p := testSitePolicy()
 	if _, e = r.install(t.Context(), siteTask("id1", a), p); e != nil {
 		t.Fatal(e)
+	}
+	raw, err := json.Marshal(agenttasks.SiteVerification{Deployment: a.Deployment, Slug: a.Slug, Version: a.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := r.verify(t.Context(), raw, p)
+	if err != nil || verified.Deployment != a.Deployment || verified.Version != a.Version || verified.Drift || len(verified.SHA) != 64 {
+		t.Fatalf("panel verification: %+v %v", verified, err)
 	}
 	a.Version = "release2"
 	a.Files["index.html"] = "new"

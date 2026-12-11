@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,8 +74,12 @@ func TestRestoreCompileAndApply(t *testing.T) {
 	db := engineFixture(t, "connection_bundles connection_bundle_versions connection_bundle_nodes flow_graphs flow_blocks flow_edges flow_compile_plans core_flow_apply_operations health_unit_status nodes node_ips node_config_contributions flow_generated_resources audit_log remnawave_connections")
 	api := nativeengine.NewAPIPlane(db, nil)
 	service := LocalReality{Database: db}
-	observedPort := 0
+	var observedPort atomic.Int32
+	var mutations atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mutations.Add(1)
+		}
 		var result any = map[string]any{}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/internal-squads", "GET /api/config-profiles", "GET /api/nodes/remote", "PATCH /api/nodes", "GET /api/subscription-templates", "PATCH /api/subscription-templates":
@@ -97,7 +102,7 @@ func TestRestoreCompileAndApply(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&host); err != nil {
 				t.Error(err)
 			}
-			observedPort = host.Port
+			observedPort.Store(int32(host.Port))
 			result = map[string]string{"uuid": "host"}
 		default:
 			t.Errorf("unexpected Remnawave request %s %s", r.Method, r.URL.Path)
@@ -143,10 +148,23 @@ func TestRestoreCompileAndApply(t *testing.T) {
 			t.Fatal("plan", w.Body.String())
 		}
 		payload, _ := json.Marshal(map[string]string{"expected_compile_plan_id": plan.ID, "expected_compile_revision": plan.Revision})
+		for _, failure := range []struct{ table, column, message string }{
+			{"axottle_flow_configurator", "mode", "read flow configurator"},
+			{"node_config_contributions", "body_fragment_json", "load active transit inbounds"},
+		} {
+			before := mutations.Load()
+			fixtureSQL(t, db, "ALTER TABLE "+failure.table+" RENAME COLUMN "+failure.column+" TO unavailable")
+			w = httptest.NewRecorder()
+			service.SharedTransitApply(w, fixtureRequest("POST", root+"apply", string(payload)), read, http.NotFoundHandler())
+			if w.Code < 400 || !strings.Contains(w.Body.String(), failure.message) || mutations.Load() != before {
+				t.Fatalf("apply with unavailable %s: %d %s, remote mutations %d", failure.table, w.Code, w.Body.String(), mutations.Load()-before)
+			}
+			fixtureSQL(t, db, "ALTER TABLE "+failure.table+" RENAME COLUMN unavailable TO "+failure.column)
+		}
 		w = httptest.NewRecorder()
 		service.SharedTransitApply(w, fixtureRequest("POST", root+"apply", string(payload)), read, http.NotFoundHandler())
-		if w.Code != 200 || observedPort != tc.port {
-			t.Fatalf("apply after %s: %d port=%d %s", tc.path, w.Code, observedPort, w.Body.String())
+		if w.Code != 200 || int(observedPort.Load()) != tc.port {
+			t.Fatalf("apply after %s: %d port=%d %s", tc.path, w.Code, observedPort.Load(), w.Body.String())
 		}
 		var committed int
 		if err := db.QueryRow(`SELECT (v.graph_snapshot_json->'blocks'->0->'data'->'advanced'->>'port')::int FROM connection_bundle_versions v JOIN connection_bundles b ON b.active_version_id=v.id WHERE b.id='flow'`).Scan(&committed); err != nil || committed != tc.port {

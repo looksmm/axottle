@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/looksmm/axottle/internal/agenttasks"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -54,12 +56,7 @@ func (g *geoPolicy) validate() error {
 	return nil
 }
 
-type geoFile struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
-	SHA  string `json:"sha256"`
-	Size int64  `json:"size_bytes"`
-}
+type geoFile = agenttasks.GeoFile
 type geoCheck struct {
 	Name     string `json:"name"`
 	Present  bool   `json:"present"`
@@ -217,17 +214,14 @@ func geoHTTPClient() *http.Client {
 func nativeGeo(ctx context.Context, task productionTask, g *geoPolicy, client *http.Client) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
-	var args struct {
-		Dir   string    `json:"dir"`
-		Files []geoFile `json:"files"`
-	}
+	var args agenttasks.GeoRequest
 	if strictTask(task.Payload, &args) != nil || len(args.Files) > 64 || args.Dir != "" && args.Dir != g.dir() {
 		return nil, errors.New("invalid GeoData task or unregistered directory")
 	}
 	if e := g.validate(); e != nil {
 		return nil, e
 	}
-	write := task.Kind == "geo.sync"
+	write := task.Kind == agenttasks.GeoSync
 	authorized := func(f geoFile) bool { return g != nil && f.URL != "" && g.Sources[f.Name] == f.URL }
 	dir := g.dir()
 	root, e := os.OpenRoot(dir)
