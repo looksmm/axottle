@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/looksmm/axottle/internal/coredata"
 	"net/http"
 	"strconv"
 	"strings"
@@ -90,12 +91,6 @@ func (a *APIPlane) handleAuthPermissions(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-var allowedSettingKeys = map[string]int{
-	"panel.name":     120,
-	"panel.language": 16,
-	"panel.timezone": 80,
-}
-
 func (a *APIPlane) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	op, ok := a.requireOperator(w, r)
 	if !ok {
@@ -141,19 +136,15 @@ func (a *APIPlane) handleUpdateSettings(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid settings payload"})
 		return
 	}
-	for k, v := range req.Settings {
-		limit, ok := allowedSettingKeys[k]
-		if !ok || len(v) > limit {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported or invalid setting"})
-			return
+	if err := coredata.SavePreferences(r.Context(), a.db, req.Settings); err != nil {
+		code := http.StatusInternalServerError
+		message := "settings update failed"
+		if errors.Is(err, coredata.ErrInvalidPreference) {
+			code = http.StatusBadRequest
+			message = err.Error()
 		}
-		raw, _ := json.Marshal(v)
-		_, _ = a.db.ExecContext(r.Context(), `
-			INSERT INTO system_settings (key, value_json, updated_at)
-			VALUES ($1, $2::jsonb, now())
-			ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = now()`,
-			k, string(raw),
-		)
+		writeJSON(w, code, map[string]string{"error": message})
+		return
 	}
 	a.handleGetSettings(w, r)
 }
@@ -301,6 +292,14 @@ func (a *APIPlane) requireProject(w http.ResponseWriter, r *http.Request, op *Op
 	return pid, ok
 }
 
+const openIncidentScope = `FROM nodes n
+		LEFT JOIN agents a ON a.node_id = n.id
+		WHERE n.status <> 'removed'
+		  AND ($1 = '' OR n.project_id = $1)
+		  AND coalesce(a.status, 'offline') <> 'online'
+		  AND NOT EXISTS(SELECT 1 FROM node_suppressions ns WHERE ns.node_id = n.id AND ns.state = 'active' AND ns.suppress_health AND (ns.expires_at IS NULL OR ns.expires_at > now()))
+		  AND NOT EXISTS(SELECT 1 FROM health_incident_mutes m WHERE m.node_id = n.id AND m.problem_key = 'agent_offline')`
+
 func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 	op, ok := a.requireOperator(w, r)
 	if !ok {
@@ -322,29 +321,38 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN agents a ON a.node_id = n.id
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
 		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)`, pid)
-	if err == nil {
-		for rows.Next() {
-			var agSt, hSt string
-			var sup bool
-			if rows.Scan(&agSt, &hSt, &sup) == nil {
-				totalNodes++
-				if agSt == "online" {
-					onlineNodes++
-					if hSt == "ok" || hSt == "healthy" || hSt == "unknown" {
-						healthyNodes++
-					} else if !sup {
-						degradedNodes++
-					}
-				} else {
-					offlineNodes++
-					if !sup {
-						degradedNodes++
-					}
-				}
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var agSt, hSt string
+		var sup bool
+		if err := rows.Scan(&agSt, &hSt, &sup); err != nil {
+			storageFailure(w)
+			return
+		}
+		totalNodes++
+		if agSt == "online" {
+			onlineNodes++
+			if hSt == "ok" || hSt == "healthy" || hSt == "unknown" {
+				healthyNodes++
+			} else if !sup {
+				degradedNodes++
+			}
+		} else {
+			offlineNodes++
+			if !sup {
+				degradedNodes++
 			}
 		}
-		_ = rows.Close()
 	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = rows.Close()
 
 	var totalUnits, healthyUnits, degradedUnits int
 	uRows, err := a.db.QueryContext(ctx, `
@@ -352,26 +360,39 @@ func (a *APIPlane) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		FROM connection_bundles cb
 		LEFT JOIN health_unit_status hus ON hus.connection_unit_id = cb.id
 		WHERE ($1 = '' OR cb.project_id = $1)`, pid)
-	if err == nil {
-		for uRows.Next() {
-			var st string
-			if uRows.Scan(&st) == nil {
-				totalUnits++
-				if st == "healthy" || st == "ok" {
-					healthyUnits++
-				} else if st == "degraded" || st == "critical" || st == "down" {
-					degradedUnits++
-				}
-			}
-		}
-		_ = uRows.Close()
+	if err != nil {
+		storageFailure(w)
+		return
 	}
+	defer uRows.Close()
+	for uRows.Next() {
+		var st string
+		if err := uRows.Scan(&st); err != nil {
+			storageFailure(w)
+			return
+		}
+		totalUnits++
+		if st == "healthy" || st == "ok" {
+			healthyUnits++
+		} else if st == "degraded" || st == "critical" || st == "down" {
+			degradedUnits++
+		}
+	}
+	if uRows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = uRows.Close()
 
 	overall := "healthy"
 	if degradedNodes > 0 || degradedUnits > 0 {
 		overall = "degraded"
 	}
-	incidentsCount := degradedNodes + degradedUnits
+	var incidentsCount int
+	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid).Scan(&incidentsCount); err != nil {
+		storageFailure(w)
+		return
+	}
 
 	nodesSummary := map[string]any{
 		"total":    totalNodes,
@@ -468,42 +489,45 @@ func (a *APIPlane) handleHealthIncidents(w http.ResponseWriter, r *http.Request)
 	incidents := make([]map[string]any, 0)
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT n.id, n.name, coalesce(a.status, 'offline'), a.last_heartbeat_at
-		FROM nodes n
-		LEFT JOIN agents a ON a.node_id = n.id
-		WHERE n.status <> 'removed'
-		  AND ($1 = '' OR n.project_id = $1)
-		  AND coalesce(a.status, 'offline') <> 'online'
-		  AND NOT EXISTS(SELECT 1 FROM node_suppressions ns WHERE ns.node_id = n.id AND ns.state = 'active' AND ns.suppress_health AND (ns.expires_at IS NULL OR ns.expires_at > now()))
-		  AND NOT EXISTS(SELECT 1 FROM health_incident_mutes m WHERE m.node_id = n.id AND m.problem_key = 'agent_offline')
+		`+openIncidentScope+`
 		ORDER BY n.name ASC`, pid)
-	if err == nil {
-		for rows.Next() {
-			var nid, name, agSt string
-			var lastHB sql.NullTime
-			if rows.Scan(&nid, &name, &agSt, &lastHB) == nil {
-				ts := time.Now().UTC()
-				if lastHB.Valid {
-					ts = lastHB.Time
-				}
-				incidents = append(incidents, map[string]any{
-					"id":            "inc_agent_" + nid,
-					"problem_key":   "agent_offline",
-					"severity":      "warning",
-					"status":        "open",
-					"resource_type": "node",
-					"resource_id":   nid,
-					"resource_name": name,
-					"node_id":       nid,
-					"node_name":     name,
-					"title":         "Агент не на связи: " + name,
-					"message":       "Агент на ноде " + name + " в статусе " + agSt,
-					"created_at":    ts,
-					"updated_at":    ts,
-				})
-			}
-		}
-		_ = rows.Close()
+	if err != nil {
+		storageFailure(w)
+		return
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var nid, name, agSt string
+		var lastHB sql.NullTime
+		if err := rows.Scan(&nid, &name, &agSt, &lastHB); err != nil {
+			storageFailure(w)
+			return
+		}
+		ts := time.Now().UTC()
+		if lastHB.Valid {
+			ts = lastHB.Time
+		}
+		incidents = append(incidents, map[string]any{
+			"id":            "inc_agent_" + nid,
+			"problem_key":   "agent_offline",
+			"severity":      "warning",
+			"status":        "open",
+			"resource_type": "node",
+			"resource_id":   nid,
+			"resource_name": name,
+			"node_id":       nid,
+			"node_name":     name,
+			"title":         "Агент не на связи: " + name,
+			"message":       "Агент на ноде " + name + " в статусе " + agSt,
+			"created_at":    ts,
+			"updated_at":    ts,
+		})
+	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = rows.Close()
 
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{

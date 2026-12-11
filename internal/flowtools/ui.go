@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"fmt"
+	"github.com/looksmm/axottle/internal/httpencoding"
 	"io"
 	"mime"
 	"net/http"
@@ -107,21 +108,7 @@ func assetETag(data []byte) string { return fmt.Sprintf(`"%x"`, sha256.Sum256(da
 
 // AcceptsGzip reports whether the client accepts gzip encoding and has not requested a byte range.
 func AcceptsGzip(r *http.Request) bool {
-	if r == nil || r.Header.Get("Range") != "" {
-		return false
-	}
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
-			continue
-		}
-		if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") &&
-			!strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0.") {
-			return false
-		}
-		return true
-	}
-	return false
+	return httpencoding.AcceptsGzip(r)
 }
 
 func serveAsset(w http.ResponseWriter, r *http.Request, kind string, asset encodedAsset) {

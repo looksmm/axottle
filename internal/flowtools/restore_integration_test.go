@@ -1,0 +1,156 @@
+package flowtools
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/looksmm/axottle/internal/nativeengine"
+)
+
+// TEST_ENGINE_DATABASE_URL supplies the Engine v2.0.5 schema. Copy only table
+// definitions into a private schema. Fixtures and requests never use public data.
+func engineFixture(t *testing.T, tables string) *sql.DB {
+	t.Helper()
+	dsn := os.Getenv("TEST_ENGINE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("requires migrated Engine schema")
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := stdlib.OpenDB(*cfg)
+	schema := fmt.Sprintf("flow_test_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, err := admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		admin.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	cfg.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { db.Close() })
+	for _, table := range strings.Fields("admins admin_projects admin_totp sessions projects " + tables) {
+		if _, err := db.Exec("CREATE TABLE " + table + " (LIKE public." + table + " INCLUDING ALL)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureSQL(t, db, `INSERT INTO admins(id,username,permissions,global_projects) VALUES('operator','fixture','["global.admin"]',true);
+ INSERT INTO projects(id,name) VALUES('project','Fixture')`)
+	fixtureSQL(t, db, `INSERT INTO sessions(id,admin_id,token_hash,expires_at) VALUES('session','operator',$1,now()+interval '1 hour')`, fmt.Sprintf("%x", sha256.Sum256([]byte("fixture-session"))))
+	return db
+}
+func fixtureSQL(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+func fixtureRequest(method, path, body string) *http.Request {
+	req := httptest.NewRequest(method, "http://panel.test/api/v1/"+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer fixture-session")
+	req.Header.Set("X-Axottle-Project", "project")
+	req.Header.Set("Origin", "http://panel.test")
+	return req
+}
+
+func TestRestoreCompileAndApply(t *testing.T) {
+	db := engineFixture(t, "connection_bundles connection_bundle_versions connection_bundle_nodes flow_graphs flow_blocks flow_edges flow_compile_plans core_flow_apply_operations health_unit_status nodes node_ips node_config_contributions flow_generated_resources audit_log remnawave_connections")
+	api := nativeengine.NewAPIPlane(db, nil)
+	service := LocalReality{Database: db}
+	observedPort := 0
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var result any = map[string]any{}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/internal-squads", "GET /api/config-profiles", "GET /api/nodes/remote", "PATCH /api/nodes", "GET /api/subscription-templates", "PATCH /api/subscription-templates":
+		case "POST /api/subscription-templates":
+			result = map[string]any{"uuid": "template"}
+		case "POST /api/config-profiles":
+			var input struct {
+				Config struct{ Inbounds []struct{ Tag string } }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Config.Inbounds) != 1 {
+				t.Errorf("profile %v", err)
+				w.WriteHeader(400)
+				return
+			}
+			result = map[string]any{"uuid": "profile", "inbounds": []map[string]string{{"uuid": "inbound", "tag": input.Config.Inbounds[0].Tag}}}
+		case "GET /api/hosts":
+			result = []any{}
+		case "POST /api/hosts", "PATCH /api/hosts":
+			var host struct{ Port int }
+			if err := json.NewDecoder(r.Body).Decode(&host); err != nil {
+				t.Error(err)
+			}
+			observedPort = host.Port
+			result = map[string]string{"uuid": "host"}
+		default:
+			t.Errorf("unexpected Remnawave request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(404)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"response": result})
+	}))
+	defer mock.Close()
+	fixtureSQL(t, db, `INSERT INTO remnawave_connections(id,name,api_url,api_token_encrypted,project_id) VALUES('conn','local',$1,'fixture','project')`, mock.URL)
+	fixtureSQL(t, db, `INSERT INTO nodes(id,project_id,name,ip,domain,remnawave_node_id) VALUES('node','project','Entry','192.0.2.1','entry.example','remote');
+ INSERT INTO connection_bundles(id,name,project_id,draft_version_id,active_version_id) VALUES('flow','Fixture','project','draft','active');
+ INSERT INTO flow_graphs(id,bundle_id,version_id) VALUES('graph','flow','draft');
+ INSERT INTO flow_compile_plans(id,bundle_id,version_id,summary_json) VALUES('obsolete','flow','draft','{"id":"obsolete"}')`)
+	for i, id := range []string{"older", "active", "draft"} {
+		port := []int{9443, 8443, 443}[i]
+		snapshot := fmt.Sprintf(`{"layout":{"x":%d},"blocks":[{"id":"entry","type":"entry_node","position_x":%d,"data":{"assigned_node_ids":["node"],"advanced":{"port":%d},"reality":{"dest":"entry.example:443","serverNames":["entry.example"]}}},{"id":"out","type":"internet","data":{}}],"edges":[{"id":"edge","source_block_id":"entry","target_block_id":"out"}]}`, port, port, port)
+		fixtureSQL(t, db, `INSERT INTO connection_bundle_versions(id,bundle_id,version_number,version_type,graph_snapshot_json) VALUES($1,'flow',$2,'fixture',$3::jsonb)`, id, i+1, snapshot)
+	}
+	if _, _, err := saveFlowConfiguratorMode(context.Background(), db, "flow", ConfiguratorModeServerBalancer); err != nil {
+		t.Fatal(err)
+	}
+	read := func(r *http.Request, path string, out any) int { code, _ := api.TryReadJSON(r, path, out); return code }
+	for _, tc := range []struct {
+		path, body string
+		port       int
+	}{{"discard-draft", "{}", 8443}, {"rollback", `{"version_id":"older"}`, 9443}} {
+		root := "connection-units/flow/"
+		w := httptest.NewRecorder()
+		if !api.Handle(w, fixtureRequest("POST", root+tc.path, tc.body)) || w.Code != 200 {
+			t.Fatalf("%s: %d %s", tc.path, w.Code, w.Body.String())
+		}
+		var x, layout int
+		if err := db.QueryRow(`SELECT b.position_x,(g.layout_json->>'x')::int FROM flow_blocks b JOIN flow_graphs g ON b.graph_id=g.id WHERE b.id='entry'`).Scan(&x, &layout); err != nil || x != tc.port || layout != tc.port {
+			t.Fatalf("restored graph %d/%d: %v", x, layout, err)
+		}
+		w = httptest.NewRecorder()
+		if !service.DirectCompile(w, fixtureRequest("GET", root+"compile-plan", ""), read) || w.Code != 200 {
+			t.Fatal("compile-plan", w.Code, w.Body.String())
+		}
+		var plan struct{ ID, Revision, Status string }
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil || plan.ID == "obsolete" || plan.Status != "compiled" {
+			t.Fatal("plan", w.Body.String())
+		}
+		payload, _ := json.Marshal(map[string]string{"expected_compile_plan_id": plan.ID, "expected_compile_revision": plan.Revision})
+		w = httptest.NewRecorder()
+		service.SharedTransitApply(w, fixtureRequest("POST", root+"apply", string(payload)), read, http.NotFoundHandler())
+		if w.Code != 200 || observedPort != tc.port {
+			t.Fatalf("apply after %s: %d port=%d %s", tc.path, w.Code, observedPort, w.Body.String())
+		}
+		var committed int
+		if err := db.QueryRow(`SELECT (v.graph_snapshot_json->'blocks'->0->'data'->'advanced'->>'port')::int FROM connection_bundle_versions v JOIN connection_bundles b ON b.active_version_id=v.id WHERE b.id='flow'`).Scan(&committed); err != nil || committed != tc.port {
+			t.Fatalf("committed port %d: %v", committed, err)
+		}
+	}
+}

@@ -364,7 +364,6 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 
 // General preferences are a positive allowlist: this endpoint cannot return or
 // overwrite credentials, integration configuration, master keys or module state.
-var preferenceKeys = map[string]int{"panel.name": 120, "panel.language": 16, "panel.timezone": 80}
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `SELECT key,value_json FROM system_settings WHERE key IN ('panel.name','panel.language','panel.timezone') ORDER BY key`)
@@ -400,42 +399,14 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "settings are required")
 		return
 	}
-	for key, value := range req.Settings {
-		limit, ok := preferenceKeys[key]
-		if !ok || len(value) > limit {
-			failure(w, 400, "unknown or invalid preference")
-			return
+	if err := coredata.SavePreferences(r.Context(), s.db.DB, req.Settings); err != nil {
+		code := http.StatusInternalServerError
+		message := "settings update failed"
+		if errors.Is(err, coredata.ErrInvalidPreference) {
+			code = http.StatusBadRequest
+			message = err.Error()
 		}
-		if key == "panel.language" && value != "ru" && value != "en" {
-			failure(w, 400, "unsupported panel language")
-			return
-		}
-		if key == "panel.timezone" {
-			if _, err := time.LoadLocation(value); err != nil {
-				failure(w, 400, "unknown timezone")
-				return
-			}
-		}
-		if key == "panel.name" && strings.TrimSpace(value) == "" {
-			failure(w, 400, "panel name is required")
-			return
-		}
-	}
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		failure(w, 500, "settings update failed")
-		return
-	}
-	defer tx.Rollback()
-	for key, value := range req.Settings {
-		raw, _ := json.Marshal(value)
-		if _, err := tx.ExecContext(r.Context(), `INSERT INTO system_settings(key,value_json) VALUES($1,$2::jsonb) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=NOW()`, key, string(raw)); err != nil {
-			failure(w, 500, "settings update failed")
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		failure(w, 500, "settings update failed")
+		failure(w, code, message)
 		return
 	}
 	s.log(r, "settings.updated", "settings", "general")

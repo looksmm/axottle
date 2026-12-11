@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, type HTMLAttributes } from "react";
+import { forwardRef } from "react";
 import { motion, type HTMLMotionProps } from "framer-motion";
 import { cn } from "./utils";
 
@@ -77,20 +77,6 @@ export function CardHeader({
         )}
       </div>
       {action && <div className="shrink-0">{action}</div>}
-    </div>
-  );
-}
-
-export function CardSection({
-  children,
-  className,
-}: {
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={cn("py-3 border-t border-[var(--axo-border)] first:border-t-0 first:pt-0 last:pb-0", className)}>
-      {children}
     </div>
   );
 }

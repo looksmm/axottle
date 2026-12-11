@@ -1,17 +1,11 @@
 "use client";
 
 import {
-  Children,
-  Fragment,
-  isValidElement,
   useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
-  type ChangeEvent,
-  type CSSProperties,
-  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
@@ -43,80 +37,6 @@ export interface SelectProps {
   searchable?: boolean;
   searchPlaceholder?: string;
   searchQueries?: (query: string) => string[];
-}
-
-export interface SelectFieldProps {
-  value?: string | number;
-  onChange?: (event: ChangeEvent<HTMLSelectElement>) => void;
-  children?: ReactNode;
-  placeholder?: string;
-  disabled?: boolean;
-  className?: string;
-  style?: CSSProperties;
-  required?: boolean;
-  "aria-label"?: string;
-}
-
-function collectOptionElements(
-  children: ReactNode,
-  options: SelectOption[] = [],
-): SelectOption[] {
-  Children.forEach(children, (child) => {
-    if (!isValidElement(child)) return;
-    if (child.type === Fragment) {
-      collectOptionElements(
-        (child.props as { children?: ReactNode }).children,
-        options,
-      );
-      return;
-    }
-    if (child.type !== "option") return;
-    const props = child.props as {
-      value?: string | number;
-      children?: ReactNode;
-      disabled?: boolean;
-    };
-    options.push({
-      value: String(props.value ?? ""),
-      label: props.children ?? String(props.value ?? ""),
-      disabled: props.disabled,
-    });
-  });
-  return options;
-}
-
-/**
- * Compatibility bridge for legacy forms that still express choices as
- * `<option>` children. The rendered control is the same portal-based Select
- * as the rest of the design system; no browser-native dropdown is exposed.
- */
-export function SelectField({
-  value,
-  onChange,
-  children,
-  placeholder,
-  disabled,
-  className,
-  style,
-  "aria-label": ariaLabel,
-}: SelectFieldProps) {
-  const options = collectOptionElements(children);
-  return (
-    <div className={className} style={style}>
-      <Select
-        value={String(value ?? "")}
-        onChange={(nextValue) =>
-          onChange?.({
-            target: { value: nextValue },
-          } as ChangeEvent<HTMLSelectElement>)
-        }
-        options={options}
-        placeholder={placeholder}
-        disabled={disabled}
-        ariaLabel={ariaLabel}
-      />
-    </div>
-  );
 }
 
 type MenuPosition = {

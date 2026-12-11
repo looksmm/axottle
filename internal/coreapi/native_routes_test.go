@@ -328,7 +328,10 @@ func graphPanel(t *testing.T) nativeTestPanel {
 	p := openNativePanel(t)
 	_, err := p.app.db.Exec(`INSERT INTO projects(id,name) VALUES ('pa','A');
 	CREATE TABLE connection_bundles(id text primary key,name text,display_name text,description text,server_description text,status text,work_state text,mode text,ownership text,active_version_id text,draft_version_id text,internal_squad_id text,project_id text, metadata_json jsonb,balancer_settings_json jsonb,created_at timestamptz default now(),updated_at timestamptz default now());
-	CREATE TABLE connection_bundle_versions(id text primary key,bundle_id text,graph_snapshot_json jsonb);
+	CREATE TABLE connection_bundle_versions(id text primary key,bundle_id text,graph_snapshot_json jsonb,version_number int default 1,version_type text,status text,normalized_model_json jsonb,created_by text,message text);
+ CREATE TABLE connection_bundle_nodes(bundle_id text,node_id text);
+ CREATE TABLE node_config_contributions(bundle_id text,node_id text,status text);
+ CREATE TABLE health_unit_status(connection_unit_id text,overall_status text,last_checked_at timestamptz);
 	CREATE TABLE flow_graphs(id text primary key,bundle_id text,version_id text,status text,layout_json jsonb,created_at timestamptz default now(),updated_at timestamptz default now());
 	CREATE TABLE flow_blocks(id text primary key,bundle_id text,graph_id text,type text,position_x float8,position_y float8,data_json jsonb,status text,created_at timestamptz,updated_at timestamptz);
 	CREATE TABLE flow_edges(id text primary key,bundle_id text,graph_id text,source_block_id text,target_block_id text,edge_type text,priority int,condition_json jsonb,created_at timestamptz,updated_at timestamptz);
@@ -398,7 +401,7 @@ func TestGraphRestoreReplacesCompilerDraftDB(t *testing.T) {
 			t.Fatal(c.path, w.Code, w.Body)
 		}
 		var matches bool
-		err = p.app.db.QueryRow(`SELECT d.graph_snapshot_json=s.graph_snapshot_json AND g.layout_json=s.graph_snapshot_json->'layout' FROM connection_bundle_versions d,connection_bundle_versions s,flow_graphs g WHERE d.id='draft' AND s.id=$1 AND g.id='graph'`, c.src).Scan(&matches)
+		err = p.app.db.QueryRow(`SELECT d.graph_snapshot_json=s.graph_snapshot_json AND g.layout_json=s.graph_snapshot_json->'layout' FROM connection_bundle_versions d,connection_bundle_versions s,flow_graphs g WHERE d.id=(SELECT draft_version_id FROM connection_bundles WHERE id='flow') AND g.version_id=d.id AND s.id=$1 AND g.id='graph'`, c.src).Scan(&matches)
 		if err != nil || !matches {
 			t.Fatal(c.path, matches, err)
 		}

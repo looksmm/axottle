@@ -189,8 +189,12 @@ func (a *APIPlane) ensureRegionTable(ctx context.Context) error {
 	if a == nil || a.db == nil {
 		return nil
 	}
-	a.regionTableOnce.Do(func() {
-		_, a.regionTableErr = a.db.ExecContext(ctx, `
+	a.regionTableMu.Lock()
+	defer a.regionTableMu.Unlock()
+	if a.regionTableReady {
+		return nil
+	}
+	_, err := a.db.ExecContext(ctx, `
 			CREATE TABLE IF NOT EXISTS node_egress_region_checks (
 				node_id TEXT PRIMARY KEY,
 				agent_id TEXT NOT NULL DEFAULT '',
@@ -202,8 +206,8 @@ func (a *APIPlane) ensureRegionTable(ctx context.Context) error {
 				finished_at TIMESTAMPTZ,
 				updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 			)`)
-	})
-	return a.regionTableErr
+	a.regionTableReady = err == nil
+	return err
 }
 
 func (a *APIPlane) expirePendingRegionsLocked(now time.Time) {
@@ -244,7 +248,11 @@ func (a *APIPlane) persistRegionJobState(nodeID, agentID, projectID, jobID, stat
 			rows_json = CASE WHEN jsonb_array_length(EXCLUDED.rows_json) > 0 THEN EXCLUDED.rows_json ELSE node_egress_region_checks.rows_json END,
 			started_at = COALESCE(EXCLUDED.started_at, node_egress_region_checks.started_at),
 			finished_at = COALESCE(EXCLUDED.finished_at, node_egress_region_checks.finished_at),
-			updated_at = now()`,
+			updated_at = now()
+ WHERE node_egress_region_checks.started_at IS NULL
+    OR EXCLUDED.started_at > node_egress_region_checks.started_at
+    OR (EXCLUDED.job_id = node_egress_region_checks.job_id AND
+        (node_egress_region_checks.state = 'pending' OR EXCLUDED.state = 'done'))`,
 		nodeID, agentID, projectID, jobID, state, string(rowsBytes), startedAt, finishedAt,
 	)
 }

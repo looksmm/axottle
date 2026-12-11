@@ -54,15 +54,19 @@ func (a *APIPlane) ensureConfiguratorTable(ctx context.Context) error {
 	if a == nil || a.db == nil {
 		return nil
 	}
-	a.cfgTableOnce.Do(func() {
-		_, a.cfgTableErr = a.db.ExecContext(ctx, `
+	a.cfgTableMu.Lock()
+	defer a.cfgTableMu.Unlock()
+	if a.cfgTableReady {
+		return nil
+	}
+	_, err := a.db.ExecContext(ctx, `
 			CREATE TABLE IF NOT EXISTS axottle_flow_configurator (
 				bundle_id TEXT PRIMARY KEY,
 				mode TEXT NOT NULL DEFAULT 'inject_hosts',
 				updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 			)`)
-	})
-	return a.cfgTableErr
+	a.cfgTableReady = err == nil
+	return err
 }
 
 // HandleFlowConfigurator serves GET/PUT /api/v1/connection-units/{id}/configurator
@@ -114,6 +118,9 @@ func (a *APIPlane) HandleFlowConfigurator(w http.ResponseWriter, r *http.Request
 			if !slices.Contains(validConfiguratorModes, mode) {
 				mode = ConfiguratorModeInjectHosts
 			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			storageFailure(w)
+			return
 		}
 		resp := map[string]any{
 			"flow_id": flowID,

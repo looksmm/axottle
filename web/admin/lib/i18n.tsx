@@ -49,12 +49,14 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangState] = useState<Language>("ru");
 
   useEffect(() => {
-    const saved = localStorage.getItem("axottle-lang") as Language | null;
-    if (saved) setLangState(saved);
+    try {
+      const saved = localStorage.getItem("axottle-lang");
+      if (saved === "ru" || saved === "en") setLangState(saved);
+    } catch { /* Browser storage is optional. */ }
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("axottle-lang", lang);
+    try { localStorage.setItem("axottle-lang", lang); } catch { /* Keep the in-memory preference. */ }
     // Атрибут держим в актуальном состоянии: по нему работают проверка
     // орфографии в полях ввода, скринридеры и предложение перевести страницу.
     document.documentElement.lang = lang;

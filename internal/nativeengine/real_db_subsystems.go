@@ -239,15 +239,14 @@ func (a *APIPlane) handleUpdateSecurityProfile(w http.ResponseWriter, r *http.Re
 		b, _ := json.Marshal(m)
 		modRaw = string(b)
 	}
-	_, err := a.db.ExecContext(r.Context(), `
+	result, err := a.db.ExecContext(r.Context(), `
 		UPDATE security_profiles
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		    description = CASE WHEN $3 THEN $4 ELSE description END,
 		    modules_json = CASE WHEN $5 <> '' THEN $5::jsonb ELSE modules_json END,
 		    updated_at = now()
 		WHERE id = $1`, id, strField(body, "name"), hasKey(body, "description"), strField(body, "description"), modRaw)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
+	if !changedRow(w, result, err) {
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
@@ -263,7 +262,22 @@ func (a *APIPlane) handleDeleteSecurityProfile(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM security_profiles WHERE id = $1 AND NOT is_default`, id)
+	var protected bool
+	err := a.db.QueryRowContext(r.Context(), `WITH target AS (SELECT is_default AS protected FROM security_profiles WHERE id=$1 FOR UPDATE),
+ removed AS (DELETE FROM security_profiles WHERE id=$1 AND NOT (SELECT protected FROM target) RETURNING 1)
+ SELECT protected FROM target WHERE protected OR EXISTS(SELECT 1 FROM removed)`, id).Scan(&protected)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, 404, map[string]string{"error": "resource not found"})
+		return
+	}
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	if protected {
+		writeJSON(w, 409, map[string]string{"error": "default profile is protected"})
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
@@ -464,7 +478,10 @@ func (a *APIPlane) handleDeleteCloudflareIntegration(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM integrations WHERE id = $1 AND type = 'cloudflare'`, id)
+	result, err := a.db.ExecContext(r.Context(), `DELETE FROM integrations WHERE id = $1 AND type = 'cloudflare'`, id)
+	if !changedRow(w, result, err) {
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
@@ -675,6 +692,10 @@ func (a *APIPlane) handleGetAbuseIncident(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
 		return
 	}
+	if err != nil {
+		storageFailure(w)
+		return
+	}
 	ev := map[string]any{}
 	_ = json.Unmarshal([]byte(evRaw), &ev)
 	w.Header().Set("X-Axottle-Engine", "native-go")
@@ -693,14 +714,22 @@ func (a *APIPlane) handleCloseAbuseIncident(w http.ResponseWriter, r *http.Reque
 		Status string `json:"status"`
 		Reason string `json:"reason"`
 	}
-	_ = decodeJSONLimit(r, &body, 8<<10)
+	if r.ContentLength != 0 {
+		if err := decodeJSONLimit(r, &body, 8<<10); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid incident body"})
+			return
+		}
+	}
 	st := strings.TrimSpace(body.Status)
 	if st == "" {
 		st = "resolved"
 	}
-	_, _ = a.db.ExecContext(r.Context(), `
+	result, err := a.db.ExecContext(r.Context(), `
 		UPDATE abuse_incidents SET status = $2, closed_reason = $3, closed_by = $4, resolved_at = now(), updated_at = now()
 		WHERE id = $1`, id, st, body.Reason, op.Username)
+	if !changedRow(w, result, err) {
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": st})
 }
@@ -833,27 +862,36 @@ func (a *APIPlane) handleListAgentRollouts(w http.ResponseWriter, r *http.Reques
 		       coalesce(created_by,''), created_at, updated_at, finished_at
 		FROM agent_update_rollouts ORDER BY created_at DESC LIMIT 30`)
 	list := make([]map[string]any, 0)
-	if err == nil {
-		for rows.Next() {
-			var id, reqV, tgtV, st, errMsg, by string
-			var maxP, canS int
-			var stopFail bool
-			var cr, up time.Time
-			var fin sql.NullTime
-			if rows.Scan(&id, &reqV, &tgtV, &st, &maxP, &canS, &stopFail, &errMsg, &by, &cr, &up, &fin) == nil {
-				item := map[string]any{
-					"id": id, "requested_version": reqV, "target_version": tgtV, "status": st,
-					"max_parallel": maxP, "canary_size": canS, "stop_on_failure": stopFail,
-					"error_message": errMsg, "created_by": by, "created_at": cr, "updated_at": up,
-				}
-				if fin.Valid {
-					item["finished_at"] = fin.Time
-				}
-				list = append(list, item)
-			}
-		}
-		_ = rows.Close()
+	if err != nil {
+		storageFailure(w)
+		return
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, reqV, tgtV, st, errMsg, by string
+		var maxP, canS int
+		var stopFail bool
+		var cr, up time.Time
+		var fin sql.NullTime
+		if err := rows.Scan(&id, &reqV, &tgtV, &st, &maxP, &canS, &stopFail, &errMsg, &by, &cr, &up, &fin); err != nil {
+			storageFailure(w)
+			return
+		}
+		item := map[string]any{
+			"id": id, "requested_version": reqV, "target_version": tgtV, "status": st,
+			"max_parallel": maxP, "canary_size": canS, "stop_on_failure": stopFail,
+			"error_message": errMsg, "created_by": by, "created_at": cr, "updated_at": up,
+		}
+		if fin.Valid {
+			item["finished_at"] = fin.Time
+		}
+		list = append(list, item)
+	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = rows.Close()
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"rollouts": list, "items": list})
 }
@@ -873,22 +911,36 @@ func (a *APIPlane) handleGetAgentRollout(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "rollout not found"})
 		return
 	}
+	if err != nil {
+		storageFailure(w)
+		return
+	}
 	nodes := make([]map[string]any, 0)
-	if rows, err := a.db.QueryContext(r.Context(), `
+	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT r.node_id, coalesce(n.name,''), r.ordinal, coalesce(r.phase,''), coalesce(r.status,''), coalesce(r.reason,'')
 		FROM agent_update_rollout_nodes r LEFT JOIN nodes n ON n.id = r.node_id
-		WHERE r.rollout_id = $1 ORDER BY r.ordinal ASC`, rid); err == nil {
-		for rows.Next() {
-			var nid, nname, phase, nst, reason string
-			var ord int
-			if rows.Scan(&nid, &nname, &ord, &phase, &nst, &reason) == nil {
-				nodes = append(nodes, map[string]any{
-					"node_id": nid, "node_name": nname, "ordinal": ord, "phase": phase, "status": nst, "reason": reason,
-				})
-			}
-		}
-		_ = rows.Close()
+		WHERE r.rollout_id = $1 ORDER BY r.ordinal ASC`, rid)
+	if err != nil {
+		storageFailure(w)
+		return
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var nid, nname, phase, nst, reason string
+		var ord int
+		if err := rows.Scan(&nid, &nname, &ord, &phase, &nst, &reason); err != nil {
+			storageFailure(w)
+			return
+		}
+		nodes = append(nodes, map[string]any{
+			"node_id": nid, "node_name": nname, "ordinal": ord, "phase": phase, "status": nst, "reason": reason,
+		})
+	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = rows.Close()
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": rid, "requested_version": reqV, "target_version": tgtV, "status": st,
@@ -940,6 +992,10 @@ func (a *APIPlane) handleGetSupportSettings(w http.ResponseWriter, r *http.Reque
 		       coalesce(ai_mode,'off'), onboarding_completed, incidents_enabled
 		FROM support_settings ORDER BY id ASC LIMIT 1`,
 	).Scan(&enabled, &uiMode, &tz, &aiMode, &onboarding, &incidents)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		storageFailure(w)
+		return
+	}
 	if err != nil {
 		uiMode, tz, aiMode = "panel", "UTC", "off"
 	}

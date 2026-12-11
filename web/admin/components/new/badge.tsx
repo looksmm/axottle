@@ -1,7 +1,6 @@
 "use client";
 
 import { forwardRef, type HTMLAttributes } from "react";
-import { motion, type HTMLMotionProps } from "framer-motion";
 import { cn } from "./utils";
 
 type Tone = "neutral" | "ok" | "warn" | "crit" | "info" | "accent" | "muted";
@@ -51,35 +50,3 @@ export const Badge = forwardRef<HTMLSpanElement, BadgeProps>(function Badge(
     </span>
   );
 });
-
-/* StatusDot — отдельный индикатор состояния для строк/карточек */
-export function StatusDot({
-  tone = "neutral",
-  pulse = "none",
-  className,
-}: {
-  tone?: Tone;
-  pulse?: "none" | "ok" | "crit";
-  className?: string;
-}) {
-  const colorMap: Record<Tone, string> = {
-    neutral: "bg-[var(--axo-text-faint)]",
-    ok: "bg-[var(--axo-status-ok)]",
-    warn: "bg-[var(--axo-status-warn)]",
-    crit: "bg-[var(--axo-status-crit)]",
-    info: "bg-[var(--axo-status-info)]",
-    accent: "bg-[var(--axo-accent)]",
-    muted: "bg-[var(--axo-status-mute)]",
-  };
-  return (
-    <motion.span
-      className={cn(
-        "inline-block w-2 h-2 rounded-full",
-        colorMap[tone],
-        pulse === "ok" && "axo-pulse-ok",
-        pulse === "crit" && "axo-pulse-crit",
-        className,
-      )}
-    />
-  );
-}

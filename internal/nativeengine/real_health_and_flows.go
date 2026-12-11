@@ -234,7 +234,7 @@ func (a *APIPlane) handleDismissHealthAction(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	res, err := a.db.ExecContext(r.Context(), `
-		UPDATE health_actions SET status = 'dismissed', updated_at = now() WHERE id = $2 AND `+healthActionInProject, pid, actID)
+		UPDATE health_actions SET status = 'dismissed', updated_at = now() WHERE id=$2 AND status='proposed' AND `+healthActionInProject, pid, actID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "dismiss failed"})
 		return
@@ -262,11 +262,20 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 	}
 	var targetType, targetID, actionType string
 	err := a.db.QueryRowContext(r.Context(), `
-		SELECT coalesce(target_type,''), coalesce(target_id,''), coalesce(action_type,'')
-		FROM health_actions WHERE id = $2 AND `+healthActionInProject, pid, actID,
-	).Scan(&targetType, &targetID, &actionType)
+		UPDATE health_actions SET status='running',updated_at=now() WHERE id=$2 AND status='proposed' AND `+healthActionInProject+`
+ RETURNING target_type,target_id,action_type`, pid, actID).Scan(&targetType, &targetID, &actionType)
 	if errors.Is(err, sql.ErrNoRows) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "health action not found"})
+		var status, task string
+		err = a.db.QueryRowContext(r.Context(), `SELECT status,coalesce(linked_task_id,'') FROM health_actions WHERE id=$2 AND `+healthActionInProject, pid, actID).Scan(&status, &task)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, 404, map[string]string{"error": "health action not found"})
+			return
+		}
+		if err != nil {
+			storageFailure(w)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": status == "succeeded", "id": actID, "status": status, "linked_task_id": task})
 		return
 	}
 	if err != nil {
@@ -279,43 +288,47 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 	finalStatus := "succeeded"
 
 	switch actionType {
-	case "restart_remnanode":
-		if targetID != "" {
-			tid, res, em, terr := a.runAgentTaskSync(r.Context(), targetID, "service.restart", map[string]any{"service": "remnanode"}, op.Username, 45*time.Second)
-			linkedTask, taskRes = tid, res
-			if terr != nil || em != "" {
-				finalStatus = "failed"
-				execErr = em
-				if execErr == "" && terr != nil {
-					execErr = terr.Error()
-				}
-			}
+	case "restart_remnanode", "view_remnanode_logs":
+		kind := "service.restart"
+		payload := map[string]any{"service": "remnanode"}
+		timeout := 45 * time.Second
+		if actionType == "view_remnanode_logs" {
+			kind = "logs.tail"
+			payload = map[string]any{"source": "docker:remnanode", "lines": 120}
+			timeout = 30 * time.Second
 		}
-	case "view_remnanode_logs":
-		if targetID != "" {
-			tid, res, em, terr := a.runAgentTaskSync(r.Context(), targetID, "logs.tail", map[string]any{"service": "remnanode", "lines": 120}, op.Username, 30*time.Second)
-			linkedTask, taskRes = tid, res
-			if terr != nil || em != "" {
-				finalStatus = "failed"
-				execErr = em
-				if execErr == "" && terr != nil {
-					execErr = terr.Error()
-				}
-			}
+		var taskErr error
+		linkedTask, taskRes, execErr, taskErr = a.runAgentTaskSync(r.Context(), targetID, kind, payload, op.Username, timeout)
+		if taskErr != nil {
+			finalStatus = "failed"
 		}
 	case "drain_node":
 		if targetID != "" {
-			_, _ = a.db.ExecContext(r.Context(), `UPDATE node_group_members SET drained = true WHERE node_id = $1 AND node_id IN (SELECT id FROM nodes WHERE project_id=$2)`, targetID, pid)
+			result, err := a.db.ExecContext(r.Context(), `UPDATE node_group_members SET drained = true WHERE node_id = $1 AND node_id IN (SELECT id FROM nodes WHERE project_id=$2)`, targetID, pid)
+			if err != nil {
+				finalStatus, execErr = "failed", "drain update failed"
+			} else if count, err := result.RowsAffected(); err != nil || count == 0 {
+				finalStatus, execErr = "failed", "node has no pool memberships"
+			}
 		}
 	case "recheck":
-		a.refreshAgentFreshness(r.Context(), pid)
+		if err := a.refreshAgentFreshness(r.Context(), pid); err != nil {
+			finalStatus, execErr = "failed", "agent status update failed"
+		}
+	default:
+		finalStatus, execErr = "failed", "unsupported recovery action"
 	}
 
-	_, _ = a.db.ExecContext(r.Context(), `
+	finish, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	result, err := a.db.ExecContext(finish, `
 		UPDATE health_actions
 		SET status = $3, linked_task_id = NULLIF($4,''), error_message = $5, executed_at = now(), updated_at = now()
-		WHERE id = $2 AND `+healthActionInProject, pid, actID, finalStatus, linkedTask, execErr)
-	a.recordAudit(r.Context(), op, "health.action.execute", targetType, targetID, actionType, "Выполнено действие восстановления: "+actionType, finalStatus == "succeeded")
+		WHERE id = $2 AND status='running' AND `+healthActionInProject, pid, actID, finalStatus, linkedTask, execErr)
+	if !changedRow(w, result, err) {
+		return
+	}
+	a.recordAudit(finish, op, "health.action.execute", targetType, targetID, actionType, "Выполнено действие восстановления: "+actionType, finalStatus == "succeeded")
 
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -329,15 +342,18 @@ func (a *APIPlane) handleExecuteHealthAction(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (a *APIPlane) refreshAgentFreshness(ctx context.Context, pid string) {
-	_, _ = a.db.ExecContext(ctx, `
+func (a *APIPlane) refreshAgentFreshness(ctx context.Context, pid string) error {
+	if _, err := a.db.ExecContext(ctx, `
 		UPDATE agents
 		SET status = 'offline', updated_at = now()
-		WHERE status = 'online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < now() - interval '120 seconds' AND node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid)
-	_, _ = a.db.ExecContext(ctx, `
+		WHERE status = 'online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < now() - interval '120 seconds' AND node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid); err != nil {
+		return err
+	}
+	_, err := a.db.ExecContext(ctx, `
 		UPDATE node_current_status ncs
 		SET agent_status = coalesce(ag.status, 'offline'), updated_at = now()
 		FROM agents ag WHERE ag.node_id = ncs.node_id AND ag.node_id IN (SELECT id FROM nodes WHERE project_id=$1)`, pid)
+	return err
 }
 
 func (a *APIPlane) handleHealthRecheck(w http.ResponseWriter, r *http.Request) {
@@ -872,6 +888,13 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var canRestore bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,84)) AND NOT EXISTS(SELECT 1 FROM core_flow_apply_operations WHERE project_id=$1 AND flow_id=$2 AND status='reconciliation_required')`, projectID, unitID).Scan(&canRestore); err != nil {
+		return err
+	}
+	if !canRestore {
+		return errors.New("flow apply in progress")
+	}
 	var draft, active string
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce(draft_version_id,''), coalesce(active_version_id,'') FROM connection_bundles WHERE id=$1 AND project_id=$2 FOR UPDATE`, unitID, projectID).Scan(&draft, &active); err != nil {
 		return err
@@ -974,14 +997,19 @@ func (a *APIPlane) restoreBundleGraphFromVersion(ctx context.Context, unitID, ve
 	if len(snap.Layout) == 0 || string(snap.Layout) == "null" {
 		snap.Layout = json.RawMessage("{}")
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE flow_graphs SET layout_json=$2::jsonb, updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$1`, graphID, string(snap.Layout)); err != nil {
+	// A restored snapshot starts a distinct draft. Cached plans and apply receipts
+	// keep their historical version IDs and cannot be selected for this graph.
+	restored := "ver_" + randomHex(12)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO connection_bundle_versions
+ (id,bundle_id,version_number,version_type,status,graph_snapshot_json,normalized_model_json,created_by,message)
+ SELECT $1,$2,(SELECT coalesce(max(version_number),0)+1 FROM connection_bundle_versions WHERE bundle_id=$2),
+ 'draft','draft',$3::jsonb,'{}'::jsonb,'admin','Restore draft from version '||$4::text`, restored, unitID, snapRaw, versionID); err != nil {
 		return err
 	}
-	var saved string
-	if err := tx.QueryRowContext(ctx, `UPDATE connection_bundle_versions SET graph_snapshot_json=$3::jsonb WHERE id=$1 AND bundle_id=$2 RETURNING id`, draft, unitID, snapRaw).Scan(&saved); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE flow_graphs SET version_id=$3,layout_json=$2::jsonb,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$1`, graphID, string(snap.Layout), restored); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE connection_bundles SET work_state=$2,status=CASE WHEN $2='clean' THEN 'applied' ELSE 'ready_to_apply' END, updated_at=now() WHERE id=$1`, unitID, workState); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE connection_bundles SET draft_version_id=$3, work_state=$2,status=CASE WHEN $2='clean' THEN 'applied' ELSE 'ready_to_apply' END,updated_at=now() WHERE id=$1`, unitID, workState, restored); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -138,6 +137,16 @@ func (a *APIPlane) handleNodeOperations(w http.ResponseWriter, r *http.Request) 
 	return false
 }
 
+func agentTaskError(status, message string) error {
+	if status == "succeeded" {
+		return nil
+	}
+	if message == "" {
+		message = "agent task " + status
+	}
+	return errors.New(message)
+}
+
 func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, payload map[string]any, actor string, timeout time.Duration) (string, map[string]any, string, error) {
 	if payload == nil {
 		payload = map[string]any{}
@@ -161,7 +170,7 @@ func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, pa
 		taskID, nodeID, kind, string(payloadBytes), actor,
 	)
 	if err != nil {
-		return taskID, nil, "", err
+		return "", nil, err.Error(), err
 	}
 	if a.agents != nil {
 		a.agents.NotifyTarget(nodeID)
@@ -175,8 +184,13 @@ func (a *APIPlane) runAgentTaskSync(ctx context.Context, nodeID, kind string, pa
 			if st == "succeeded" || st == "failed" || st == "canceled" {
 				res, _ := item["result"].(map[string]any)
 				errMsg, _ := item["error_message"].(string)
-				return taskID, res, errMsg, nil
+				if err := agentTaskError(st, errMsg); err != nil {
+					return taskID, res, err.Error(), err
+				}
+				return taskID, res, "", nil
 			}
+		} else {
+			return taskID, nil, err.Error(), err
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -267,23 +281,32 @@ func (a *APIPlane) handleGetNodeGeoAssetState(w http.ResponseWriter, r *http.Req
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	var customGeoRaw, geoStatus string
+	var customGeoRaw, geoStatus, profileID string
 	var updatedAt sql.NullTime
-	_ = a.db.QueryRowContext(r.Context(), `
-		SELECT coalesce(n.custom_geo_files::text,'[]'), coalesce(ncs.geoasset_status,'unknown'), ncs.updated_at
+	err := a.db.QueryRowContext(r.Context(), `
+		SELECT coalesce(n.custom_geo_files::text,'[]'), coalesce(ncs.geoasset_status,'unknown'), ncs.updated_at,coalesce(assignment.profile_id,'')
 		FROM nodes n
 		LEFT JOIN node_current_status ncs ON ncs.node_id = n.id
-		WHERE n.id = $1`, nodeID,
-	).Scan(&customGeoRaw, &geoStatus, &updatedAt)
+		LEFT JOIN geo_asset_assignments assignment ON assignment.node_id=n.id
+ WHERE n.id = $1`, nodeID,
+	).Scan(&customGeoRaw, &geoStatus, &updatedAt, &profileID)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	assignments := []map[string]string{}
+	if profileID != "" {
+		assignments = append(assignments, map[string]string{"node_id": nodeID, "profile_id": profileID})
+	}
 	files := []any{}
 	_ = json.Unmarshal([]byte(customGeoRaw), &files)
 	out := map[string]any{
-		"node_id":     nodeID,
-		"status":      geoStatus,
-		"files":       files,
+		"node_id":      nodeID,
+		"status":       geoStatus,
+		"files":        files,
 		"custom_files": files,
-		"profile_id":  "",
-		"assignments": []any{},
+		"profile_id":   profileID,
+		"assignments":  assignments,
 	}
 	if updatedAt.Valid {
 		out["updated_at"] = updatedAt.Time
@@ -305,18 +328,80 @@ func (a *APIPlane) handleNodeGeoAssetAction(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	var body map[string]any
-	_ = decodeJSONLimit(r, &body, 64<<10)
-	if action == "geo-asset-sync" {
-		taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "geoasset.sync", body, op.Username, 45*time.Second)
-		w.Header().Set("X-Axottle-Engine", "native-go")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": err == nil && errMsg == "", "task_id": taskID, "result": res, "error": errMsg,
-		})
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	if action != "geo-asset-sync" {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "GeoAssets assignment and rollback require the full Engine", "action": action})
 		return
 	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": nodeID, "action": action})
+	var payload struct {
+		Dir   string `json:"dir,omitempty"`
+		Files []struct {
+			Name string `json:"name"`
+			URL  string `json:"url"`
+			SHA  string `json:"sha256,omitempty"`
+			Size int64  `json:"size_bytes,omitempty"`
+		} `json:"files"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONLimit(r, &payload, 64<<10); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid GeoAssets request"})
+			return
+		}
+	}
+	if len(payload.Files) == 0 {
+		var raw []byte
+		if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(custom_geo_files,'[]'::jsonb) FROM nodes WHERE id=$1`, nodeID).Scan(&raw); err != nil {
+			storageFailure(w)
+			return
+		}
+		if err := json.Unmarshal(raw, &payload.Files); err != nil {
+			storageFailure(w)
+			return
+		}
+	}
+	if len(payload.Files) == 0 || len(payload.Files) > 64 {
+		writeJSON(w, 409, map[string]string{"error": "expected 1 to 64 GeoAssets files"})
+		return
+	}
+	taskID, res, message, err := a.runAgentTaskSync(r.Context(), nodeID, "geo.sync", map[string]any{"dir": payload.Dir, "files": payload.Files}, op.Username, 45*time.Second)
+	if err == nil {
+		files, _ := res["files"].([]any)
+		if len(files) != len(payload.Files) {
+			message = "agent returned an incomplete GeoAssets report"
+		}
+		for _, file := range files {
+			item, _ := file.(map[string]any)
+			if status := strField(item, "status"); status != "ok" && status != "skipped_same_hash" {
+				message = "GeoAssets synchronization failed"
+				break
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": err == nil && message == "", "task_id": taskID, "result": res, "error": message})
+}
+
+func matchDomainAddresses(addresses []string, expected map[string]bool) (string, []string, []string) {
+	matched, unmatched := []string{}, []string{}
+	for _, addr := range addresses {
+		ip := net.ParseIP(strings.TrimSpace(addr))
+		if ip != nil && expected[ip.String()] {
+			matched = append(matched, addr)
+		} else {
+			unmatched = append(unmatched, addr)
+		}
+	}
+	switch {
+	case len(expected) == 0:
+		return "unconfirmed", matched, unmatched
+	case len(addresses) == 0:
+		return "empty", matched, unmatched
+	case len(unmatched) == 0:
+		return "full", matched, unmatched
+	case len(matched) > 0:
+		return "partial", matched, unmatched
+	default:
+		return "mismatch", matched, unmatched
+	}
 }
 
 func (a *APIPlane) handleCheckNodeDomainDNS(w http.ResponseWriter, r *http.Request, nodeID, domID string) {
@@ -348,56 +433,63 @@ func (a *APIPlane) handleCheckNodeDomainDNS(w http.ResponseWriter, r *http.Reque
 	if ip := net.ParseIP(strings.TrimSpace(nodeIP)); ip != nil {
 		expected[ip.String()] = true
 	}
-	if rows, err := a.db.QueryContext(r.Context(), `SELECT ip FROM node_ips WHERE node_id = $1`, nodeID); err == nil {
-		for rows.Next() {
-			var ipStr string
-			if rows.Scan(&ipStr) == nil {
-				if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil {
-					expected[ip.String()] = true
-				}
-			}
-		}
-		_ = rows.Close()
+	rows, err := a.db.QueryContext(r.Context(), `SELECT ip FROM node_ips WHERE node_id = $1 AND present`, nodeID)
+	if err != nil {
+		storageFailure(w)
+		return
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var ipStr string
+		if err := rows.Scan(&ipStr); err != nil {
+			storageFailure(w)
+			return
+		}
+		if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil {
+			expected[ip.String()] = true
+		}
+	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	rows.Close()
 
 	lookupCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	addrs, lookupErr := net.DefaultResolver.LookupHost(lookupCtx, domain)
-	dnsReady := false
+	match, matched, unmatched := matchDomainAddresses(addrs, expected)
 	dnsErr := ""
 	if lookupErr != nil {
+		match = "lookup_error"
 		dnsErr = lookupErr.Error()
 		addrs = []string{}
-	} else if len(addrs) == 0 {
-		dnsErr = "DNS did not return any A/AAAA records"
 	} else {
-		if len(expected) == 0 {
-			dnsReady = true
-		} else {
-			for _, aStr := range addrs {
-				if ip := net.ParseIP(strings.TrimSpace(aStr)); ip != nil && expected[ip.String()] {
-					dnsReady = true
-					break
-				}
-			}
-			if !dnsReady {
-				dnsErr = fmt.Sprintf("resolved %s, expected node IP", strings.Join(addrs, ", "))
-			}
+		switch match {
+		case "unconfirmed":
+			dnsErr = "node has no known addresses"
+		case "empty":
+			dnsErr = "DNS returned no addresses"
+		case "partial", "mismatch":
+			dnsErr = "unexpected DNS addresses: " + strings.Join(unmatched, ", ")
 		}
 	}
-
+	dnsReady := match == "full"
 	addrsJSON, _ := json.Marshal(addrs)
-	_, _ = a.db.ExecContext(r.Context(), `
+	result, err := a.db.ExecContext(r.Context(), `
 		UPDATE node_domains
 		SET dns_ready = $2, dns_addresses = $3::jsonb, dns_last_error = $4, dns_checked_at = now(), updated_at = now()
 		WHERE id = $1`, domID, dnsReady, string(addrsJSON), dnsErr)
+	if !changedRow(w, result, err) {
+		return
+	}
 
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":             domID,
-		"node_id":        nodeID,
-		"domain":         domain,
-		"dns_ready":      dnsReady,
+		"id":        domID,
+		"node_id":   nodeID,
+		"domain":    domain,
+		"dns_ready": dnsReady, "dns_match": match, "matched_addresses": matched, "unmatched_addresses": unmatched,
 		"dns_addresses":  addrs,
 		"dns_last_error": dnsErr,
 		"dns_checked_at": time.Now().UTC(),
@@ -602,10 +694,13 @@ func (a *APIPlane) handleUpdateNodeAddress(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `
+	result, err := a.db.ExecContext(r.Context(), `
 		UPDATE node_ips
 		SET role = COALESCE($3, role), standby = COALESCE($4, standby), managed = COALESCE($5, managed)
 		WHERE node_id = $1 AND ip = $2`, nodeID, addrParam, req.Role, req.Standby, req.Managed)
+	if !changedRow(w, result, err) {
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
 }
@@ -623,7 +718,22 @@ func (a *APIPlane) handleDeleteNodeAddress(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM node_ips WHERE node_id = $1 AND ip = $2 AND NOT is_primary`, nodeID, addrParam)
+	var protected bool
+	err := a.db.QueryRowContext(r.Context(), `WITH target AS (SELECT is_primary AS protected FROM node_ips WHERE node_id=$1 AND ip=$2 FOR UPDATE),
+ removed AS (DELETE FROM node_ips WHERE node_id=$1 AND ip=$2 AND NOT (SELECT protected FROM target) RETURNING 1)
+ SELECT protected FROM target WHERE protected OR EXISTS(SELECT 1 FROM removed)`, nodeID, addrParam).Scan(&protected)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, 404, map[string]string{"error": "resource not found"})
+		return
+	}
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	if protected {
+		writeJSON(w, 409, map[string]string{"error": "primary address is protected"})
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
 }
@@ -797,13 +907,7 @@ func (a *APIPlane) handleNodeScannerGuardAction(w http.ResponseWriter, r *http.R
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	var body map[string]any
-	_ = decodeJSONLimit(r, &body, 32<<10)
-	kind := "scanner_guard.status"
-	if r.Method == http.MethodPut || (body != nil && body["action"] == "refresh") {
-		kind = "scanner_guard.refresh"
-	}
-	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, kind, body, op.Username, 30*time.Second)
+	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "scanner_guard.status", map[string]any{"reason": "panel_refresh"}, op.Username, 30*time.Second)
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": err == nil && errMsg == "", "task_id": taskID, "result": res, "error": errMsg,
@@ -841,8 +945,12 @@ func (a *APIPlane) handleVerifyDecoyDeployment(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	var nodeID, domain string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT node_id, coalesce(domain,'') FROM decoy_site_deployments WHERE id = $1`, depID).Scan(&nodeID, &domain); err != nil {
+	var nodeID, domain, slug string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(d.node_id,''),d.domain,t.slug FROM decoy_site_deployments d JOIN decoy_site_templates t ON t.id=d.template_id WHERE d.id=$1`, depID).Scan(&nodeID, &domain, &slug); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			storageFailure(w)
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "deployment not found"})
 		return
 	}
@@ -850,10 +958,13 @@ func (a *APIPlane) handleVerifyDecoyDeployment(w http.ResponseWriter, r *http.Re
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "decoy.verify", map[string]any{"domain": domain, "deployment_id": depID}, op.Username, 30*time.Second)
+	taskID, res, errMsg, err := a.runAgentTaskSync(r.Context(), nodeID, "decoy.verify", map[string]any{"domain": domain, "slug": slug, "deployment_id": depID}, op.Username, 30*time.Second)
 	okVerify := err == nil && errMsg == ""
 	if okVerify {
-		_, _ = a.db.ExecContext(r.Context(), `UPDATE decoy_site_deployments SET deploy_status = 'deployed', last_checked_at = now(), updated_at = now() WHERE id = $1`, depID)
+		result, err := a.db.ExecContext(r.Context(), `UPDATE decoy_site_deployments SET deploy_status = 'deployed', last_checked_at = now(), updated_at = now() WHERE id = $1`, depID)
+		if !changedRow(w, result, err) {
+			return
+		}
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -870,8 +981,12 @@ func (a *APIPlane) handleDeleteDecoyDeployment(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
-	var nodeID, domain string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT node_id, coalesce(domain,'') FROM decoy_site_deployments WHERE id = $1`, depID).Scan(&nodeID, &domain); err != nil {
+	var nodeID, domain, slug string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(d.node_id,''),d.domain,t.slug FROM decoy_site_deployments d JOIN decoy_site_templates t ON t.id=d.template_id WHERE d.id=$1`, depID).Scan(&nodeID, &domain, &slug); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			storageFailure(w)
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "deployment not found"})
 		return
 	}
@@ -879,7 +994,16 @@ func (a *APIPlane) handleDeleteDecoyDeployment(w http.ResponseWriter, r *http.Re
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM decoy_site_deployments WHERE id = $1`, depID)
+	taskID, _, message, taskErr := a.runAgentTaskSync(r.Context(), nodeID, "decoy.remove", map[string]any{"slug": slug, "deployment_id": depID}, op.Username, 45*time.Second)
+	if taskErr != nil {
+		a.recordAudit(r.Context(), op, "selfsteal.delete", "node", nodeID, domain, "Удаление SelfSteal сайта", false)
+		writeJSON(w, 502, map[string]any{"error": message, "task_id": taskID})
+		return
+	}
+	result, err := a.db.ExecContext(r.Context(), `DELETE FROM decoy_site_deployments WHERE id = $1`, depID)
+	if !changedRow(w, result, err) {
+		return
+	}
 	a.recordAudit(r.Context(), op, "selfsteal.delete", "node", nodeID, domain, "Удаление SelfSteal сайта", true)
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": depID})

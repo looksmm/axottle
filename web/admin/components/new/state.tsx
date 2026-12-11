@@ -60,21 +60,3 @@ export function ErrorState({
     </motion.div>
   );
 }
-
-/* Маленький бейдж «обновлено N сек назад» — для шапок секций с polling */
-export function RefreshedAt({ label, refreshing, onRefresh }: { label: string; refreshing?: boolean; onRefresh?: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onRefresh}
-      className="inline-flex items-center gap-1.5 text-[11px] text-[var(--axo-text-muted)] hover:text-[var(--axo-text)] transition-colors"
-    >
-      {refreshing ? (
-        <Loader2 className="w-3 h-3 animate-spin" />
-      ) : (
-        <RefreshCw className="w-3 h-3" />
-      )}
-      {label}
-    </button>
-  );
-}

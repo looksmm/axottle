@@ -35,7 +35,7 @@ function PresentationProvider({ children }: { children: React.ReactNode }) {
     try {
       return (
         typeof window !== "undefined" &&
-        Boolean(localStorage.getItem("axottle-lang"))
+        ["ru", "en"].includes(localStorage.getItem("axottle-lang") ?? "")
       );
     } catch {
       return false;

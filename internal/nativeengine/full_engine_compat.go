@@ -1,15 +1,14 @@
 package nativeengine
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
+	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/db"
 )
 
 // handleFullEngineCompat implements the remaining real Postgres-backed CRUD
@@ -420,32 +419,23 @@ func (a *APIPlane) handleChangePassword(w http.ResponseWriter, r *http.Request) 
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := decodeJSONLimit(r, &req, 16<<10); err != nil || len(req.NewPassword) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new_password must be at least 8 characters"})
+	if err := decodeJSONLimit(r, &req, 16<<10); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid body"})
 		return
 	}
-	var currentHash string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT coalesce(password_hash,'') FROM admins WHERE id = $1`, op.ID).Scan(&currentHash); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "account lookup failed"})
+	if err := auth.ValidatePassword(req.NewPassword); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if currentHash != "" && bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(req.OldPassword)) != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid current password"})
+	token, _ := extractOperatorToken(r)
+	service := auth.NewService(&db.DB{DB: a.db}, nil)
+	if err := service.ChangePassword(r.Context(), op.ID, req.OldPassword, req.NewPassword, token); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, auth.ErrWrongPassword) || errors.Is(err, auth.ErrPasswordUnchanged) {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]string{"error": "password change refused"})
 		return
-	}
-	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
-		return
-	}
-	if _, err := a.db.ExecContext(r.Context(), `UPDATE admins SET password_hash = $2 WHERE id = $1`, op.ID, string(newHash)); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "password update failed"})
-		return
-	}
-	if tok, _ := extractOperatorToken(r); tok != "" {
-		sum := sha256.Sum256([]byte(tok))
-		keepHash := hex.EncodeToString(sum[:])
-		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE admin_id = $1 AND token_hash <> $2`, op.ID, keepHash)
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password changed"})
@@ -724,7 +714,10 @@ func (a *APIPlane) handleDeleteNodeDomain(w http.ResponseWriter, r *http.Request
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `DELETE FROM node_domains WHERE id = $1 AND node_id = $2`, domID, nodeID)
+	result, err := a.db.ExecContext(r.Context(), `DELETE FROM node_domains WHERE id = $1 AND node_id = $2`, domID, nodeID)
+	if !changedRow(w, result, err) {
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": domID})
 }
@@ -777,164 +770,170 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 	}
 	ctx := r.Context()
 
-	var freshMetricNodes, totalAppliedNodes int
-	_ = a.db.QueryRowContext(ctx, `
+	var freshMetricNodes, totalAppliedNodes, openIncidents int
+	if err := a.db.QueryRowContext(ctx, "SELECT count(*) "+openIncidentScope, pid).Scan(&openIncidents); err != nil {
+		storageFailure(w)
+		return
+	}
+	if err := a.db.QueryRowContext(ctx, `
 		SELECT count(*)
 		FROM nodes n
 		JOIN node_current_status ncs ON ncs.node_id = n.id
 		WHERE n.status <> 'removed' AND ($1 = '' OR n.project_id = $1)
-		  AND ncs.updated_at >= now() - interval '15 minutes'`, pid).Scan(&freshMetricNodes)
+		  AND ncs.updated_at >= now() - interval '15 minutes'`, pid).Scan(&freshMetricNodes); err != nil {
+		storageFailure(w)
+		return
+	}
 
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT cb.id, cb.name, coalesce(cb.status,'draft'), coalesce(cb.work_state,'draft_saved'),
 		       coalesce(cb.active_version_id,''), coalesce(cb.draft_version_id,''),
 		       coalesce(hus.overall_status, CASE WHEN cb.status = 'applied' THEN 'healthy' ELSE 'unknown' END),
-		       hus.last_checked_at
+		       hus.last_checked_at,
+ coalesce(stats.applied,0),coalesce(stats.util,0),stats.cert,coalesce(probes.latency,0)
 		FROM connection_bundles cb
 		LEFT JOIN health_unit_status hus ON hus.connection_unit_id = cb.id
-		WHERE ($1 = '' OR cb.project_id = $1)
+		LEFT JOIN (
+ SELECT c.bundle_id,count(DISTINCT c.node_id) AS applied,min(n.cert_days_left) AS cert,
+ max(greatest(coalesce(ncs.cpu_percent,0),coalesce(ncs.mem_percent,0),coalesce(ncs.disk_percent,0))) AS util
+ FROM node_config_contributions c LEFT JOIN nodes n ON n.id=c.node_id LEFT JOIN node_current_status ncs ON ncs.node_id=c.node_id
+ WHERE c.status='active' GROUP BY c.bundle_id
+ ) stats ON stats.bundle_id=cb.id
+ LEFT JOIN (
+ SELECT connection_unit_id,percentile_cont(0.95) WITHIN GROUP(ORDER BY latency_ms) AS latency
+ FROM synthetic_probes WHERE checked_at>=now()-interval '24 hours' AND latency_ms>0 GROUP BY connection_unit_id
+ ) probes ON probes.connection_unit_id=cb.id
+ WHERE ($1 = '' OR cb.project_id = $1)
 		ORDER BY cb.name ASC`, pid)
 	units := make([]map[string]any, 0)
 	healthy := 0
-	if err == nil {
-		for rows.Next() {
-			var id, name, cbSt, workSt, activeVer, draftVer, overall string
-			var checkedAt sql.NullTime
-			if rows.Scan(&id, &name, &cbSt, &workSt, &activeVer, &draftVer, &overall, &checkedAt) == nil {
-				var appliedCount int
-				_ = a.db.QueryRowContext(ctx, `
-					SELECT count(DISTINCT node_id) FROM node_config_contributions WHERE bundle_id = $1 AND status = 'active'`, id).Scan(&appliedCount)
-				totalAppliedNodes += appliedCount
-
-				var maxUtil float64
-				_ = a.db.QueryRowContext(ctx, `
-					SELECT coalesce(max(greatest(coalesce(ncs.cpu_percent,0), coalesce(ncs.mem_percent,0), coalesce(ncs.disk_percent,0))), 0)
-					FROM node_config_contributions c
-					JOIN node_current_status ncs ON ncs.node_id = c.node_id
-					WHERE c.bundle_id = $1 AND c.status = 'active'`, id).Scan(&maxUtil)
-
-				var p95Latency float64
-				_ = a.db.QueryRowContext(ctx, `
-					SELECT coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)
-					FROM synthetic_probes
-					WHERE connection_unit_id = $1 AND latency_ms > 0 AND checked_at >= now() - interval '24 hours'`, id).Scan(&p95Latency)
-
-				var minCertDays sql.NullInt64
-				_ = a.db.QueryRowContext(ctx, `
-					SELECT min(n.cert_days_left)
-					FROM node_config_contributions c
-					JOIN nodes n ON n.id = c.node_id
-					WHERE c.bundle_id = $1 AND c.status = 'active' AND n.cert_days_left IS NOT NULL`, id).Scan(&minCertDays)
-
-				cellStatus := "unknown"
-				switch overall {
-				case "healthy", "ok":
-					cellStatus = "ok"
-					healthy++
-				case "degraded", "warning":
-					cellStatus = "warning"
-				case "critical", "down":
-					cellStatus = "critical"
-				}
-				freshness := "fresh"
-				if !checkedAt.Valid || time.Since(checkedAt.Time) > 15*time.Minute {
-					freshness = "stale"
-				}
-				capStatus := "ok"
-				if appliedCount == 0 {
-					capStatus = "unknown"
-				} else if maxUtil >= 90 {
-					capStatus = "critical"
-				} else if maxUtil >= 75 {
-					capStatus = "warning"
-				}
-				certStatus, certCode := "ok", "ok"
-				if !minCertDays.Valid {
-					certStatus, certCode = "unknown", "no_cert_data"
-				} else if minCertDays.Int64 <= 7 {
-					certStatus, certCode = "critical", "expiring_soon"
-				} else if minCertDays.Int64 <= 21 {
-					certStatus, certCode = "warning", "expiring"
-				}
-				depStatus, depCode := "ok", "applied"
-				if activeVer == "" {
-					depStatus, depCode = "warning", "not_applied"
-				} else if draftVer != "" && draftVer != activeVer && cbSt != "applied" {
-					depStatus, depCode = "warning", "unapplied_changes"
-				}
-				latStatus := "unknown"
-				if p95Latency > 0 {
-					latStatus = "ok"
-					if p95Latency > 1500 {
-						latStatus = "critical"
-					} else if p95Latency > 600 {
-						latStatus = "warning"
-					}
-				}
-				resStatus, resCode := "ok", "redundant"
-				if appliedCount == 0 {
-					resStatus, resCode = "unknown", "no_nodes"
-				} else if appliedCount == 1 {
-					resStatus, resCode = "warning", "single_node"
-				}
-
-				units = append(units, map[string]any{
-					"flow_id":            id,
-					"flow_name":          name,
-					"connection_unit_id": id,
-					"unit_id":            id,
-					"name":               name,
-					"overall_status":     overall,
-					"status":             cellStatus,
-					"applied_nodes":      appliedCount,
-					"routes_healthy":     cellStatus == "ok" || cbSt == "applied",
-					"capacity": map[string]any{
-						"status":                  capStatus,
-						"freshness":               freshness,
-						"max_utilization_percent": maxUtil,
-					},
-					"certificates": map[string]any{
-						"status":    certStatus,
-						"freshness": freshness,
-						"code":      certCode,
-					},
-					"config": map[string]any{
-						"status":    depStatus,
-						"freshness": freshness,
-						"code":      workSt,
-					},
-					"deployment": map[string]any{
-						"status":     depStatus,
-						"freshness":  freshness,
-						"code":       depCode,
-						"deployment": cbSt,
-					},
-					"latency": map[string]any{
-						"status":         latStatus,
-						"freshness":      freshness,
-						"p95_latency_ms": int(p95Latency),
-					},
-					"pool_eligibility": map[string]any{
-						"status":    cellStatus,
-						"freshness": freshness,
-						"pools":     []any{},
-					},
-					"regional_reachability": map[string]any{
-						"status":    cellStatus,
-						"freshness": freshness,
-						"regions":   []any{},
-					},
-					"resilience": map[string]any{
-						"status":    resStatus,
-						"freshness": freshness,
-						"code":      resCode,
-					},
-					"samples": []any{},
-				})
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name, cbSt, workSt, activeVer, draftVer, overall string
+		var checkedAt sql.NullTime
+		var appliedCount int
+		var maxUtil, p95Latency float64
+		var minCertDays sql.NullInt64
+		if err := rows.Scan(&id, &name, &cbSt, &workSt, &activeVer, &draftVer, &overall, &checkedAt, &appliedCount, &maxUtil, &minCertDays, &p95Latency); err != nil {
+			storageFailure(w)
+			return
+		}
+		totalAppliedNodes += appliedCount
+		cellStatus := "unknown"
+		switch overall {
+		case "healthy", "ok":
+			cellStatus = "ok"
+			healthy++
+		case "degraded", "warning":
+			cellStatus = "warning"
+		case "critical", "down":
+			cellStatus = "critical"
+		}
+		freshness := "fresh"
+		if !checkedAt.Valid || time.Since(checkedAt.Time) > 15*time.Minute {
+			freshness = "stale"
+		}
+		capStatus := "ok"
+		if appliedCount == 0 {
+			capStatus = "unknown"
+		} else if maxUtil >= 90 {
+			capStatus = "critical"
+		} else if maxUtil >= 75 {
+			capStatus = "warning"
+		}
+		certStatus, certCode := "ok", "ok"
+		if !minCertDays.Valid {
+			certStatus, certCode = "unknown", "no_cert_data"
+		} else if minCertDays.Int64 <= 7 {
+			certStatus, certCode = "critical", "expiring_soon"
+		} else if minCertDays.Int64 <= 21 {
+			certStatus, certCode = "warning", "expiring"
+		}
+		depStatus, depCode := "ok", "applied"
+		if activeVer == "" {
+			depStatus, depCode = "warning", "not_applied"
+		} else if draftVer != "" && draftVer != activeVer && cbSt != "applied" {
+			depStatus, depCode = "warning", "unapplied_changes"
+		}
+		latStatus := "unknown"
+		if p95Latency > 0 {
+			latStatus = "ok"
+			if p95Latency > 1500 {
+				latStatus = "critical"
+			} else if p95Latency > 600 {
+				latStatus = "warning"
 			}
 		}
-		_ = rows.Close()
+		resStatus, resCode := "ok", "redundant"
+		if appliedCount == 0 {
+			resStatus, resCode = "unknown", "no_nodes"
+		} else if appliedCount == 1 {
+			resStatus, resCode = "warning", "single_node"
+		}
+
+		units = append(units, map[string]any{
+			"flow_id":            id,
+			"flow_name":          name,
+			"connection_unit_id": id,
+			"unit_id":            id,
+			"name":               name,
+			"overall_status":     overall,
+			"status":             cellStatus,
+			"applied_nodes":      appliedCount,
+			"routes_healthy":     cellStatus == "ok" || cbSt == "applied",
+			"capacity": map[string]any{
+				"status":                  capStatus,
+				"freshness":               freshness,
+				"max_utilization_percent": maxUtil,
+			},
+			"certificates": map[string]any{
+				"status":    certStatus,
+				"freshness": freshness,
+				"code":      certCode,
+			},
+			"config": map[string]any{
+				"status":    depStatus,
+				"freshness": freshness,
+				"code":      workSt,
+			},
+			"deployment": map[string]any{
+				"status":     depStatus,
+				"freshness":  freshness,
+				"code":       depCode,
+				"deployment": cbSt,
+			},
+			"latency": map[string]any{
+				"status":         latStatus,
+				"freshness":      freshness,
+				"p95_latency_ms": int(p95Latency),
+			},
+			"pool_eligibility": map[string]any{
+				"status":    cellStatus,
+				"freshness": freshness,
+				"pools":     []any{},
+			},
+			"regional_reachability": map[string]any{
+				"status":    cellStatus,
+				"freshness": freshness,
+				"regions":   []any{},
+			},
+			"resilience": map[string]any{
+				"status":    resStatus,
+				"freshness": freshness,
+				"code":      resCode,
+			},
+			"samples": []any{},
+		})
 	}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
+	}
+	_ = rows.Close()
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -954,7 +953,7 @@ func (a *APIPlane) handleHealthUnitAnalytics(w http.ResponseWriter, r *http.Requ
 		"summary": map[string]any{
 			"units_total":    len(units),
 			"units_healthy":  healthy,
-			"open_incidents": 0,
+			"open_incidents": openIncidents,
 		},
 	})
 }
@@ -972,14 +971,23 @@ func (a *APIPlane) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "node_id and problem_key required"})
 		return
 	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, req.NodeID); code != 200 {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	var err error
 	if r.Method == http.MethodDelete {
-		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM health_incident_mutes WHERE node_id = $1 AND problem_key = $2`, req.NodeID, req.ProblemKey)
+		_, err = a.db.ExecContext(r.Context(), `DELETE FROM health_incident_mutes WHERE node_id = $1 AND problem_key = $2`, req.NodeID, req.ProblemKey)
 	} else {
-		_, _ = a.db.ExecContext(r.Context(), `
+		_, err = a.db.ExecContext(r.Context(), `
 			INSERT INTO health_incident_mutes (node_id, problem_key, created_by, created_at)
 			VALUES ($1, $2, $3, now()) ON CONFLICT (node_id, problem_key) DO NOTHING`,
 			req.NodeID, req.ProblemKey, op.Username,
 		)
+	}
+	if err != nil {
+		storageFailure(w)
+		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

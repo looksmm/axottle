@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/looksmm/axottle/internal/auth"
 	"log"
 	"net"
 	"net/http"
@@ -48,7 +49,7 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 		return true
 	}
 	if r.Method == http.MethodPost {
-		if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
+		if !actor.IsSuper && !actor.IsAdmin && !(&auth.Admin{Permissions: actor.Permissions}).Can(auth.PermUnitsApply) {
 			return false
 		}
 		raw, handled, err := s.compileFlowFromDB(r, read, project, flow)
@@ -87,29 +88,11 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 }
 
 func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow string) ([]byte, bool) {
-	var draftVersion string
-	if err := db.QueryRowContext(ctx,
-		`SELECT coalesce(draft_version_id,'') FROM connection_bundles WHERE id=$1 AND project_id=$2`,
-		flow, project,
-	).Scan(&draftVersion); err != nil {
-		return nil, false
-	}
 	var raw string
-	var err error
-	if draftVersion != "" {
-		err = db.QueryRowContext(ctx,
-			`SELECT summary_json::text FROM flow_compile_plans WHERE bundle_id=$1 AND version_id=$2 ORDER BY created_at DESC LIMIT 1`,
-			flow, draftVersion,
-		).Scan(&raw)
-	} else {
-		err = sql.ErrNoRows
-	}
-	if draftVersion == "" {
-		err = db.QueryRowContext(ctx,
-			`SELECT summary_json::text FROM flow_compile_plans WHERE bundle_id=$1 ORDER BY created_at DESC LIMIT 1`,
-			flow,
-		).Scan(&raw)
-	}
+	err := db.QueryRowContext(ctx, `SELECT p.summary_json::text FROM connection_bundles b
+ JOIN flow_compile_plans p ON p.bundle_id=b.id
+ WHERE b.id=$1 AND b.project_id=$2 AND (coalesce(b.draft_version_id,'')='' OR p.version_id=b.draft_version_id)
+ ORDER BY p.created_at DESC LIMIT 1`, flow, project).Scan(&raw)
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return nil, false
 	}

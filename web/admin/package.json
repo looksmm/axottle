@@ -6,6 +6,7 @@
     "node": ">=24.22.1 <25"
   },
   "scripts": {
+    "predev": "node scripts/prepare-assets.mjs",
     "prebuild": "node scripts/prepare-assets.mjs",
     "build": "next build",
     "dev": "next dev"

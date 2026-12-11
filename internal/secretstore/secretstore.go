@@ -212,10 +212,6 @@ func (s *Service) encrypt(plaintext []byte) ([]byte, []byte, error) {
 	return ct, nonce, nil
 }
 
-func (s *Service) decrypt(ct, nonce []byte) ([]byte, error) {
-	return decryptWith(s.key, ct, nonce)
-}
-
 func decryptWith(key, ct, nonce []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {

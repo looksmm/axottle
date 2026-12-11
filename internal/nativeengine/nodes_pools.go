@@ -828,32 +828,20 @@ func (a *APIPlane) handleRefreshNodeNetwork(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	taskID := "tk_" + randomHex(12)
-	var doneCh chan struct{}
-	var unsub func()
-	if a.agents != nil {
-		doneCh, unsub = a.agents.SubscribeTaskDone(taskID)
-		defer unsub()
-	}
-	_, _ = a.db.ExecContext(r.Context(), `
-		INSERT INTO agent_tasks (id, node_id, kind, payload_json, status, created_by, created_at, updated_at)
-		VALUES ($1, $2, 'netaddr.inventory', '{"reason":"network_refresh"}'::jsonb, 'pending', $3, now(), now())`,
-		taskID, nodeID, op.Username,
-	)
-	if a.agents != nil {
-		a.agents.NotifyTarget(nodeID)
-	}
-	timer := time.NewTimer(15 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-doneCh:
-		time.Sleep(150 * time.Millisecond)
-	case <-timer.C:
-	case <-r.Context().Done():
+	taskID, _, message, err := a.runAgentTaskSync(r.Context(), nodeID, "netaddr.inventory", map[string]any{"reason": "network_refresh"}, op.Username, 15*time.Second)
+	if errors.Is(err, context.DeadlineExceeded) && taskID != "" {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "pending", "task_id": taskID})
 		return
 	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": message, "task_id": taskID})
+		return
+	}
+	doc := a.buildNodeNetworkDoc(r.Context(), nodeID)
+	doc["task_id"] = taskID
+	doc["refresh_status"] = "succeeded"
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, a.buildNodeNetworkDoc(r.Context(), nodeID))
+	writeJSON(w, 200, doc)
 }
 
 func (a *APIPlane) handleGetNodeDomains(w http.ResponseWriter, r *http.Request, nodeID string) {
@@ -1114,17 +1102,35 @@ func (a *APIPlane) handleSetNodeSuppression(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ctx := r.Context()
-	_, _ = a.db.ExecContext(ctx, `
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer tx.Rollback()
+	var locked string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM nodes WHERE id=$1 FOR UPDATE`, nodeID).Scan(&locked); err != nil {
+		storageFailure(w)
+		return
+	}
+	if _, err = tx.ExecContext(ctx, `
 		UPDATE node_suppressions SET state = 'revoked', revoked_at = now(), revoked_by = $2, updated_at = now()
-		WHERE node_id = $1 AND state = 'active'`, nodeID, op.Username)
+		WHERE node_id = $1 AND state = 'active'`, nodeID, op.Username); err != nil {
+		storageFailure(w)
+		return
+	}
 	supID := "sup_" + randomHex(12)
-	_, err := a.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO node_suppressions (id, node_id, suppress_health, suppress_cu, suppress_abuse, suppress_telegram, reason, expires_at, created_by, state, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', now(), now())`,
 		supID, nodeID, req.SuppressHealth, req.SuppressCU, req.SuppressAbuse, req.SuppressTelegram, req.Reason, req.ExpiresAt, op.Username,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "suppression save failed"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		storageFailure(w)
 		return
 	}
 	a.handleGetNodeSuppression(w, r, nodeID)
@@ -1143,9 +1149,13 @@ func (a *APIPlane) handleDeleteNodeSuppression(w http.ResponseWriter, r *http.Re
 		writeJSON(w, code, map[string]string{"error": "node unavailable"})
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `
+	_, err := a.db.ExecContext(r.Context(), `
 		UPDATE node_suppressions SET state = 'revoked', revoked_at = now(), revoked_by = $2, updated_at = now()
 		WHERE node_id = $1 AND state = 'active'`, nodeID, op.Username)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"suppressed": false, "active": false, "suppression": nil})
 }
@@ -1225,69 +1235,42 @@ func (a *APIPlane) handleListDecoyTemplates(w http.ResponseWriter, r *http.Reque
 
 // --- Node Groups (Transit Pools) ---
 
+const poolSelect = `SELECT g.id,g.name,coalesce(g.description,''),coalesce(g.type,'logical'),coalesce(g.policy_json::text,'{}'),coalesce(g.graph_json::text,'{}'),coalesce(g.project_id,''),g.created_at,g.updated_at,
+ coalesce(m.items,'[]'::jsonb),coalesce(m.eligible,0),coalesce(m.healthy,0),coalesce(usage.count,0)
+ FROM node_groups g
+ LEFT JOIN (
+ SELECT m.group_id,jsonb_agg(jsonb_build_object('node_id',m.node_id,'enabled',m.enabled,'drained',m.drained,'priority',m.priority,'weight',m.weight,'node_name',coalesce(n.name,''),'ip',coalesce(n.ip,''),'domain',coalesce(n.domain,''),'agent_status',coalesce(a.status,'offline')) ORDER BY m.priority,n.name,m.node_id) AS items,
+ count(*) FILTER(WHERE m.enabled AND NOT m.drained) AS eligible,count(*) FILTER(WHERE m.enabled AND NOT m.drained AND a.status='online') AS healthy
+ FROM node_group_members m LEFT JOIN nodes n ON n.id=m.node_id LEFT JOIN agents a ON a.node_id=m.node_id GROUP BY m.group_id
+ ) m ON m.group_id=g.id
+ LEFT JOIN (SELECT data_json->>'node_group_id' AS gid,count(DISTINCT bundle_id) AS count FROM flow_blocks WHERE data_json ? 'node_group_id' GROUP BY 1) usage ON usage.gid=g.id `
+
 func (a *APIPlane) loadNodeGroupDoc(ctx context.Context, gid string) (map[string]any, string, error) {
-	var name, desc, typ, polRaw, graphRaw, projID string
+	return scanPool(a.db.QueryRowContext(ctx, poolSelect+"WHERE g.id=$1", gid))
+}
+func scanPool(row taskScanner) (map[string]any, string, error) {
+	var gid, name, desc, typ, polRaw, graphRaw, projID string
 	var created, updated time.Time
-	err := a.db.QueryRowContext(ctx, `
-		SELECT name, coalesce(description,''), coalesce(type,'logical'),
-		       coalesce(policy_json::text,'{}'), coalesce(graph_json::text,'{}'),
-		       coalesce(project_id,''), created_at, updated_at
-		FROM node_groups WHERE id = $1`, gid,
-	).Scan(&name, &desc, &typ, &polRaw, &graphRaw, &projID, &created, &updated)
+	var membersRaw []byte
+	var eligibleCount, healthyCount, usageCount int
+	err := row.Scan(&gid, &name, &desc, &typ, &polRaw, &graphRaw, &projID, &created, &updated, &membersRaw, &eligibleCount, &healthyCount, &usageCount)
 	if err != nil {
 		return nil, "", err
 	}
 	policy := map[string]any{}
-	_ = json.Unmarshal([]byte(polRaw), &policy)
+	if err := json.Unmarshal([]byte(polRaw), &policy); err != nil {
+		return nil, "", err
+	}
 	graph := map[string]any{"blocks": []any{}, "edges": []any{}, "layout": map[string]any{}}
-	if graphRaw != "" && graphRaw != "{}" {
-		_ = json.Unmarshal([]byte(graphRaw), &graph)
-	}
-
-	members := make([]map[string]any, 0)
-	healthyCount := 0
-	eligibleCount := 0
-	mRows, err := a.db.QueryContext(ctx, `
-		SELECT m.node_id, m.enabled, m.drained, m.priority, m.weight,
-		       coalesce(n.name,''), coalesce(n.ip,''), coalesce(n.domain,''),
-		       coalesce(a.status,'offline')
-		FROM node_group_members m
-		LEFT JOIN nodes n ON n.id = m.node_id
-		LEFT JOIN agents a ON a.node_id = m.node_id
-		WHERE m.group_id = $1
-		ORDER BY m.priority ASC, n.name ASC`, gid)
-	if err == nil {
-		for mRows.Next() {
-			var nid, nname, nip, ndom, agSt string
-			var enabled, drained bool
-			var prio, weight int
-			if mRows.Scan(&nid, &enabled, &drained, &prio, &weight, &nname, &nip, &ndom, &agSt) == nil {
-				if enabled && !drained {
-					eligibleCount++
-					if agSt == "online" {
-						healthyCount++
-					}
-				}
-				members = append(members, map[string]any{
-					"node_id":      nid,
-					"enabled":      enabled,
-					"drained":      drained,
-					"priority":     prio,
-					"weight":       weight,
-					"node_name":    nname,
-					"ip":           nip,
-					"domain":       ndom,
-					"agent_status": agSt,
-				})
-			}
+	if graphRaw != "{}" {
+		if err := json.Unmarshal([]byte(graphRaw), &graph); err != nil {
+			return nil, "", err
 		}
-		_ = mRows.Close()
 	}
-
-	var usageCount int
-	_ = a.db.QueryRowContext(ctx, `
-		SELECT count(DISTINCT bundle_id) FROM flow_blocks WHERE data_json->>'node_group_id' = $1`, gid).Scan(&usageCount)
-
+	var members []map[string]any
+	if err := json.Unmarshal(membersRaw, &members); err != nil {
+		return nil, "", err
+	}
 	revSum := sha256.Sum256([]byte(gid + "|" + updated.UTC().Format(time.RFC3339Nano) + "|" + graphRaw + "|" + polRaw))
 	revision := hex.EncodeToString(revSum[:16])
 
@@ -1322,25 +1305,24 @@ func (a *APIPlane) handleListNodeGroups(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT id FROM node_groups WHERE ($1 = '' OR project_id = $1 OR project_id IS NULL) ORDER BY name ASC`, pid)
+	rows, err := a.db.QueryContext(r.Context(), poolSelect+"WHERE ($1='' OR g.project_id=$1 OR g.project_id IS NULL) ORDER BY g.name,g.id", pid)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pools unavailable"})
+		storageFailure(w)
 		return
 	}
 	defer rows.Close()
-	ids := make([]string, 0)
+	list := make([]map[string]any, 0)
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		doc, _, err := scanPool(rows)
+		if err != nil {
+			storageFailure(w)
+			return
 		}
+		list = append(list, doc)
 	}
-	list := make([]map[string]any, 0, len(ids))
-	for _, gid := range ids {
-		if doc, _, err := a.loadNodeGroupDoc(r.Context(), gid); err == nil {
-			list = append(list, doc)
-		}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"groups": list, "node_groups": list, "items": list, "count": len(list)})
@@ -1424,7 +1406,14 @@ func (a *APIPlane) handleCreateNodeGroup(w http.ResponseWriter, r *http.Request)
 	polBytes, _ := json.Marshal(pol)
 	graphBytes, _ := json.Marshal(graph)
 
-	if _, err := a.db.ExecContext(r.Context(), `
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
 		INSERT INTO node_groups (id, name, description, type, policy_json, graph_json, project_id, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, now(), now())`,
 		gid, strings.TrimSpace(req.Name), req.Description, typ, string(polBytes), string(graphBytes), pid,
@@ -1432,8 +1421,19 @@ func (a *APIPlane) handleCreateNodeGroup(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "failed to create pool"})
 		return
 	}
-	a.syncPoolMembersFromGraph(r.Context(), gid, graph)
-	doc, _, _ := a.loadNodeGroupDoc(r.Context(), gid)
+	if err := syncPoolMembersFromGraph(r.Context(), tx, gid, graph); err != nil {
+		storageFailure(w)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		storageFailure(w)
+		return
+	}
+	doc, _, err := a.loadNodeGroupDoc(r.Context(), gid)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusCreated, doc)
 }
@@ -1472,7 +1472,14 @@ func (a *APIPlane) handleUpdateNodeGroup(w http.ResponseWriter, r *http.Request,
 		graphRaw = string(b)
 		graphMap = g
 	}
-	_, err = a.db.ExecContext(r.Context(), `
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(r.Context(), `
 		UPDATE node_groups
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		    description = CASE WHEN $3 THEN $4 ELSE description END,
@@ -1487,7 +1494,14 @@ func (a *APIPlane) handleUpdateNodeGroup(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if graphMap != nil {
-		a.syncPoolMembersFromGraph(r.Context(), gid, graphMap)
+		if err := syncPoolMembersFromGraph(r.Context(), tx, gid, graphMap); err != nil {
+			storageFailure(w)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		storageFailure(w)
+		return
 	}
 	a.handleGetNodeGroup(w, r, gid)
 }
@@ -1520,11 +1534,25 @@ func (a *APIPlane) handleUpdateNodeGroupGraph(w http.ResponseWriter, r *http.Req
 		graphMap = nested
 	}
 	b, _ := json.Marshal(graphMap)
-	if _, err := a.db.ExecContext(r.Context(), `UPDATE node_groups SET graph_json = $2::jsonb, updated_at = now() WHERE id = $1`, gid, string(b)); err != nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `UPDATE node_groups SET graph_json = $2::jsonb, updated_at = now() WHERE id = $1`, gid, string(b)); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save pool graph"})
 		return
 	}
-	a.syncPoolMembersFromGraph(r.Context(), gid, graphMap)
+	if err := syncPoolMembersFromGraph(r.Context(), tx, gid, graphMap); err != nil {
+		storageFailure(w)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		storageFailure(w)
+		return
+	}
 	a.handleGetNodeGroup(w, r, gid)
 }
 
@@ -1554,7 +1582,7 @@ func (a *APIPlane) handleDeleteNodeGroup(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": gid})
 }
 
-func (a *APIPlane) syncPoolMembersFromGraph(ctx context.Context, gid string, graph map[string]any) {
+func syncPoolMembersFromGraph(ctx context.Context, tx *sql.Tx, gid string, graph map[string]any) error {
 	blocks, _ := graph["blocks"].([]any)
 	wanted := map[string]bool{}
 	for _, raw := range blocks {
@@ -1574,27 +1602,18 @@ func (a *APIPlane) syncPoolMembersFromGraph(ctx context.Context, gid string, gra
 			}
 		}
 	}
-	for nid := range wanted {
-		_, _ = a.db.ExecContext(ctx, `
-			INSERT INTO node_group_members (node_id, group_id, enabled, drained, priority, weight, created_at)
-			VALUES ($1, $2, true, false, 0, 100, now())
-			ON CONFLICT (node_id, group_id) DO NOTHING`, nid, gid)
+	ids := make([]string, 0, len(wanted))
+	for id := range wanted {
+		ids = append(ids, id)
 	}
-	// Remove stale members no longer referenced in graph blocks.
-	rows, err := a.db.QueryContext(ctx, `SELECT node_id FROM node_group_members WHERE group_id = $1`, gid)
-	if err == nil {
-		var toRemove []string
-		for rows.Next() {
-			var nid string
-			if rows.Scan(&nid) == nil && !wanted[nid] {
-				toRemove = append(toRemove, nid)
-			}
-		}
-		_ = rows.Close()
-		for _, nid := range toRemove {
-			_, _ = a.db.ExecContext(ctx, `DELETE FROM node_group_members WHERE group_id = $1 AND node_id = $2`, gid, nid)
-		}
+	// Serialize membership writes with the parent group update. Preserve overrides on retained nodes.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO node_group_members(node_id,group_id,enabled,drained,priority,weight,created_at)
+ SELECT nid,$1,true,false,0,100,now() FROM unnest($2::text[]) nid ORDER BY nid
+ ON CONFLICT(node_id,group_id) DO NOTHING`, gid, ids); err != nil {
+		return err
 	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM node_group_members WHERE group_id=$1 AND NOT(node_id=ANY($2::text[]))`, gid, ids)
+	return err
 }
 
 func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {

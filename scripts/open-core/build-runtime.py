@@ -35,6 +35,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path, help="new directory for Linux binaries")
 parser.add_argument("--arch", choices=("amd64", "arm64", "both"), default="both")
 parser.add_argument("--xray-source", type=Path, help="local copy of the pinned Xray source archive for an offline build")
+parser.add_argument("--xray-go", help="path to the exact Go binary specified in the Xray archive")
 parser.add_argument("--inputs", type=Path, help="directory made by mirror-inputs.py for a registry-independent build")
 args = parser.parse_args()
 if args.inputs and not args.xray_source:
@@ -67,7 +68,15 @@ with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.Tempor
     info = json.loads((xray / "build-info.json").read_text())
     xenv = dict(env, GOENV="off", GOFLAGS="", GOTOOLCHAIN="local", GOSUMDB="off", GOPROXY=(xray / "proxy").as_uri(),
                 GOPRIVATE="", GONOPROXY="", GOMODCACHE=str(Path(stage, "xray-modules")))
-    if subprocess.check_output([go, "env", "GOVERSION"], cwd=xray, env=xenv, text=True).strip() != "go" + info["go"]:
+    xgo = str(Path(args.xray_go).resolve(strict=True)) if args.xray_go else go
+    if not args.xray_go:
+        # Go selects the pinned toolchain from its local cache or downloads it online.
+        select_env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="go" + info["go"])
+        if args.inputs:
+            select_env["GOPROXY"] = "off"
+        xroot = subprocess.check_output([go, "env", "GOROOT"], cwd=xray, env=select_env, text=True).strip()
+        xgo = str(Path(xroot, "bin/go"))
+    if subprocess.check_output([xgo, "env", "GOVERSION"], cwd=xray, env=xenv, text=True).strip() != "go" + info["go"]:
         raise SystemExit("Xray requires Go " + info["go"])
     shutil.copytree(xray / "licenses", build / "licenses" / "xray")
     metadata = {"commit": revision, "version": label, "xray": {"module": info["xray_module"], "source": XRAY_URL,
@@ -75,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="axottle-src-") as work, tempfile.Tempor
     for arch in (("amd64", "arm64") if args.arch == "both" else (args.arch,)):
         target = build / ("linux-" + arch)
         target.mkdir()
-        subprocess.run([go, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", str(target / "xray"),
+        subprocess.run([xgo, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", str(target / "xray"),
                         "github.com/xtls/xray-core/main"], cwd=xray, env=dict(xenv, GOOS="linux", GOARCH=arch), check=True)
         for cmd in ("axottle-core", "axottle-engine", "axottle-agent"):
             pkg = "github.com/looksmm/axottle/internal/version."

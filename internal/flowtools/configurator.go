@@ -62,8 +62,8 @@ func normalizeConfiguratorMode(raw string) string {
 }
 
 var (
-	configuratorTableMu    sync.Mutex
-	configuratorTableReady bool
+	configuratorTableMu sync.Mutex
+	configuratorTableDB *sql.DB
 )
 
 func ensureConfiguratorTable(ctx context.Context, db *sql.DB) error {
@@ -72,7 +72,7 @@ func ensureConfiguratorTable(ctx context.Context, db *sql.DB) error {
 	}
 	configuratorTableMu.Lock()
 	defer configuratorTableMu.Unlock()
-	if configuratorTableReady {
+	if configuratorTableDB == db {
 		return nil
 	}
 	_, err := db.ExecContext(ctx, `
@@ -82,28 +82,28 @@ func ensureConfiguratorTable(ctx context.Context, db *sql.DB) error {
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`)
 	if err == nil {
-		configuratorTableReady = true
+		configuratorTableDB = db
 	}
 	return err
 }
 
-func loadFlowConfiguratorMode(ctx context.Context, db *sql.DB, flowID string) (string, time.Time) {
+func loadFlowConfiguratorMode(ctx context.Context, db *sql.DB, flowID string) (string, time.Time, error) {
 	if db == nil || flowID == "" {
-		return ConfiguratorModeInjectHosts, time.Time{}
+		return "", time.Time{}, errors.New("configurator unavailable")
 	}
 	if err := ensureConfiguratorTable(ctx, db); err != nil {
-		return ConfiguratorModeInjectHosts, time.Time{}
+		return "", time.Time{}, err
 	}
 	var mode string
 	var updated time.Time
 	err := db.QueryRowContext(ctx, `SELECT mode, updated_at FROM axottle_flow_configurator WHERE bundle_id=$1`, flowID).Scan(&mode, &updated)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return ConfiguratorModeInjectHosts, time.Time{}
-		}
-		return ConfiguratorModeInjectHosts, time.Time{}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConfiguratorModeInjectHosts, time.Time{}, nil
 	}
-	return normalizeConfiguratorMode(mode), updated
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return normalizeConfiguratorMode(mode), updated, nil
 }
 
 func saveFlowConfiguratorMode(ctx context.Context, db *sql.DB, flowID, mode string) (string, time.Time, error) {
@@ -168,7 +168,11 @@ func FlowConfigurator(w http.ResponseWriter, r *http.Request, read Reader, db *s
 	w.Header().Set("Cache-Control", "private, no-store")
 
 	if r.Method == http.MethodGet {
-		mode, updated := loadFlowConfiguratorMode(r.Context(), db, flow)
+		mode, updated, err := loadFlowConfiguratorMode(r.Context(), db, flow)
+		if err != nil {
+			response(w, 503, map[string]string{"error": "configurator unavailable"})
+			return
+		}
 		resp := map[string]any{
 			"flow_id": flow,
 			"mode":    mode,

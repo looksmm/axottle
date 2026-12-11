@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/looksmm/axottle/internal/auth"
 	"io"
 	"log"
 	"net"
@@ -66,7 +67,7 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 		next.ServeHTTP(w, r)
 		return
 	}
-	if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
+	if !actor.IsSuper && !actor.IsAdmin && !(&auth.Admin{Permissions: actor.Permissions}).Can(auth.PermUnitsApply) {
 		next.ServeHTTP(w, r)
 		return
 	}
@@ -466,7 +467,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			}
 		}
 	}
-	draftGraphRaw, draftPorts, err := loadDraftGraph(ctx, s.Database, bundle.DraftVersionID)
+	draftGraphRaw, err := loadDraftGraph(ctx, s.Database, bundle.DraftVersionID)
 	if err != nil {
 		return true, fmt.Errorf("load draft graph: %w", err)
 	}
@@ -499,9 +500,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	}
 
 	// Load all currently active transit inbounds in this project so we preserve existing keys/UUIDs.
-	activeTransit, _ := loadAllActiveTransitInbounds(ctx, s.Database, project)
-	if activeTransit == nil {
-		activeTransit = map[string][]activeTransitInbound{}
+	activeTransit, err := loadAllActiveTransitInbounds(ctx, s.Database, project)
+	if err != nil {
+		return true, fmt.Errorf("load active transit inbounds: %w", err)
 	}
 	_ = resolveTransitClientUUIDs(ctx, rw, activeTransit)
 	transitClientUUID := pickStableTransitClientUUID(activeTransit)
@@ -512,7 +513,10 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	// Load selected configurator mode for this Flow (default: inject_hosts)
 	// and inspect the entry block's client-facing transport (e.g. xhttp, grpc, raw)
 	// so direct EU exits in inject_hosts mode use the exact protocol chosen by the user.
-	configMode, _ := loadFlowConfiguratorMode(ctx, s.Database, flow)
+	configMode, _, err := loadFlowConfiguratorMode(ctx, s.Database, flow)
+	if err != nil {
+		return true, fmt.Errorf("read flow configurator: %w", err)
+	}
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
 	clientTransport := extractEntryClientTransport(entryProfile)
 
@@ -522,7 +526,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	}
 	bundle.DraftVersionID = frozenDraft
 	draftGraphRaw = frozenGraph
-	draftPorts = draftGraphPorts(frozenGraph)
+	draftPorts := draftGraphPorts(frozenGraph)
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
 	//    connect directly), preserved live credentials, matching client-transport chained inbounds
@@ -1632,25 +1636,6 @@ func isSafetyBlockRule(r map[string]any) bool {
 	return false
 }
 
-func pickFreeLoopback(used map[string]bool, preferIPv6 bool) string {
-	var candidates []string
-	if preferIPv6 {
-		candidates = append(candidates, "::1")
-	}
-	for i := 1; i < 250; i++ {
-		candidates = append(candidates, fmt.Sprintf("127.0.0.%d", i))
-	}
-	if !preferIPv6 {
-		candidates = append(candidates, "::1")
-	}
-	for _, c := range candidates {
-		if !used[c] {
-			return c
-		}
-	}
-	return "127.0.1.1"
-}
-
 func realityTargetOf(in map[string]any) string {
 	ss, _ := in["streamSettings"].(map[string]any)
 	rs, _ := ss["realitySettings"].(map[string]any)
@@ -1674,20 +1659,6 @@ func setRealityTarget(in map[string]any, target string) {
 	}
 	rs["target"] = target
 	delete(rs, "dest")
-}
-
-func setV6Only(in map[string]any, v6only bool) {
-	ss, _ := in["streamSettings"].(map[string]any)
-	if ss == nil {
-		ss = map[string]any{}
-		in["streamSettings"] = ss
-	}
-	so, _ := ss["sockopt"].(map[string]any)
-	if so == nil {
-		so = map[string]any{}
-		ss["sockopt"] = so
-	}
-	so["V6Only"] = v6only
 }
 
 func fixSelfLoopTarget(in map[string]any, domain string) {
@@ -1801,15 +1772,6 @@ func filterRulesForInbound(rules []any, inboundTag string) []any {
 	return out
 }
 
-func ruleTargetsAnyInbound(rule map[string]any, tagSet map[string]bool) bool {
-	for _, t := range sliceStrings(rule["inboundTag"]) {
-		if tagSet[t] {
-			return true
-		}
-	}
-	return false
-}
-
 func extractXHTTPPath(in map[string]any) string {
 	ss, _ := in["streamSettings"].(map[string]any)
 	xs, _ := ss["xhttpSettings"].(map[string]any)
@@ -1900,79 +1862,6 @@ func loadCompiledPlan(ctx context.Context, db *sql.DB, project, flow, planID, re
 	return doc, nil
 }
 
-func loadActiveTransitInbounds(ctx context.Context, db *sql.DB, project, excludeFlow string) (map[string][]activeTransitInbound, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT c.bundle_id, c.node_id, c.body_fragment_json::text
-		FROM node_config_contributions c
-		JOIN connection_bundles b ON b.id = c.bundle_id
-		WHERE c.status='active' AND c.profile_role='transit' AND b.project_id=$1 AND c.bundle_id <> $2`,
-		project, excludeFlow,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string][]activeTransitInbound)
-	for rows.Next() {
-		var bundleID, nodeID, raw string
-		if rows.Scan(&bundleID, &nodeID, &raw) != nil {
-			continue
-		}
-		var frag struct {
-			Inbounds []struct {
-				Tag, Listen string
-				Port        int
-				Settings    struct {
-					Clients []struct {
-						ID   string `json:"id"`
-						Flow string `json:"flow"`
-					} `json:"clients"`
-				} `json:"settings"`
-				Stream struct {
-					Reality struct {
-						PrivateKey string   `json:"privateKey"`
-						ShortIDs   []string `json:"shortIds"`
-						Names      []string `json:"serverNames"`
-					} `json:"realitySettings"`
-				} `json:"streamSettings"`
-			} `json:"inbounds"`
-		}
-		if json.Unmarshal([]byte(raw), &frag) != nil {
-			continue
-		}
-		for _, in := range frag.Inbounds {
-			item := activeTransitInbound{
-				BundleID:   bundleID,
-				NodeID:     nodeID,
-				Tag:        in.Tag,
-				Listen:     in.Listen,
-				Port:       in.Port,
-				PrivateKey: in.Stream.Reality.PrivateKey,
-			}
-			if len(in.Stream.Reality.Names) > 0 {
-				item.ServerName = in.Stream.Reality.Names[0]
-			}
-			if len(in.Stream.Reality.ShortIDs) > 0 {
-				item.ShortID = in.Stream.Reality.ShortIDs[0]
-			}
-			if len(in.Settings.Clients) > 0 {
-				item.ClientUUID = in.Settings.Clients[0].ID
-				item.ClientFlow = in.Settings.Clients[0].Flow
-			}
-			if item.ClientFlow == "" {
-				item.ClientFlow = "xtls-rprx-vision"
-			}
-			if item.PrivateKey != "" {
-				if pub, err := deriveX25519PublicKey(item.PrivateKey); err == nil {
-					item.PublicKey = pub
-				}
-			}
-			out[nodeID] = append(out[nodeID], item)
-		}
-	}
-	return out, nil
-}
-
 func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active map[string][]activeTransitInbound) error {
 	cache := map[string]string{}
 	for nid, list := range active {
@@ -2013,13 +1902,10 @@ func loadBundleMeta(ctx context.Context, db *sql.DB, project, flow string) (bund
 	return b, err
 }
 
-func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (string, map[string]int, error) {
+func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (string, error) {
 	var raw string
 	err := db.QueryRowContext(ctx, `SELECT graph_snapshot_json::text FROM connection_bundle_versions WHERE id=$1`, draftVersionID).Scan(&raw)
-	if err != nil {
-		return "", nil, err
-	}
-	return raw, draftGraphPorts(raw), nil
+	return raw, err
 }
 
 func draftGraphPorts(raw string) map[string]int {
@@ -2074,17 +1960,6 @@ func (s *LocalReality) loadRemnawaveConnection(ctx context.Context, db *sql.DB, 
 		token, err = s.Secrets.RemnawaveToken(ctx, connID, token)
 	}
 	return strings.TrimSpace(connID), apiURL, strings.TrimSpace(token), err
-}
-
-func hasOtherActiveFlowOnNode(ctx context.Context, db *sql.DB, project, nodeID, excludeFlow string) bool {
-	var exists bool
-	_ = db.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM node_config_contributions c
-			JOIN connection_bundles b ON b.id = c.bundle_id
-			WHERE c.node_id=$1 AND c.status='active' AND b.project_id=$2 AND c.bundle_id <> $3
-		)`, nodeID, project, excludeFlow).Scan(&exists)
-	return exists
 }
 
 func loadPreviousFlowEntryKeys(ctx context.Context, db *sql.DB, flow string) map[string]*[2]string {
@@ -3031,8 +2906,8 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	seen := map[string]bool{}
 	for rows.Next() {
 		var bundleID, nodeID, raw string
-		if rows.Scan(&bundleID, &nodeID, &raw) != nil {
-			continue
+		if err := rows.Scan(&bundleID, &nodeID, &raw); err != nil {
+			return nil, err
 		}
 		var frag struct {
 			Inbounds []struct {
@@ -3053,8 +2928,8 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 				} `json:"streamSettings"`
 			} `json:"inbounds"`
 		}
-		if json.Unmarshal([]byte(raw), &frag) != nil {
-			continue
+		if err := json.Unmarshal([]byte(raw), &frag); err != nil {
+			return nil, err
 		}
 		for _, in := range frag.Inbounds {
 			sid := ""
@@ -3093,7 +2968,7 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 			out[nodeID] = append(out[nodeID], item)
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string, extraSquadUUIDs []string, directClientAccess bool, clientTransport clientTransportSpec) (map[string][]activeTransitInbound, []pushedExitRow, error) {

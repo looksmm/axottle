@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/looksmm/axottle/internal/httpencoding"
 	"io"
 	"io/fs"
 	"mime"
@@ -188,21 +189,7 @@ func isCompressible(p string) bool {
 }
 
 func acceptsGzip(r *http.Request) bool {
-	if r == nil || r.Header.Get("Range") != "" {
-		return false
-	}
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
-			continue
-		}
-		if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") &&
-			!strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0.") {
-			return false
-		}
-		return true
-	}
-	return false
+	return httpencoding.AcceptsGzip(r)
 }
 
 func compressBytes(data []byte) []byte {

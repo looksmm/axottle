@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Reconcile local, root-owned Axottle SelfSteal publications referenced by Nginx."""
 import errno
-import json
 import os
 import re
 import stat

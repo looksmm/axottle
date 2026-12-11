@@ -68,16 +68,24 @@ def public_notices(root, ui, output, env):
 
 def source_digest(ui):
     digest = hashlib.sha256()
-    for file in sorted(ui.rglob('*')):
-        relative = file.relative_to(ui)
-        if any(part in ['node_modules', '.next', 'out', 'generated', '_assets'] for part in relative.parts):
-            continue
-        if file.name in ['next-env.d.ts', 'tsconfig.tsbuildinfo']:
-            continue
-        if file.is_symlink():
-            raise ValueError('UI source symlinks are not allowed.')
-        if file.is_file():
-            digest.update(str(relative).encode() + b'\0' + file.read_bytes())
+    ignored = {'node_modules', '.next', 'out', 'generated', '_assets'}
+    sources = []
+    for directory, directories, filenames in os.walk(ui):
+        directories[:] = [name for name in directories if name not in ignored]
+        root = Path(directory)
+        for name in directories:
+            if (root / name).is_symlink():
+                raise ValueError('UI source symlinks are not allowed.')
+        for name in filenames:
+            if name in ignored or name in {'next-env.d.ts', 'tsconfig.tsbuildinfo'}:
+                continue
+            file = root / name
+            if file.is_symlink():
+                raise ValueError('UI source symlinks are not allowed.')
+            if file.is_file():
+                sources.append(file)
+    for file in sorted(sources):
+        digest.update(str(file.relative_to(ui)).encode() + b'\0' + file.read_bytes())
     return digest.hexdigest()
 
 

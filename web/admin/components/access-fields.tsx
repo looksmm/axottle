@@ -1,6 +1,5 @@
 "use client";
 import { Checkbox } from "@/components/new/controls";
-import { FormField } from "@/components/new/input";
 import { useText } from "@/lib/state";
 import type { PermissionGroup, Project } from "@/lib/api";
 export function PermissionPicker({

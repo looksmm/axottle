@@ -73,13 +73,13 @@ type APIPlane struct {
 	db      *sql.DB
 	agents  *AgentPlane
 
-	regionMu        sync.Mutex
-	pendingRegions  map[string]*RegionCheckJob
-	regionLastPoll  map[string]time.Time
-	regionTableOnce sync.Once
-	regionTableErr  error
-	cfgTableOnce    sync.Once
-	cfgTableErr     error
+	regionMu         sync.Mutex
+	pendingRegions   map[string]*RegionCheckJob
+	regionLastPoll   map[string]time.Time
+	regionTableMu    sync.Mutex
+	regionTableReady bool
+	cfgTableMu       sync.Mutex
+	cfgTableReady    bool
 }
 
 // NewAPIPlane creates a native Postgres-backed panel API handler.
@@ -390,7 +390,10 @@ func (a *APIPlane) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if token != "" {
 		sum := sha256.Sum256([]byte(token))
 		tokHash := hex.EncodeToString(sum[:])
-		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE token_hash = $1`, tokHash)
+		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE token_hash = $1`, tokHash); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "logout failed"})
+			return
+		}
 	}
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	for _, name := range []string{sessionCookieName, authFlagCookieName} {
@@ -950,4 +953,25 @@ func scanTaskRow(s taskScanner, nodeID string) (map[string]any, error) {
 		item["finished_at"] = finishedAt.Time
 	}
 	return item, nil
+}
+
+func storageFailure(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database operation failed"})
+}
+
+func changedRow(w http.ResponseWriter, result sql.Result, err error) bool {
+	if err != nil {
+		storageFailure(w)
+		return false
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		storageFailure(w)
+		return false
+	}
+	if count == 0 {
+		writeJSON(w, 404, map[string]string{"error": "resource not found"})
+		return false
+	}
+	return true
 }

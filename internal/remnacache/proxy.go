@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/looksmm/axottle/internal/httpencoding"
 	"io"
 	"log"
 	"net"
@@ -56,6 +57,7 @@ type Proxy struct {
 	reverse       *httputil.ReverseProxy
 
 	mu         sync.RWMutex
+	loading    map[[32]byte]chan struct{}
 	entries    map[[32]byte]*cacheEntry
 	totalBytes int
 }
@@ -113,6 +115,7 @@ func New(cfg Config) (*Proxy, error) {
 			},
 		},
 		reverse: rp,
+		loading: make(map[[32]byte]chan struct{}),
 		entries: make(map[[32]byte]*cacheEntry),
 	}, nil
 }
@@ -194,31 +197,48 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := cacheKey(r)
-	now := time.Now()
-	applyActive := p.isApplyActive != nil && p.isApplyActive()
+	for {
+		now := time.Now()
+		applyActive := p.isApplyActive != nil && p.isApplyActive()
 
-	p.mu.RLock()
-	entry := p.entries[key]
-	p.mu.RUnlock()
+		p.mu.Lock()
+		entry := p.entries[key]
 
-	if entry != nil {
-		age := now.Sub(entry.storedAt)
-		if age < p.freshTTL || (applyActive && age < p.applyStaleTTL) {
-			writeCached(w, r, entry, "hit")
-			return
+		if entry != nil {
+			age := now.Sub(entry.storedAt)
+			if age < p.freshTTL || (applyActive && age < p.applyStaleTTL) {
+				p.mu.Unlock()
+				writeCached(w, r, entry, "hit")
+				return
+			}
 		}
-	}
 
-	target := *p.upstream
-	target.Path = r.URL.Path
-	target.RawPath = r.URL.RawPath
-	target.RawQuery = r.URL.RawQuery
-
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
-	if err != nil {
-		http.Error(w, "bad upstream request", http.StatusBadGateway)
+		if done := p.loading[key]; done != nil {
+			p.mu.Unlock()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-done:
+				continue
+			}
+		}
+		done := make(chan struct{})
+		p.loading[key] = done
+		p.mu.Unlock()
+		defer func() { p.mu.Lock(); delete(p.loading, key); close(done); p.mu.Unlock() }()
+		p.fetchPage(w, r, key, entry)
 		return
 	}
+}
+
+func (p *Proxy) fetchPage(w http.ResponseWriter, r *http.Request, key [32]byte, entry *cacheEntry) {
+	// A disconnected first reader must not cancel the fill for other waiters.
+	upReq := r.Clone(context.WithoutCancel(r.Context()))
+	upReq.Header = make(http.Header)
+	upReq.RequestURI = ""
+	pr := httputil.ProxyRequest{In: r, Out: upReq}
+	pr.SetURL(p.upstream)
+	upReq.Host = p.upstream.Host
 	for _, hdr := range []string{"Authorization", "Cookie", "Accept", "User-Agent", "X-Forwarded-Proto", "X-Forwarded-For"} {
 		if vals := r.Header.Values(hdr); len(vals) > 0 {
 			upReq.Header[hdr] = append([]string(nil), vals...)
@@ -229,7 +249,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.client.Do(upReq)
 	if err != nil {
-		if entry != nil {
+		if entry != nil && time.Since(entry.storedAt) < p.applyStaleTTL {
 			writeCached(w, r, entry, "stale-error")
 			return
 		}
@@ -247,7 +267,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSingleEntryBytes+1))
 	if err != nil {
-		if entry != nil {
+		if entry != nil && time.Since(entry.storedAt) < p.applyStaleTTL {
 			writeCached(w, r, entry, "stale-read-error")
 			return
 		}
@@ -275,16 +295,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status:      resp.StatusCode,
 			contentType: resp.Header.Get("Content-Type"),
 			gzipped:     append([]byte(nil), buf.Bytes()...),
-			storedAt:    now,
+			storedAt:    time.Now(),
 		}
 		p.store(key, newEntry)
 	}
 
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("X-Axottle-Remna-Cache", "miss")
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && err == nil {
+	if httpencoding.AcceptsGzip(r) && err == nil {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(buf.Bytes())
 		return
@@ -334,10 +354,10 @@ func writeCached(w http.ResponseWriter, r *http.Request, entry *cacheEntry, stat
 	if entry.contentType != "" {
 		w.Header().Set("Content-Type", entry.contentType)
 	}
+	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("X-Axottle-Remna-Cache", state)
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if httpencoding.AcceptsGzip(r) {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
 		w.WriteHeader(entry.status)
 		_, _ = w.Write(entry.gzipped)
 		return

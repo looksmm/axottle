@@ -3,7 +3,7 @@ package flowtools
 import (
 	"net/http"
 
-	"slices"
+	"github.com/looksmm/axottle/internal/auth"
 )
 
 type session struct {
@@ -21,7 +21,8 @@ func authorize(r *http.Request, read Reader, permission string) int {
 	if status := read(r, "/api/v1/auth/me", &u); status != 200 {
 		return status
 	}
-	if u.Admin || (permission != "" && (slices.Contains(u.Permissions, permission) || slices.Contains(u.Permissions, "*"))) {
+	admin := auth.Admin{Permissions: u.Permissions, IsBootstrapSuperuser: u.Admin}
+	if u.Admin || permission != "" && admin.Can(auth.Permission(permission)) {
 		return 200
 	}
 	return 403

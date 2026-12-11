@@ -24,10 +24,3 @@ export function useMediaQuery(query: string): boolean {
 export function useIsMobile(): boolean {
   return useMediaQuery("(max-width: 639px)");
 }
-
-/** Тач-ввод без точного указателя. Отличается от useIsMobile: планшет
- *  широкий, но пальцем по нему попадают так же неточно, как по телефону,
- *  а ноутбук с тачскрином сюда не попадает — у него есть и мышь. */
-export function useIsTouch(): boolean {
-  return useMediaQuery("(pointer: coarse)");
-}

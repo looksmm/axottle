@@ -35,15 +35,17 @@ function ProjectNodes({ project }: { project: string }) {
     pending.current = controller;
     try {
       const result = await request<{ nodes: Node[] }>(path, { signal: controller.signal, project });
-      if (!controller.signal.aborted) setNodes(result.nodes);
+      if (!controller.signal.aborted) { setNodes(result.nodes); setError(""); }
     } catch (e) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (pending.current === controller) pending.current = null;
     }
   }, [path, project]);
   const checking = nodes?.some(n => (n.xray_check && n.xray_check.state !== "done") || ["queued","running"].includes(n.update?.state || "")) ?? false;
   useEffect(() => {
     void refresh();
-    const id = setInterval(() => { if (!document.hidden) void refresh(); }, checking ? 3000 : 30000);
+    const id = setInterval(() => { if (!document.hidden && !pending.current) void refresh(); }, checking ? 3000 : 30000);
     return () => { clearInterval(id); pending.current?.abort(); };
   }, [refresh, checking]);
   async function create(e: React.FormEvent) {

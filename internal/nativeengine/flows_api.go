@@ -72,22 +72,32 @@ func (a *APIPlane) handleFlows(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+const flowSelect = `SELECT cb.id,cb.name, coalesce(cb.display_name,''), coalesce(cb.description,''), coalesce(cb.server_description,''),
+		       coalesce(cb.status,'draft'), coalesce(cb.work_state,'draft_saved'), coalesce(cb.mode,'standalone'),
+		       coalesce(cb.ownership,'managed_by_flow_builder'),
+		       coalesce(cb.active_version_id,''), coalesce(cb.draft_version_id,''),
+		       coalesce(cb.internal_squad_id,''), coalesce(cb.project_id,''),
+		       coalesce(metadata_json::text,'{}'), coalesce(balancer_settings_json::text,'{}'),
+		       cb.created_at,cb.updated_at
+		,coalesce(nodes.count,0),coalesce(applied.count,0),coalesce(h.overall_status,''),h.last_checked_at,coalesce(o.plan_id,''),coalesce(o.revision,'')
+ FROM connection_bundles cb
+ LEFT JOIN (SELECT bundle_id,count(DISTINCT node_id) AS count FROM connection_bundle_nodes GROUP BY bundle_id) nodes ON nodes.bundle_id=cb.id
+ LEFT JOIN (SELECT bundle_id,count(DISTINCT node_id) AS count FROM node_config_contributions WHERE status='active' GROUP BY bundle_id) applied ON applied.bundle_id=cb.id
+ LEFT JOIN health_unit_status h ON h.connection_unit_id=cb.id
+ LEFT JOIN core_flow_apply_operations o ON o.flow_id=cb.id AND o.project_id=cb.project_id AND o.status='reconciliation_required' `
+
 func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]any, string, error) {
+	return scanFlow(a.db.QueryRowContext(ctx, flowSelect+"WHERE cb.id=$1", flowID))
+}
+func scanFlow(row taskScanner) (map[string]any, string, error) {
 	var name, displayName, desc, serverDesc, status, workState, mode, ownership string
 	var activeVer, draftVer, squadID, projID, metaRaw, balRaw string
 	var created, updated time.Time
-	err := a.db.QueryRowContext(ctx, `
-		SELECT name, coalesce(display_name,''), coalesce(description,''), coalesce(server_description,''),
-		       coalesce(status,'draft'), coalesce(work_state,'draft_saved'), coalesce(mode,'standalone'),
-		       coalesce(ownership,'managed_by_flow_builder'),
-		       coalesce(active_version_id,''), coalesce(draft_version_id,''),
-		       coalesce(internal_squad_id,''), coalesce(project_id,''),
-		       coalesce(metadata_json::text,'{}'), coalesce(balancer_settings_json::text,'{}'),
-		       created_at, updated_at
-		FROM connection_bundles WHERE id = $1`, flowID,
-	).Scan(
-		&name, &displayName, &desc, &serverDesc, &status, &workState, &mode, &ownership,
-		&activeVer, &draftVer, &squadID, &projID, &metaRaw, &balRaw, &created, &updated,
+	var flowID, observedStatus, pending, pendingRevision string
+	var nodeCount, appliedNodes int
+	var husChecked sql.NullTime
+	err := row.Scan(&flowID, &name, &displayName, &desc, &serverDesc, &status, &workState, &mode, &ownership,
+		&activeVer, &draftVer, &squadID, &projID, &metaRaw, &balRaw, &created, &updated, &nodeCount, &appliedNodes, &observedStatus, &husChecked, &pending, &pendingRevision,
 	)
 	if err != nil {
 		return nil, "", err
@@ -98,30 +108,19 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 	_ = json.Unmarshal([]byte(balRaw), &bal)
 
 	hasUnapplied := activeVer == "" || (draftVer != "" && activeVer != draftVer && status != "applied")
-	var nodeCount int
-	_ = a.db.QueryRowContext(ctx, `SELECT count(DISTINCT node_id) FROM connection_bundle_nodes WHERE bundle_id = $1`, flowID).Scan(&nodeCount)
-	var appliedNodes int
-	_ = a.db.QueryRowContext(ctx, `SELECT count(DISTINCT node_id) FROM node_config_contributions WHERE bundle_id = $1 AND status = 'active'`, flowID).Scan(&appliedNodes)
-	if nodeCount == 0 && appliedNodes > 0 {
+	if nodeCount == 0 {
 		nodeCount = appliedNodes
 	}
-	observedStatus := "unknown"
-	var husStatus string
-	var husChecked sql.NullTime
-	if err := a.db.QueryRowContext(ctx, `SELECT coalesce(overall_status,''), last_checked_at FROM health_unit_status WHERE connection_unit_id = $1`, flowID).Scan(&husStatus, &husChecked); err == nil && husStatus != "" {
-		observedStatus = husStatus
-	} else if status == "applied" || appliedNodes > 0 {
-		observedStatus = "healthy"
-	}
-	freshness := "fresh"
-	if husChecked.Valid && time.Since(husChecked.Time) > 15*time.Minute {
+	freshness := "unknown"
+	if !husChecked.Valid || observedStatus == "" {
+		observedStatus = "unknown"
+	} else if time.Since(husChecked.Time) > 15*time.Minute {
 		freshness = "stale"
+	} else {
+		freshness = "fresh"
 	}
-
 	transition := "idle"
-	var pending, pendingRevision string
-	err = a.db.QueryRowContext(ctx, `SELECT plan_id,revision FROM core_flow_apply_operations WHERE flow_id=$1 AND project_id=$2 AND status='reconciliation_required'`, flowID, projID).Scan(&pending, &pendingRevision)
-	if err == nil {
+	if pending != "" {
 		transition = "reconciliation_required"
 		observedStatus = "unknown"
 	}
@@ -144,7 +143,7 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 		"node_count":         nodeCount,
 		"nodes_count":        nodeCount,
 		"applied_nodes":      appliedNodes,
-		"routes_healthy":     transition == "idle" && (observedStatus == "healthy" || status == "applied" || appliedNodes > 0),
+		"routes_healthy":     transition == "idle" && (observedStatus == "healthy" || observedStatus == "ok") && freshness == "fresh",
 		"state": map[string]any{
 			"applied": map[string]any{
 				"transition":       transition,
@@ -180,25 +179,24 @@ func (a *APIPlane) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "project access denied"})
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `
-		SELECT id FROM connection_bundles WHERE ($1 = '' OR project_id = $1) ORDER BY created_at DESC`, pid)
+	rows, err := a.db.QueryContext(r.Context(), flowSelect+"WHERE ($1='' OR cb.project_id=$1) ORDER BY cb.created_at DESC,cb.id", pid)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "flows unavailable"})
+		storageFailure(w)
 		return
 	}
 	defer rows.Close()
-	var ids []string
+	list := make([]map[string]any, 0)
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		doc, _, err := scanFlow(rows)
+		if err != nil {
+			storageFailure(w)
+			return
 		}
+		list = append(list, doc)
 	}
-	list := make([]map[string]any, 0, len(ids))
-	for _, id := range ids {
-		if doc, _, err := a.loadFlowDoc(r.Context(), id); err == nil {
-			list = append(list, doc)
-		}
+	if rows.Err() != nil {
+		storageFailure(w)
+		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -328,7 +326,11 @@ func (a *APIPlane) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to commit flow"})
 		return
 	}
-	doc, _, _ := a.loadFlowDoc(ctx, flowID)
+	doc, _, err := a.loadFlowDoc(ctx, flowID)
+	if err != nil {
+		storageFailure(w)
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusCreated, doc)
 }

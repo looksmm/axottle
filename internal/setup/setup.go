@@ -243,15 +243,6 @@ func (s *Service) IsSealed(ctx context.Context) bool {
 	return err != nil || closed
 }
 
-func (s *Service) isStepComplete(ctx context.Context, key string) bool {
-	var completed bool
-	err := s.db.QueryRowContext(ctx, "SELECT completed FROM setup_state WHERE key = $1", key).Scan(&completed)
-	if err != nil {
-		return false
-	}
-	return completed
-}
-
 func (s *Service) markStepComplete(ctx context.Context, key string, data any) {
 	dataJSON, _ := json.Marshal(data)
 	s.db.ExecContext(ctx, `

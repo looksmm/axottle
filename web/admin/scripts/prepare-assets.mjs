@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -42,6 +42,13 @@ for (const file of await walk(publicDir)) {
   assets[source] = `/_assets/${name}`;
   originalBytes += input.length;
   optimizedBytes += output.length;
+}
+
+const current = new Set(Object.values(assets));
+for (const entry of await readdir(outputDir, { withFileTypes: true })) {
+  if (entry.isFile() && /\.[0-9a-f]{16}\.(png|webp)$/.test(entry.name) && !current.has('/_assets/' + entry.name)) {
+    await unlink(path.join(outputDir, entry.name));
+  }
 }
 
 await writeFile(path.join(generatedDir, 'assets.json'), JSON.stringify(assets, null, 2) + '\n');
