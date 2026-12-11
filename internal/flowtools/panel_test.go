@@ -161,8 +161,14 @@ func TestSignedChannelLifecycle(t *testing.T) {
 	if b, e := os.ReadFile(requestPath); e != nil || string(b) != "97" {
 		t.Fatal(e, string(b))
 	}
-	if !strings.Contains(run("GET", "upgrade/status", "", 200), "running") {
-		t.Fatal("missing progress")
+	if statusBody := run("GET", "upgrade/status", "", 200); !strings.Contains(statusBody, "running") || !strings.Contains(statusBody, "flow-97") {
+		t.Fatalf("missing progress/target in upgrade/status: %s", statusBody)
+	}
+	os.Remove(requestPath)
+	// Empty JSON body defaults to the verified latest build.
+	run("POST", "upgrade", `{}`, 202)
+	if b, e := os.ReadFile(requestPath); e != nil || string(b) != "97" {
+		t.Fatal(e, string(b))
 	}
 	os.Remove(requestPath)
 	Build = "97"

@@ -292,6 +292,7 @@ func PanelRoute(w http.ResponseWriter, r *http.Request, read Reader) bool {
 		return true
 	}
 	if r.URL.Path == "/api/v1/panel/upgrade/status" {
+		s, _ = checkedState(r, s, false)
 		response(w, 200, nativeStatus(s))
 		return true
 	}
@@ -308,15 +309,19 @@ func PanelRoute(w http.ResponseWriter, r *http.Request, read Reader) bool {
 		var v struct {
 			Target string `json:"target_version"`
 		}
-		if !readOnlyJSON(r, w, &v) || v.Target != tag(s.Latest) || installedBuild() <= 0 || s.Latest <= installedBuild() || s.Status != "available" {
+		if !readOnlyJSON(r, w, &v) || (v.Target != "" && v.Target != tag(s.Latest)) || installedBuild() <= 0 || s.Latest <= installedBuild() || s.Status != "available" {
 			response(w, 409, map[string]string{"error": "Проверьте доступную версию форка."})
 			return true
+		}
+		target := v.Target
+		if target == "" {
+			target = tag(s.Latest)
 		}
 		if queueUpdate(s.Latest) != nil {
 			w.WriteHeader(503)
 			return true
 		}
-		response(w, 202, map[string]string{"status": "running", "target_version": v.Target})
+		response(w, 202, map[string]string{"status": "running", "target_version": target})
 		return true
 	}
 	response(w, 200, versionInfo(s))
