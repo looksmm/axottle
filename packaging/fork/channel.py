@@ -94,6 +94,10 @@ def healthy(number):
 
 def installed():
     target=os.readlink(STATE/"current")
+    # Existing installations may link to the same build by its absolute path.
+    prefix = str(STATE) + "/"
+    if target.startswith(prefix):
+        target = target[len(prefix):]
     if not re.fullmatch(r"core-[1-9][0-9]{0,5}",target):
         raise ValueError("unexpected installed Core")
     return int(target[5:])
