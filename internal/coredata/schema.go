@@ -67,5 +67,12 @@ func Migrate(ctx context.Context, database *sql.DB) error {
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS core_flow_apply_operations (
+		project_id text NOT NULL, flow_id text NOT NULL, plan_id text NOT NULL, revision text NOT NULL,
+		status text NOT NULL, version_id text, version_number integer, updated_at timestamptz NOT NULL DEFAULT now(),
+		PRIMARY KEY(project_id,flow_id,plan_id)
+	); CREATE UNIQUE INDEX IF NOT EXISTS core_flow_apply_pending ON core_flow_apply_operations(project_id,flow_id) WHERE status='reconciliation_required'`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }

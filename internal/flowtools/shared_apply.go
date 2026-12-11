@@ -376,6 +376,19 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		return false, nil
 	}
 
+	// Per-project profiles can be shared by multiple Flows. Hold the advisory
+	// lock on a dedicated transaction while the durable journal uses autocommit.
+	lock,err:=s.Database.BeginTx(ctx,nil)
+	if err!=nil{return true,err}
+	defer lock.Rollback()
+	var held bool
+	if err:=lock.QueryRowContext(ctx,`SELECT pg_try_advisory_xact_lock(hashtextextended($1, 84))`,project).Scan(&held);err!=nil{return true,err}
+	if !held {response(w,409,map[string]string{"error":"another Flow apply is running"});return true,nil}
+	var previousVersion string
+	var previousNumber int
+	err=lock.QueryRowContext(ctx,`SELECT o.version_id,o.version_number FROM core_flow_apply_operations o JOIN connection_bundles b ON b.id=o.flow_id AND b.project_id=o.project_id AND b.active_version_id=o.version_id WHERE o.project_id=$1 AND o.flow_id=$2 AND o.plan_id=$3 AND o.revision=$4 AND o.status='applied'`,project,flow,planID,plan.Revision).Scan(&previousVersion,&previousNumber)
+	if err==nil{w.Header().Set("X-Axottle-Apply-Receipt","verified"); response(w,200,map[string]any{"status":"applied","apply_version_id":previousVersion,"version_number":previousNumber,"compile_plan_id":planID});return true,nil}
+	if !errors.Is(err,sql.ErrNoRows){return true,err}
 	// Execute Direct Remnawave Configurator: one clean profile per exit/country node
 	// (axottle-exit-<NODE>) and one clean combined profile per entry node (axottle-entry-<NODE>).
 	bundle, err := loadBundleMeta(ctx, s.Database, project, flow)
@@ -432,6 +445,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
 	clientTransport := extractEntryClientTransport(entryProfile)
 
+	if _,err:=s.Database.ExecContext(ctx,`INSERT INTO core_flow_apply_operations(project_id,flow_id,plan_id,revision,status)
+		VALUES($1,$2,$3,$4,'reconciliation_required') ON CONFLICT(project_id,flow_id,plan_id)
+		DO UPDATE SET status='reconciliation_required',updated_at=now()`,project,flow,planID,plan.Revision);err!=nil{
+		return true,fmt.Errorf("cannot start apply; finish the pending plan first: %w",err)
+	}
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
 	//    connect directly), preserved live credentials, matching client-transport chained inbounds
@@ -2261,6 +2279,8 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 		p.Actor, p.Flow, string(auditMeta), "/api/v1/connection-units/"+p.Flow+"/apply", reqID,
 	)
 
+	var journalID string
+	if err:=tx.QueryRowContext(ctx,`UPDATE core_flow_apply_operations SET status='applied',version_id=$4,version_number=$5,updated_at=now() WHERE project_id=$1 AND flow_id=$2 AND plan_id=$3 AND status='reconciliation_required' RETURNING plan_id`,p.Project,p.Flow,p.PlanID,versionID,nextVer).Scan(&journalID);err!=nil{return "",0,err}
 	if err := tx.Commit(); err != nil {
 		return "", 0, err
 	}
@@ -2543,7 +2563,7 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 			InboundUUID string `json:"configProfileInboundUuid"`
 		} `json:"inbound"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err == nil {
+	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err != nil {return "",err} else {
 		for _, h := range hosts {
 			if p.IsHidden {
 				if h.IsHidden && h.Remark == p.Remark {

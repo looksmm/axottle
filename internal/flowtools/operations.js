@@ -41,6 +41,7 @@ const opsCauses={
 };
 function opsObserved(state,health,now=Date.now()) {
   const applied=state?.applied, obs=state?.observed,parts=health?.components;
+  if(applied?.transition==='reconciliation_required')return 'Применение ожидает подтверждения. Повторите применение плана '+applied.pending_plan_id+' для сверки с Remnawave.';
   if(!applied?.version_id)return 'Панель пока не зарегистрировала активную версию.';
   if(!obs?.last_checked_at)return 'Проверка активной версии ещё не получена.';
   const timestamp=Date.parse(obs.last_checked_at);

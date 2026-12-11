@@ -118,6 +118,13 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 		freshness = "stale"
 	}
 
+	transition := "idle"
+	var pending string
+	err = a.db.QueryRowContext(ctx, `SELECT plan_id FROM core_flow_apply_operations WHERE flow_id=$1 AND project_id=$2 AND status='reconciliation_required'`, flowID, projID).Scan(&pending)
+	if err == nil {
+		transition = "reconciliation_required"
+		observedStatus = "unknown"
+	}
 	return map[string]any{
 		"id":                 flowID,
 		"name":               name,
@@ -137,11 +144,12 @@ func (a *APIPlane) loadFlowDoc(ctx context.Context, flowID string) (map[string]a
 		"node_count":         nodeCount,
 		"nodes_count":        nodeCount,
 		"applied_nodes":      appliedNodes,
-		"routes_healthy":     observedStatus == "healthy" || status == "applied" || appliedNodes > 0,
+		"routes_healthy":     transition == "idle" && (observedStatus == "healthy" || status == "applied" || appliedNodes > 0),
 		"state": map[string]any{
 			"applied": map[string]any{
-				"transition": "idle",
-				"version_id": activeVer,
+				"transition":      transition,
+				"pending_plan_id": pending,
+				"version_id":      activeVer,
 			},
 			"desired": map[string]any{
 				"version_id":            draftVer,
