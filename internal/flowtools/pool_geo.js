@@ -74,46 +74,30 @@ function findPoolGeoHost(bar) {
 function setGeoTabVisualState(tabBtn, topBar, active) {
   if (!tabBtn || !topBar) return;
   const {canvasBtn, settingsBtn} = topBar;
-  const isNativeActive = btn => btn.getAttribute('aria-selected') === 'true' ||
-    btn.getAttribute('aria-pressed') === 'true' ||
-    btn.getAttribute('data-state') === 'active' ||
-    btn.className.includes('bg-[var(--axo-surface)]') ||
-    btn.className.includes('shadow');
-
-  if (active) {
-    if (!poolGeoState.savedClasses) {
-      const activeSample = isNativeActive(canvasBtn) ? canvasBtn : (isNativeActive(settingsBtn) ? settingsBtn : canvasBtn);
-      const inactiveSample = activeSample === canvasBtn ? settingsBtn : canvasBtn;
-      poolGeoState.savedClasses = {
-        activeCls: activeSample.className,
-        inactiveCls: inactiveSample.className,
-        canvasCls: canvasBtn.className,
-        settingsCls: settingsBtn.className
-      };
+  const native=[canvasBtn,settingsBtn];
+  const attrs=['aria-selected','aria-pressed','tabindex','data-state'];
+  if(active){
+    if(poolGeoState.savedClasses)return;
+    const selected=native.find(btn=>btn.getAttribute('aria-selected')==='true'||btn.getAttribute('aria-pressed')==='true'||btn.dataset.state==='active')||canvasBtn;
+    const inactive=native.find(btn=>btn!==selected);
+    poolGeoState.savedClasses=native.map(btn=>({btn,cls:btn.className,attrs:attrs.map(name=>btn.getAttribute(name))}));
+    tabBtn.className=selected.className;
+    for(const btn of native){
+      btn.className=inactive.className;btn.setAttribute('aria-selected','false');btn.tabIndex=-1;
+      if(btn.hasAttribute('aria-pressed'))btn.setAttribute('aria-pressed','false');
+      if(btn.hasAttribute('data-state'))btn.dataset.state='inactive';
     }
-    tabBtn.className = poolGeoState.savedClasses.activeCls;
-    tabBtn.setAttribute('aria-selected', 'true');
-    tabBtn.setAttribute('aria-pressed', 'true');
-    tabBtn.dataset.state = 'active';
-    for (const other of [canvasBtn, settingsBtn]) {
-      other.className = poolGeoState.savedClasses.inactiveCls;
-      other.setAttribute('aria-selected', 'false');
-      other.setAttribute('aria-pressed', 'false');
+    topBar.bar.dataset.axoGeoActive='true';
+  } else if(poolGeoState.savedClasses){
+    tabBtn.className=canvasBtn.className;
+    for(const {btn,cls,attrs:values} of poolGeoState.savedClasses){
+      btn.className=cls;
+      attrs.forEach((name,index)=>values[index]===null?btn.removeAttribute(name):btn.setAttribute(name,values[index]));
     }
-  } else {
-    if (poolGeoState.savedClasses) {
-      tabBtn.className = poolGeoState.savedClasses.inactiveCls;
-      if (canvasBtn.className === poolGeoState.savedClasses.inactiveCls &&
-          settingsBtn.className === poolGeoState.savedClasses.inactiveCls) {
-        canvasBtn.className = poolGeoState.savedClasses.canvasCls;
-        settingsBtn.className = poolGeoState.savedClasses.settingsCls;
-      }
-      poolGeoState.savedClasses = null;
-    }
-    tabBtn.setAttribute('aria-selected', 'false');
-    tabBtn.setAttribute('aria-pressed', 'false');
-    tabBtn.dataset.state = 'inactive';
+    delete topBar.bar.dataset.axoGeoActive;
+    poolGeoState.savedClasses=null;
   }
+  tabBtn.setAttribute('aria-selected',String(active));tabBtn.tabIndex=active?0:-1;
 }
 
 function closePoolGeo(topBar) {
@@ -153,6 +137,20 @@ function mountPoolGeoTab(poolID) {
     if (canvasBtn.getAttribute('role') === 'tab') tabBtn.setAttribute('role', 'tab');
     tabBtn.setAttribute('aria-selected', 'false');
     tabBtn.textContent = 'Гео';
+    tabBtn.id='axo-pool-geo-tab';
+    tabBtn.tabIndex=-1;
+    tabBtn.setAttribute('aria-controls','axo-pool-geo-panel');
+    if(!bar.dataset.axoGeoKeys){
+      bar.dataset.axoGeoKeys='1';
+      bar.addEventListener('keydown',event=>{
+        const tabs=[...bar.children].filter(el=>el.matches('button,[role=tab]'));
+        const i=tabs.indexOf(event.target.closest('button,[role=tab]'));
+        if(i<0||!bar.querySelector('[data-axo-pool-geo-tab]'))return;
+        const next={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
+        if(next===undefined)return;
+        event.preventDefault();event.stopPropagation();tabs[next].click();tabs[next].focus();
+      },true);
+    }
     bar.append(tabBtn);
 
     const onNativeTab = () => {
@@ -219,6 +217,15 @@ function openPoolGeo(poolID, topBar) {
 
   const box = element('section', '', 'axo-ext-card axo-pool-geo-panel');
   box.dataset.axoPoolGeoPanel = poolID;
+  box.id='axo-pool-geo-panel';box.setAttribute('role','tabpanel');box.setAttribute('aria-labelledby',tabBtn.id);
+  const reference=toHide[0];
+  if(reference){
+    const style=getComputedStyle(reference);
+    box.style.marginInline=style.marginInline;box.style.marginBlockStart=style.marginBlockStart;
+    const title=reference.querySelector('h2,h3'),copy=reference.querySelector('p');
+    if(title){const t=getComputedStyle(title);box.style.setProperty('--geo-heading-size',t.fontSize);box.style.setProperty('--geo-heading-weight',t.fontWeight);}
+    if(copy)box.style.setProperty('--geo-copy-size',getComputedStyle(copy).fontSize);
+  }
   if (headerRow.parentElement === container) headerRow.after(box);
   else container.append(box);
 

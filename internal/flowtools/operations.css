@@ -505,10 +505,14 @@ dialog.axo-transit > * + * {
 }
 
 /* === Transit Pool «Гео» Panel === */
-.axo-pool-geo-panel {
-  margin: 16px;
-  max-width: 1120px;
+[data-axo-geo-active] > button:not([data-axo-pool-geo-tab]) > .absolute { visibility: hidden; }
+[data-axo-pool-geo-tab][aria-selected="true"]::after {
+  content: ""; position: absolute; inset-inline: .5rem; bottom: -1px; height: 2px;
+  border-radius: 9999px; background: var(--axo-accent);
 }
+.axo-pool-geo-panel { margin: 0; min-width: 0; }
+.axo-pool-geo-panel .xj-title h3 { font-size: var(--geo-heading-size, 1rem); font-weight: var(--geo-heading-weight, 600); }
+.axo-pool-geo-panel .xj-muted { font-size: var(--geo-copy-size, .875rem); }
 .axo-pool-geo-summary {
   display: flex;
   flex-wrap: wrap;
