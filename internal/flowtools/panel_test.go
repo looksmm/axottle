@@ -53,11 +53,18 @@ func TestNativeUpdatesKeepSourcePinned(t *testing.T) {
 		if c.want == 200 {
 			var result struct {
 				Config struct {
-					Owner string `json:"github_owner"`
-					Repo  string `json:"github_repo"`
+					Owner   string `json:"github_owner"`
+					Repo    string `json:"github_repo"`
+					Mode    string `json:"mode"`
+					Channel string `json:"channel"`
 				}
+				SourceUnpinned *bool `json:"source_unpinned"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Config.Owner+"/"+result.Config.Repo != Repository {
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			cfg := result.Config
+			if cfg.Mode != "github" || cfg.Channel != "stable" || cfg.Owner+"/"+cfg.Repo != Repository || result.SourceUnpinned == nil || *result.SourceUnpinned {
 				t.Fatalf("unexpected source %s", w.Body)
 			}
 		}
