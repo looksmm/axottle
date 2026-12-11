@@ -69,35 +69,35 @@ func (a *APIPlane) handleRemnawaveFull(w http.ResponseWriter, r *http.Request) b
 					return true
 				}
 			case "database-setup":
-				if _, ok := a.requireOperator(w, r); !ok {
+				if !a.requireConnectionRead(w, r, connID) {
 					return true
 				}
 				w.Header().Set("X-Axottle-Engine", "native-go")
 				writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "configured": false, "status": "not_configured"})
 				return true
 			case "metrics":
-				if _, ok := a.requireOperator(w, r); !ok {
+				if !a.requireConnectionRead(w, r, connID) {
 					return true
 				}
 				w.Header().Set("X-Axottle-Engine", "native-go")
 				writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "metrics": []any{}})
 				return true
 			case "backup-profiles":
-				if _, ok := a.requireOperator(w, r); !ok {
+				if !a.requireConnectionRead(w, r, connID) {
 					return true
 				}
 				w.Header().Set("X-Axottle-Engine", "native-go")
 				writeJSON(w, http.StatusOK, map[string]any{"profiles": []any{}, "items": []any{}})
 				return true
 			case "update":
-				if _, ok := a.requireOperator(w, r); !ok {
+				if !a.requireConnectionRead(w, r, connID) {
 					return true
 				}
 				w.Header().Set("X-Axottle-Engine", "native-go")
 				writeJSON(w, http.StatusOK, map[string]any{"update_available": false, "status": "up_to_date"})
 				return true
 			case "diagnostics":
-				if _, ok := a.requireOperator(w, r); !ok {
+				if !a.requireConnectionRead(w, r, connID) {
 					return true
 				}
 				w.Header().Set("X-Axottle-Engine", "native-go")
