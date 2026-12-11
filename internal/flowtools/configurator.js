@@ -67,15 +67,27 @@ async function configuratorEditor(box, flow) {
   const grid = element('div', '', 'axo-cfg-grid');
   const feedback = element('p', '', 'xj-feedback');
   feedback.setAttribute('role', 'status');
-  box.append(top, grid, feedback);
+  const field = element('label', '', 'xj-field axo-cfg-fingerprint');
+  const fp = element('select', '', 'xj-select');
+  field.append(element('span', 'Единый fingerprint для Flow'), fp);
+  const hint = element('p', 'Выбранный TLS-профиль применяется к публичному хосту, скрытым хостам и транзитным подключениям этого Flow. Настройки блоков сохраняются.', 'xj-muted');
+  field.hidden = true;
+  hint.hidden = true;
+  box.append(top, grid, field, hint, feedback);
 
-  let currentMode = 'inject_hosts', modes = cfgDefaults, busy = false;
+  let currentMode = 'inject_hosts', fingerprint = '', modes = cfgDefaults, busy = false;
+  const labels = {chrome: 'Chrome', firefox: 'Firefox', safari: 'Safari', ios: 'iOS', edge: 'Edge', android: 'Android'};
+  fp.addEventListener('change', () => {
+    if (!busy && fp.value !== fingerprint) void save({fingerprint: fp.value});
+  });
   const say = (msg, bad = false) => {
     feedback.textContent = msg;
     feedback.dataset.error = String(bad);
   };
 
   function draw() {
+    fp.value = fingerprint;
+    fp.disabled = busy;
     grid.replaceChildren();
     const active = modes.find(m => m.id === currentMode) || modes[0];
     badge.textContent = active ? active.title : currentMode;
@@ -90,22 +102,29 @@ async function configuratorEditor(box, flow) {
       head.append(element('strong', opt.title));
       if (opt.recommended) head.append(element('span', 'Рекомендуется', 'axo-geo-pill axo-geo-pill-ok'));
       card.append(head, element('span', opt.description, 'axo-cfg-desc'));
-      card.addEventListener('click', () => void select(opt.id));
+      card.addEventListener('click', () => {
+        if (opt.id !== currentMode) void save({mode: opt.id});
+      });
       grid.append(card);
     }
   }
 
-  async function select(nextMode) {
-    if (busy || nextMode === currentMode) return;
+  async function save(change) {
+    if (busy) return;
     busy = true;
     draw();
-    say('Сохраняем режим конфигуратора…');
+    say('Сохраняем настройки…');
     try {
-      const d = await cfgApi(flow, {mode: nextMode});
+      const d = await cfgApi(flow, change);
       if (!live()) return;
-      currentMode = d.mode || nextMode;
+      if (('fingerprint' in change && d.fingerprint !== change.fingerprint) ||
+          ('mode' in change && d.mode !== change.mode)) {
+        throw Error('Панель не подтвердила изменение. Обновите страницу.');
+      }
+      currentMode = d.mode;
+      fingerprint = d.fingerprint || '';
       if (Array.isArray(d.modes) && d.modes.length) modes = d.modes;
-      say('Режим сохранён. Нажмите «Применить изменения», чтобы пересобрать конфиг и шаблон в Remnawave.');
+      say('Настройки сохранены. Пересоберите план и нажмите «Применить изменения».');
     } catch (e) {
       if (live()) say(e.message, true);
     } finally {
@@ -117,13 +136,22 @@ async function configuratorEditor(box, flow) {
     const d = await cfgApi(flow);
     if (!live()) return;
     currentMode = d.mode || 'inject_hosts';
+    if (Array.isArray(d.fingerprints) && d.fingerprints.length) {
+      fingerprint = d.fingerprint || '';
+      for (const id of ['', ...d.fingerprints]) {
+        const option = element('option', id ? (labels[id] || id) : 'По настройкам блоков');
+        option.value = id;
+        fp.append(option);
+      }
+      field.hidden = false;
+      hint.hidden = false;
+    }
     if (Array.isArray(d.modes) && d.modes.length) modes = d.modes;
     draw();
   } catch (e) {
     if (live()) {
-      summary.textContent = 'Не удалось загрузить режим конфигуратора.';
+      summary.textContent = 'Не удалось загрузить настройки конфигуратора.';
       say(e.message, true);
-      draw();
     }
   }
 }

@@ -84,8 +84,6 @@ type APIPlane struct {
 	regionLastPoll   map[string]time.Time
 	regionTableMu    sync.Mutex
 	regionTableReady bool
-	cfgTableMu       sync.Mutex
-	cfgTableReady    bool
 }
 
 // NewAPIPlane creates a native Postgres-backed panel API handler.

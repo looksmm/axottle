@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/flowconfig"
 	"log"
 	"net"
 	"net/http"
@@ -58,7 +59,8 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 		}
 		if err != nil {
 			log.Printf("direct-compile failed for flow=%s: %v", flow, err)
-			return false
+			response(w, http.StatusServiceUnavailable, map[string]string{"error": "Не удалось собрать план Flow. Проверьте настройки конфигуратора."})
+			return true
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -74,8 +76,13 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 	if !ok {
 		// If no plan has been persisted yet, compile on demand if supported.
 		compiled, handled, err := s.compileFlowFromDB(r, read, project, flow)
-		if !handled || err != nil {
+		if !handled {
 			return false
+		}
+		if err != nil {
+			log.Printf("direct-compile failed for flow=%s: %v", flow, err)
+			response(w, http.StatusServiceUnavailable, map[string]string{"error": "Не удалось собрать план Flow. Проверьте настройки конфигуратора."})
+			return true
 		}
 		raw = compiled
 	}
@@ -95,6 +102,19 @@ func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow st
  ORDER BY p.created_at DESC LIMIT 1`, flow, project).Scan(&raw)
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return nil, false
+	}
+	var cached struct {
+		Compiler     string              `json:"compiler"`
+		Configurator flowconfig.Settings `json:"configurator"`
+	}
+	if json.Unmarshal([]byte(raw), &cached) != nil {
+		return nil, false
+	}
+	if cached.Compiler == "direct-go" {
+		current, _, err := flowconfig.Load(ctx, db, flow)
+		if err != nil || cached.Configurator != current {
+			return nil, false
+		}
 	}
 	// Older direct plans have no node measurements. Never display their empty
 	// preflight as a successful loopback check.
@@ -176,12 +196,13 @@ type dcPoolMember struct {
 }
 
 type dcCompileInput struct {
-	Bundle  dcBundle
-	GraphID string
-	Blocks  []dcBlock
-	Edges   []dcEdge
-	Pools   map[string]dcPool
-	Nodes   map[string]nodeMeta
+	Configurator flowconfig.Settings
+	Bundle       dcBundle
+	GraphID      string
+	Blocks       []dcBlock
+	Edges        []dcEdge
+	Pools        map[string]dcPool
+	Nodes        map[string]nodeMeta
 }
 
 func (s *LocalReality) compileFlowFromDB(r *http.Request, read Reader, project, flow string) ([]byte, bool, error) {
@@ -369,6 +390,10 @@ func loadDirectCompileInput(ctx context.Context, db *sql.DB, project, flow strin
 	}
 	if in.Bundle.DraftVersionID == "" {
 		return in, false, nil
+	}
+	in.Configurator, _, err = flowconfig.Load(ctx, db, flow)
+	if err != nil {
+		return in, true, fmt.Errorf("read flow configurator: %w", err)
 	}
 	in.Bundle.BalancerSettings = map[string]any{}
 	if balRaw != "" && balRaw != "{}" {
@@ -598,7 +623,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		entryInboundNodeIDs[tag] = activeNids
 		entryInboundBlockIDs[tag] = eb.ID
 
-		inb, fp := buildEntryInbound(tag, eb.Data, in.Nodes[activeNids[0]])
+		inb, fp := buildEntryInbound(tag, eb.Data, in.Nodes[activeNids[0]], in.Configurator.Fingerprint)
 		entryInbounds = append(entryInbounds, inb)
 		if fp != "" {
 			entryFingerprints[tag] = fp
@@ -778,7 +803,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 			memberOutTag := fmt.Sprintf("transit-member-%s-%s", dcPrefix12(blk.ID), dcShortHash(in.Bundle.ID, "member", ex.compositeID, ex.nodeID))
 			transitInTag := fmt.Sprintf("transit-%s-%s", dcPrefix12(blk.ID), dcShortHash(in.Bundle.ID, "inbound", ex.compositeID, ex.nodeID))
 
-			outObj, inbObj, fp := buildTransitPair(memberOutTag, transitInTag, ex.data, node)
+			outObj, inbObj, fp := buildTransitPair(memberOutTag, transitInTag, ex.data, node, in.Configurator.Fingerprint)
 			entryOutbounds = append(entryOutbounds, outObj)
 			entryOutboundNodeIDs[memberOutTag] = []string{ex.nodeID}
 			entryOutboundBlockIDs[memberOutTag] = ex.compositeID
@@ -995,6 +1020,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 
 	// Compute deterministic revision hash over compiled profiles + bundle metadata.
 	revBytes, _ := json.Marshal(map[string]any{
+		"configurator":      in.Configurator,
 		"bundle_id":         in.Bundle.ID,
 		"version_id":        in.Bundle.DraftVersionID,
 		"mode":              in.Bundle.Mode,
@@ -1020,6 +1046,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	doc := map[string]any{
 		"id":                     dcRandomHex16(),
 		"compiler":               "direct-go",
+		"configurator":           in.Configurator,
 		"revision":               revision,
 		"bundle_id":              in.Bundle.ID,
 		"version_id":             in.Bundle.DraftVersionID,
@@ -1062,7 +1089,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	return doc, true, nil
 }
 
-func buildEntryInbound(tag string, data map[string]any, node nodeMeta) (map[string]any, string) {
+func buildEntryInbound(tag string, data map[string]any, node nodeMeta, override string) (map[string]any, string) {
 	protocol := strings.ToLower(strings.TrimSpace(stringVal(data["protocol"])))
 	if protocol == "" {
 		protocol = "vless"
@@ -1118,6 +1145,9 @@ func buildEntryInbound(tag string, data map[string]any, node nodeMeta) (map[stri
 	stream := buildStreamSettings(network, data["transport_settings"])
 	stream["security"] = security
 	fp := "chrome"
+	if network == "xhttp" {
+		fp = "firefox"
+	}
 	if security == "reality" {
 		realityMap, _ := data["reality"].(map[string]any)
 		sni := firstNonEmpty(
@@ -1161,10 +1191,10 @@ func buildEntryInbound(tag string, data map[string]any, node nodeMeta) (map[stri
 		},
 		"sniffing":       sniffing,
 		"streamSettings": stream,
-	}, fp
+	}, firstNonEmpty(override, fp)
 }
 
-func buildTransitPair(memberOutTag, transitInTag string, data map[string]any, node nodeMeta) (map[string]any, map[string]any, string) {
+func buildTransitPair(memberOutTag, transitInTag string, data map[string]any, node nodeMeta, override string) (map[string]any, map[string]any, string) {
 	port := 2053
 	listen := ""
 	sendThrough := ""
@@ -1243,10 +1273,7 @@ func buildTransitPair(memberOutTag, transitInTag string, data map[string]any, no
 	if len(shortIDs) > 0 && shortIDs[0] != "" {
 		shortID = shortIDs[0]
 	}
-	fp := strings.TrimSpace(stringVal(realityMap["fingerprint"]))
-	if fp == "" {
-		fp = "firefox"
-	}
+	fp := firstNonEmpty(override, strings.TrimSpace(stringVal(realityMap["fingerprint"])), "firefox")
 
 	// Transit inbound (on exit node).
 	inStream := buildStreamSettings(network, data["transport_settings"])

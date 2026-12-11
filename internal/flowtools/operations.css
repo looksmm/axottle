@@ -455,6 +455,14 @@ dialog.axo-transit > * + * {
 }
 
 /* === Flow Configurator Mode Selector === */
+.axo-cfg-fingerprint {
+  flex: none;
+  width: min(100%, 360px);
+  margin-top: 12px;
+}
+.axo-cfg-fingerprint[hidden] {
+  display: none;
+}
 .axo-cfg-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));

@@ -46,6 +46,8 @@ type injectTopology struct {
 }
 
 type remnaHostSummary struct {
+	TemplateUUID string `json:"xrayJsonTemplateUuid"`
+	IsDisabled   bool   `json:"isDisabled"`
 	UUID         string `json:"uuid"`
 	Remark       string `json:"remark"`
 	IsHidden     bool   `json:"isHidden"`
@@ -62,6 +64,71 @@ func (c *remnawaveClient) listHosts(ctx context.Context) ([]remnaHostSummary, er
 		return nil, err
 	}
 	return hosts, nil
+}
+
+// A Flow with injectHosts publishes one visible host regardless of how many
+// entries it uses. Switching the first node must not change that host's identity.
+func (c *remnawaveClient) publishInjectHost(ctx context.Context, previous map[string]string, p hostUpsertParams) (string, error) {
+	if p.IsHidden || p.VlessRouteID <= 0 || p.XrayJSONTemplateUUID == "" || p.InboundUUID == "" {
+		return "", fmt.Errorf("missing public Flow host identity")
+	}
+	hosts, err := c.listHosts(ctx)
+	if err != nil {
+		return "", err
+	}
+	owned := make(map[string]bool, len(previous))
+	for _, id := range previous {
+		owned[id] = true
+	}
+	var selected string
+	var duplicates []string
+	best := 0
+	for _, h := range hosts {
+		if h.UUID == "" || h.IsHidden || h.VlessRouteID == nil || *h.VlessRouteID != p.VlessRouteID {
+			continue
+		}
+		// Different templates can share a route number. A recorded UUID is
+		// also valid when moving this Flow from server-side balancing.
+		if !owned[h.UUID] && (h.TemplateUUID != p.XrayJSONTemplateUUID || h.IsDisabled) {
+			continue
+		}
+		score := 1
+		if !h.IsDisabled {
+			score += 2
+		}
+		if owned[h.UUID] {
+			score++
+		}
+		if h.Inbound.InboundUUID == p.InboundUUID {
+			score += 4
+		}
+		if score > best || (score == best && h.UUID < selected) {
+			selected, best = h.UUID, score
+		}
+		if !h.IsDisabled && owned[h.UUID] {
+			duplicates = append(duplicates, h.UUID)
+		}
+	}
+	// The list above is authoritative even when the previous Apply lost
+	// its receipt. Never fall back to matching a user-editable remark.
+	id, err := c.writeHost(ctx, selected, p)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", fmt.Errorf("Remnawave did not confirm the public host")
+	}
+	// Only retire previously recorded hosts, and only after the replacement
+	// succeeded. Retain the old record to allow recovery without data loss.
+	for _, old := range duplicates {
+		if old == id {
+			continue
+		}
+		if err := c.patchHost(ctx, old, map[string]any{"isDisabled": true}); err != nil {
+			return "", fmt.Errorf("disable duplicate Flow host: %w", err)
+		}
+	}
+	return id, nil
 }
 
 func (c *remnawaveClient) deleteHost(ctx context.Context, uuid string) error {
@@ -731,7 +798,7 @@ func reconcileConfiguratorClientDelivery(
 	}
 	existingByRemark := map[string]remnaHostSummary{}
 	for _, h := range existingHosts {
-		if strings.HasPrefix(h.Remark, prefix) {
+		if h.IsHidden && strings.HasPrefix(h.Remark, prefix) {
 			existingByRemark[h.Remark] = h
 		}
 	}
@@ -740,10 +807,13 @@ func reconcileConfiguratorClientDelivery(
 	upsertHidden := func(remark string, p hostUpsertParams) error {
 		p.Remark = remark
 		p.IsHidden = true
+		if clientTransport.Fingerprint != "" {
+			p.Fingerprint = clientTransport.Fingerprint
+		}
 		p.IncludeSquadID = bundle.InternalSquadID
 		p.AllSquadIDs = allSquads
 		existingID := existingByRemark[remark].UUID
-		if _, err := rw.upsertHost(ctx, existingID, p); err != nil {
+		if _, err := rw.writeHost(ctx, existingID, p); err != nil {
 			return err
 		}
 		desiredRemarks[remark] = true

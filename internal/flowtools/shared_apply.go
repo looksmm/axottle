@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/looksmm/axottle/internal/auth"
+	"github.com/looksmm/axottle/internal/flowconfig"
 	"io"
 	"log"
 	"net"
@@ -112,9 +113,10 @@ func flowAccess(r *http.Request, read Reader, flow, project string) int {
 }
 
 type compiledPlanDoc struct {
-	Compiler     string    `json:"compiler"`
-	Status       string    `json:"status"`
-	CheckedLocal time.Time `json:"local_reality_checked_at"`
+	Configurator flowconfig.Settings `json:"configurator"`
+	Compiler     string              `json:"compiler"`
+	Status       string              `json:"status"`
+	CheckedLocal time.Time           `json:"local_reality_checked_at"`
 	localPlan    *realityPlan
 	ID           string            `json:"id"`
 	Revision     string            `json:"revision"`
@@ -125,6 +127,7 @@ type compiledPlanDoc struct {
 }
 
 type compiledProfile struct {
+	Fingerprints    map[string]string   `json:"inbound_client_fingerprints"`
 	Name            string              `json:"name"`
 	Role            string              `json:"role"`
 	NodeIDs         []string            `json:"node_ids"`
@@ -201,10 +204,10 @@ func extractEntryClientTransport(entryProfile *compiledProfile) clientTransportS
 				spec.Fingerprint = fp
 			}
 		}
-		if spec.Fingerprint == "" || spec.Fingerprint == "chrome" {
-			if netw == "xhttp" {
-				spec.Fingerprint = "firefox"
-			}
+		if fp := entryProfile.Fingerprints[stringVal(m["tag"])]; fp != "" {
+			spec.Fingerprint = fp
+		} else if netw == "xhttp" && spec.Fingerprint == "chrome" {
+			spec.Fingerprint = "firefox"
 		}
 		break
 	}
@@ -406,7 +409,12 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 
 	// Per-project profiles can be shared by multiple Flows. Hold the advisory
 	// lock on a dedicated transaction while the durable journal uses autocommit.
-	lock, err := s.Database.BeginTx(ctx, nil)
+	// Keep the advisory lock through the durable operation, even if the UI
+	// disconnects after Remnawave has accepted a change. Preflight queries
+	// and recording the intent still honor the original request context.
+	applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer cancelApply()
+	lock, err := s.Database.BeginTx(applyCtx, nil)
 	if err != nil {
 		return true, err
 	}
@@ -444,6 +452,14 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		response(w, http.StatusConflict, map[string]string{"message": "План содержит ошибки или относится к другой версии черновика. Пересоберите план."})
 		return true, nil
 	}
+	cfg, _, err := flowconfig.Load(ctx, s.Database, flow)
+	if err != nil {
+		return true, fmt.Errorf("read flow configurator: %w", err)
+	}
+	if recovering && plan.Configurator.Mode != "" {
+		// A retry must reproduce the plan that initiated the remote changes.
+		cfg = plan.Configurator
+	}
 	if !recovering && plan.Compiler == "direct-go" {
 		current, found, err := loadDirectCompileInput(ctx, s.Database, project, flow)
 		if err != nil {
@@ -453,8 +469,8 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		if err != nil {
 			return true, err
 		}
-		if !found || !supported || stringVal(fresh["revision"]) != plan.Revision {
-			response(w, http.StatusConflict, map[string]string{"message": "После компиляции изменился граф или пул. Пересоберите план."})
+		if !found || !supported || current.Configurator != cfg || stringVal(fresh["revision"]) != plan.Revision {
+			response(w, http.StatusConflict, map[string]string{"message": "После компиляции изменились граф, пул или настройки конфигуратора. Пересоберите план."})
 			return true, nil
 		}
 	}
@@ -528,13 +544,31 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	// Load selected configurator mode for this Flow (default: inject_hosts)
 	// and inspect the entry block's client-facing transport (e.g. xhttp, grpc, raw)
 	// so direct EU exits in inject_hosts mode use the exact protocol chosen by the user.
-	configMode, _, err := loadFlowConfiguratorMode(ctx, s.Database, flow)
-	if err != nil {
-		return true, fmt.Errorf("read flow configurator: %w", err)
-	}
+	configMode := cfg.Mode
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
 	clientTransport := extractEntryClientTransport(entryProfile)
+	if cfg.Fingerprint != "" {
+		clientTransport.Fingerprint = cfg.Fingerprint
+		// Plans supplied by the paired compiler also pass through this path.
+		// Only change this Flow's TLS clients, never the shared inbound listener.
+		for _, raw := range sliceAny(entryProfile.Body["outbounds"]) {
+			out, _ := raw.(map[string]any)
+			if len(entryProfile.OutboundNodeIDs[stringVal(out["tag"])]) == 0 {
+				continue
+			}
+			ss, _ := out["streamSettings"].(map[string]any)
+			for _, key := range []string{"realitySettings", "tlsSettings"} {
+				if opts, _ := ss[key].(map[string]any); opts != nil {
+					opts["fingerprint"] = cfg.Fingerprint
+				}
+			}
+		}
+	}
 
+	prevHostByNode, err := loadPreviousFlowHosts(ctx, s.Database, flow, connID)
+	if err != nil {
+		return true, fmt.Errorf("load previous Flow hosts: %w", err)
+	}
 	// Inspect all entries before modifying exit profiles or recording an apply.
 	draftPorts := draftGraphPorts(draftGraphRaw)
 	inspectedByNode := make(map[string]map[int]portInspectState)
@@ -557,10 +591,16 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			}
 		}
 	}
+	if err := applyCtx.Err(); err != nil {
+		return true, err
+	}
 	frozenDraft, frozenGraph, err := recordApplyIntent(ctx, s.Database, project, flow, planID, plan.Revision, bundle.DraftVersionID, draftGraphRaw)
 	if err != nil {
 		return true, fmt.Errorf("cannot start apply; finish the pending plan first: %w", err)
 	}
+	// The committed intent now owns the work until success or reconciliation.
+	ctx = applyCtx
+	r = r.WithContext(ctx)
 	bundle.DraftVersionID = frozenDraft
 	draftGraphRaw = frozenGraph
 	draftPorts = draftGraphPorts(frozenGraph)
@@ -602,7 +642,6 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 
 	// Load any previously deployed entry privateKey/shortId/host for idempotent re-apply.
 	prevEntryKeys := loadPreviousFlowEntryKeys(ctx, s.Database, flow)
-	prevHostByNode := loadPreviousFlowHosts(ctx, s.Database, flow)
 
 	// 2. Push entry profile(s) to Remnawave for each entry node.
 	var pushed []pushedEntry
@@ -900,7 +939,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		if pubFP == "" {
 			pubFP = "firefox"
 		}
-		hostUUID, err := rw.upsertHost(ctx, prevHostByNode[pe.NodeID], hostUpsertParams{
+		params := hostUpsertParams{
 			Remark:               pe.HostRemark,
 			Address:              pe.HostAddress,
 			Port:                 pe.HostPort,
@@ -915,7 +954,13 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			AllSquadIDs:          allSquads,
 			IsHidden:             false,
 			XrayJSONTemplateUUID: templateUUID,
-		})
+		}
+		var hostUUID string
+		if configMode == ConfiguratorModeServerBalancer {
+			hostUUID, err = rw.upsertHost(ctx, prevHostByNode[pe.NodeID], params)
+		} else {
+			hostUUID, err = rw.publishInjectHost(ctx, prevHostByNode, params)
+		}
 		if err != nil {
 			return true, fmt.Errorf("remnawave upsert host: %w", err)
 		}
@@ -2170,24 +2215,33 @@ func loadPreviousFlowEntryKeys(ctx context.Context, db *sql.DB, flow string) map
 	return out
 }
 
-func loadPreviousFlowHosts(ctx context.Context, db *sql.DB, flow string) map[string]string {
+func loadPreviousFlowHosts(ctx context.Context, db *sql.DB, flow, connection string) (map[string]string, error) {
 	out := map[string]string{}
 	rows, err := db.QueryContext(ctx, `
 		SELECT resource_id, coalesce(metadata_json->>'node_id', metadata_json->>'local_ref', '')
 		FROM flow_generated_resources
-		WHERE bundle_id=$1 AND resource_type='remnawave_host' AND coalesce(metadata_json->>'role','standard')='standard'
-		ORDER BY created_at DESC`, flow)
+		WHERE bundle_id=$1 AND resource_type='remnawave_host' AND ownership='managed_by_flow_builder'
+		AND metadata_json->>'connection_id'=$2 AND coalesce(metadata_json->>'role','standard')='standard'
+		ORDER BY created_at DESC,id`, flow, connection)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
+	seen := map[string]bool{}
 	for rows.Next() {
 		var hid, nid string
-		if rows.Scan(&hid, &nid) == nil && hid != "" && nid != "" && out[nid] == "" {
-			out[nid] = hid
+		if err := rows.Scan(&hid, &nid); err != nil {
+			return nil, err
+		}
+		// A carrier can migrate to another node. Keep only its newest binding.
+		if hid != "" && nid != "" && !seen[hid] {
+			seen[hid] = true
+			if out[nid] == "" {
+				out[nid] = hid
+			}
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 type pushedEntry struct {
@@ -2323,11 +2377,13 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 			var rid [16]byte
 			_, _ = rand.Read(rid[:])
 			mBytes, _ := json.Marshal(res.meta)
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO flow_generated_resources (id, bundle_id, version_id, resource_type, resource_id, ownership, last_synced_at, metadata_json)
 				VALUES ($1,$2,$3,$4,$5,'managed_by_flow_builder',now(),$6::jsonb)`,
 				hex.EncodeToString(rid[:]), p.Flow, versionID, res.typ, res.id, string(mBytes),
-			)
+			); err != nil {
+				return "", 0, fmt.Errorf("record %s: %w", res.typ, err)
+			}
 		}
 	}
 
@@ -2369,11 +2425,13 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 			var rid [16]byte
 			_, _ = rand.Read(rid[:])
 			mBytes, _ := json.Marshal(res.meta)
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO flow_generated_resources (id, bundle_id, version_id, resource_type, resource_id, last_synced_at, metadata_json)
 				VALUES ($1,$2,$3,$4,$5,now(),$6::jsonb)`,
 				hex.EncodeToString(rid[:]), p.Flow, versionID, res.typ, res.id, string(mBytes),
-			)
+			); err != nil {
+				return "", 0, fmt.Errorf("record %s: %w", res.typ, err)
+			}
 		}
 	}
 
@@ -2623,6 +2681,53 @@ type hostUpsertParams struct {
 }
 
 func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID string, p hostUpsertParams) (string, error) {
+	if existingHostUUID == "" {
+		hosts, err := c.listHosts(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, h := range hosts {
+			if h.IsHidden != p.IsHidden {
+				continue
+			}
+			if p.IsHidden {
+				if h.Remark != p.Remark {
+					continue
+				}
+			} else {
+				if h.Inbound.InboundUUID != p.InboundUUID || h.TemplateUUID != p.XrayJSONTemplateUUID {
+					continue
+				}
+				if p.VlessRouteID > 0 {
+					if h.VlessRouteID == nil || *h.VlessRouteID != p.VlessRouteID {
+						continue
+					}
+				} else if h.VlessRouteID != nil || h.Remark != p.Remark {
+					continue
+				}
+			}
+			existingHostUUID = h.UUID
+			break
+		}
+	}
+	return c.writeHost(ctx, existingHostUUID, p)
+}
+
+func (c *remnawaveClient) patchHost(ctx context.Context, id string, payload map[string]any) error {
+	payload["uuid"] = id
+	var result struct {
+		UUID string `json:"uuid"`
+	}
+	if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &result); err != nil {
+		return err
+	}
+	if result.UUID != id {
+		return errors.New("Remnawave did not confirm the requested host UUID")
+	}
+	return nil
+}
+
+func (c *remnawaveClient) writeHost(ctx context.Context, existingHostUUID string, p hostUpsertParams) (string, error) {
 	payload := map[string]any{
 		"remark":        p.Remark,
 		"address":       p.Address,
@@ -2663,67 +2768,21 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 		payload["internalSquads"] = map[string]any{"mode": "EXCLUDE", "squads": exclude}
 	}
 	if existingHostUUID != "" {
-		payload["uuid"] = existingHostUUID
-		var res struct {
-			UUID string `json:"uuid"`
+		// A failed update might already have reached Remnawave. Never
+		// follow it with a POST that could publish a second host.
+		if err := c.patchHost(ctx, existingHostUUID, payload); err != nil {
+			return "", err
 		}
-		if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err == nil {
-			if res.UUID != "" {
-				return res.UUID, nil
-			}
-			return existingHostUUID, nil
-		}
+		return existingHostUUID, nil
 	}
-	// Check if a host already exists, strictly isolating hidden targets from public hosts.
-	var hosts []struct {
-		UUID         string `json:"uuid"`
-		Remark       string `json:"remark"`
-		IsHidden     bool   `json:"isHidden"`
-		VlessRouteID *int   `json:"vlessRouteId"`
-		Inbound      struct {
-			InboundUUID string `json:"configProfileInboundUuid"`
-		} `json:"inbound"`
-	}
-	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err != nil {
-		return "", err
-	} else {
-		for _, h := range hosts {
-			if p.IsHidden {
-				if h.IsHidden && h.Remark == p.Remark {
-					payload["uuid"] = h.UUID
-					var res struct {
-						UUID string `json:"uuid"`
-					}
-					if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err != nil {
-						return "", err
-					}
-					return h.UUID, nil
-				}
-				continue
-			}
-			if h.IsHidden || h.Inbound.InboundUUID != p.InboundUUID {
-				continue
-			}
-			sameRoute := p.VlessRouteID > 0 && h.VlessRouteID != nil && *h.VlessRouteID == p.VlessRouteID
-			sameRemark := h.Remark == p.Remark
-			if sameRoute || (p.VlessRouteID == 0 && h.VlessRouteID == nil) || sameRemark {
-				payload["uuid"] = h.UUID
-				var res struct {
-					UUID string `json:"uuid"`
-				}
-				if err := c.call(ctx, http.MethodPatch, "/hosts", payload, &res); err != nil {
-					return "", err
-				}
-				return h.UUID, nil
-			}
-		}
-	}
-	delete(payload, "uuid")
 	var created struct {
 		UUID string `json:"uuid"`
 	}
 	if err := c.call(ctx, http.MethodPost, "/hosts", payload, &created); err != nil {
 		return "", err
+	}
+	if created.UUID == "" {
+		return "", errors.New("Remnawave did not return a host UUID")
 	}
 	return created.UUID, nil
 }

@@ -268,6 +268,54 @@ func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
 	if !strings.HasSuffix(stringVal(r2["outboundTag"]), "_cf") {
 		t.Fatalf("rule[2] should be cf default, got %+v", r2)
 	}
+	// Override the first block's Firefox even for XHTTP. Every transit
+	// outbound and preflight fingerprint must agree with the public host.
+	for _, fp := range []string{"chrome", "safari"} {
+		in.Configurator.Fingerprint = fp
+		next, supported, err := buildDirectCompilePlan(in)
+		if !supported || err != nil || next["revision"] == doc["revision"] {
+			t.Fatal("fingerprint missing from revision", err)
+		}
+		buf, err := json.Marshal(next)
+		var cfg compiledPlanDoc
+		if err != nil || json.Unmarshal(buf, &cfg) != nil || len(cfg.Profiles) != 2 {
+			t.Fatal("invalid configuration")
+		}
+		if extractEntryClientTransport(&cfg.Profiles[0]).Fingerprint != fp {
+			t.Errorf("entry did not use %s", fp)
+		}
+		for _, profile := range cfg.Profiles {
+			if len(profile.Fingerprints) == 0 {
+				t.Fatal("missing fingerprints", profile.Role)
+			}
+			for _, got := range profile.Fingerprints {
+				if got != fp {
+					t.Fatalf("%s uses %s", profile.Role, got)
+				}
+			}
+		}
+		count := 0
+		for _, raw := range sliceAny(cfg.Profiles[0].Body["outbounds"]) {
+			out := raw.(map[string]any)
+			if len(cfg.Profiles[0].OutboundNodeIDs[stringVal(out["tag"])]) == 0 {
+				continue
+			}
+			rs := out["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+			if rs["fingerprint"] != fp {
+				t.Errorf("outbound fingerprint = %v", rs["fingerprint"])
+			}
+			count++
+		}
+		if count != 3 {
+			t.Fatalf("checked %d outbounds", count)
+		}
+	}
+	in.Configurator.Fingerprint = ""
+	restored, _, _ := buildDirectCompilePlan(in)
+	if restored["revision"] != doc["revision"] {
+		t.Fatal("block settings were overwritten")
+	}
+
 }
 
 func TestDirectCompileFallsBackForUnsupportedBlocks(t *testing.T) {
