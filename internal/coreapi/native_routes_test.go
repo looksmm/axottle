@@ -406,18 +406,90 @@ func TestGraphRestoreReplacesCompilerDraftDB(t *testing.T) {
 
 func TestPublicPointJSONRouteDB(t *testing.T) {
 	p := graphPanel(t)
-	_, err := p.app.db.Exec(`CREATE TABLE remnawave_connections(id text primary key, project_id text,api_url text,api_token_encrypted text);
+	_, err := p.app.db.Exec(`CREATE TABLE remnawave_connections(id text primary key,name text,project_id text,api_url text,api_token_encrypted text,status text,last_test_at timestamptz,last_sync_at timestamptz,created_at timestamptz default now());
 	CREATE TABLE flow_generated_resources(resource_id text,bundle_id text,version_id text,resource_type text,ownership text,metadata_json jsonb)`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/v1/connection-units/flow/xray-json", nil)
-	r.Header.Set("X-Axottle-Project", "pa")
-	r.Header.Set("Authorization", "Bearer "+p.owner)
-	w := httptest.NewRecorder()
-	p.http.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"points":[]`) {
-		t.Fatal(w.Code, w.Body)
+	const pointID = "aaaaaaaa-0000-4000-8000-000000000001"
+	const templateID = "bbbbbbbb-0000-4000-8000-000000000002"
+	const route = "/api/v1/connection-units/flow/xray-json"
+	panel := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("X-Axottle-Project", "pa")
+		r.Header.Set("Authorization", "Bearer "+p.owner)
+		r.Header.Set("X-Axottle-Action", "flow-tools")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		p.http.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+		return w
+	}
+	if w := panel("GET", route, ""); !strings.Contains(w.Body.String(), `"points":[]`) {
+		t.Fatal(w.Body)
+	}
+	tmpl := map[string]any{"uuid": templateID, "templateType": "XRAY_JSON", "name": "Default", "templateJson": map[string]any{"log": map[string]string{"loglevel": "warning"}}}
+	host := map[string]string{"uuid": pointID, "remark": "Fixture", "xrayJsonTemplateUuid": ""}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			w.WriteHeader(401)
+			return
+		}
+		var data any
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/hosts/" + pointID:
+			data = host
+		case "GET /api/subscription-templates":
+			data = map[string]any{"templates": []any{tmpl}}
+		case "GET /api/subscription-templates/" + templateID:
+			data = tmpl
+		case "PATCH /api/hosts":
+			var body struct {
+				Template string `json:"xrayJsonTemplateUuid"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			host["xrayJsonTemplateUuid"] = body.Template
+			data = host
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"response": data})
+	}))
+	defer up.Close()
+	if _, err := p.app.db.Exec("INSERT INTO remnawave_connections(id,name,project_id,api_url,api_token_encrypted) VALUES ('rw','Fixture','pa',$1,'fixture')", up.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.app.db.Exec(`UPDATE connection_bundles SET active_version_id='draft' WHERE id='flow';
+	INSERT INTO flow_generated_resources VALUES ('aaaaaaaa-0000-4000-8000-000000000001','flow','draft','remnawave_host','managed_by_flow_builder','{"connection_id":"rw","local_ref":"block","role":"standard","name":"Fixture"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if w := panel("GET", route, ""); !strings.Contains(w.Body.String(), pointID) {
+		t.Fatal(w.Body)
+	}
+	path := route + "/" + pointID
+	read := func() map[string]any {
+		var ed map[string]any
+		if err := json.Unmarshal(panel("GET", path, "").Body.Bytes(), &ed); err != nil {
+			t.Fatal(err)
+		}
+		return ed
+	}
+	ed := read()
+	if ed["source"] != templateID || ed["document"] == nil {
+		t.Fatal(ed)
+	}
+	body, _ := json.Marshal(map[string]any{"mode": "bind", "revision": ed["revision"], "template": templateID})
+	panel("PUT", path, string(body))
+	ed = read()
+	if ed["actual"] != templateID || ed["pinned"] != templateID {
+		t.Fatal(ed)
 	}
 }
 
