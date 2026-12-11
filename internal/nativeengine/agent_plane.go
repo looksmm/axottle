@@ -279,15 +279,15 @@ func (p *AgentPlane) handleIdentity(w http.ResponseWriter, r *http.Request) {
 
 func (p *AgentPlane) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		EnrollmentToken string          `json:"enrollment_token"`
-		Hostname        string          `json:"hostname"`
-		Arch            string          `json:"arch"`
-		OSFamily        string          `json:"os_family"`
-		OSDistro        string          `json:"os_distro"`
-		OSVersion       string          `json:"os_version"`
-		KernelVersion   string          `json:"kernel_version"`
-		AgentVersion    string          `json:"agent_version"`
-		Capabilities    map[string]any  `json:"capabilities"`
+		EnrollmentToken string         `json:"enrollment_token"`
+		Hostname        string         `json:"hostname"`
+		Arch            string         `json:"arch"`
+		OSFamily        string         `json:"os_family"`
+		OSDistro        string         `json:"os_distro"`
+		OSVersion       string         `json:"os_version"`
+		KernelVersion   string         `json:"kernel_version"`
+		AgentVersion    string         `json:"agent_version"`
+		Capabilities    map[string]any `json:"capabilities"`
 	}
 	if err := decodeJSONLimit(r, &req, 64<<10); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid enrollment payload"})
@@ -716,7 +716,7 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 		FROM agent_tasks WHERE id = $1`, taskID,
 	).Scan(&currentStatus, &kind, &taskNodeID, &taskConnID)
 	if errors.Is(err, sql.ErrNoRows) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
+		writeJSON(w, http.StatusGone, map[string]string{"error": "task no longer exists"})
 		return
 	}
 	if err != nil {
@@ -744,7 +744,7 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 	if body.FinishedAt != nil && !body.FinishedAt.IsZero() {
 		finishedAt = body.FinishedAt.UTC()
 	}
-	_, err = p.db.ExecContext(ctx, `
+	updated, err := p.db.ExecContext(ctx, `
 		UPDATE agent_tasks
 		SET status = $2,
 		    agent_id = $3,
@@ -752,12 +752,16 @@ func (p *AgentPlane) handleTaskResult(w http.ResponseWriter, r *http.Request, ta
 		    error_message = $5,
 		    finished_at = $6,
 		    updated_at = now()
-		WHERE id = $1`,
+		WHERE id = $1 AND status NOT IN ('succeeded','failed','canceled')`,
 		taskID, status, ident.ID, resJSON, errMsg, finishedAt,
 	)
 	if err != nil {
 		log.Printf("native-agent task result update failed id=%s: %v", taskID, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save task result"})
+		return
+	}
+	if n, _ := updated.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusGone, map[string]string{"error": "task no longer pending"})
 		return
 	}
 
