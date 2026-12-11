@@ -171,3 +171,11 @@ func TestNativeHAProxyDrainedIPv6AndBandwidth(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
+
+func TestServiceJournalEntries(t *testing.T) {
+	entries, err := parseSystemJournal([]byte(`{"__REALTIME_TIMESTAMP":"1700000000000000","PRIORITY":"5","MESSAGE":"service ready"}
+{"__REALTIME_TIMESTAMP":"1700000000000001","PRIORITY":"3","MESSAGE":"password=synthetic"}`))
+	if err != nil || len(entries) != 2 || entries[0].Message != "service ready" || entries[0].Timestamp.IsZero() || entries[1].Priority != 3 || entries[1].Message != "[redacted]" {
+		t.Fatal(entries, err)
+	}
+}

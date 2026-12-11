@@ -151,7 +151,7 @@ func (a *APIPlane) handleSystemd(w http.ResponseWriter, r *http.Request, nodeID 
 			writeJSON(w, 400, map[string]string{"error": "service name required"})
 			return
 		}
-		kind = "logs.tail"
+		kind = "systemd.journal"
 		lines := 100
 		if raw := r.URL.Query().Get("lines"); raw != "" {
 			n, err := strconv.Atoi(raw)
@@ -161,7 +161,14 @@ func (a *APIPlane) handleSystemd(w http.ResponseWriter, r *http.Request, nodeID 
 			}
 			lines = n
 		}
-		payload = map[string]any{"source": "systemd:" + unit, "lines": lines}
+		since, priority := r.URL.Query().Get("since"), r.URL.Query().Get("priority")
+		if since == "" {
+			since = "1h"
+		}
+		if priority == "" {
+			priority = "all"
+		}
+		payload = map[string]any{"unit": unit, "since": since, "priority": priority, "lines": lines}
 	}
 	var report map[string]any
 	if unit == "" {
@@ -190,17 +197,20 @@ func (a *APIPlane) handleSystemd(w http.ResponseWriter, r *http.Request, nodeID 
 		}
 		report = result
 	}
-	if !journal {
-		ts, err := time.Parse(time.RFC3339, strField(report, "captured_at"))
-		if err != nil || ts.IsZero() {
-			writeJSON(w, 502, map[string]string{"error": "Некорректная дата снимка systemd."})
+	ts, err := time.Parse(time.RFC3339, strField(report, "captured_at"))
+	if err != nil || ts.IsZero() {
+		writeJSON(w, 502, map[string]string{"error": "Некорректная дата снимка systemd."})
+		return
+	}
+	if journal {
+		if _, ok := report["entries"].([]any); !ok {
+			writeJSON(w, 502, map[string]string{"error": "В ответе агента отсутствует журнал службы."})
 			return
 		}
-		if unit == "" {
-			if _, ok := report["units"].([]any); !ok {
-				writeJSON(w, 502, map[string]string{"error": "В снимке systemd отсутствует список служб."})
-				return
-			}
+	} else if unit == "" {
+		if _, ok := report["units"].([]any); !ok {
+			writeJSON(w, 502, map[string]string{"error": "В снимке systemd отсутствует список служб."})
+			return
 		}
 	}
 	writeJSON(w, 200, report)

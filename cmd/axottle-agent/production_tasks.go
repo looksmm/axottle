@@ -185,6 +185,8 @@ func executeProductionTask(ctx context.Context, t productionTask, policy nativeP
 		result.Result, err = inspectHAProxy(ctx, t.Payload)
 	case "systemd.inspect":
 		result.Result, err = inspectSystemd(ctx, t.Payload, policy)
+	case "systemd.journal":
+		result.Result, err = readSystemJournal(ctx, t.Payload, policy)
 	case "systemd.action":
 		result.Result, err = changeSystemd(ctx, policy, t)
 	case "service.status":

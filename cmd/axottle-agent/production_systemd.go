@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -175,4 +176,106 @@ func inspectSystemd(ctx context.Context, raw json.RawMessage, policy nativePolic
 		return nil, e
 	}
 	return systemInventory{time.Now().UTC(), parseUnitInventory(loaded, files)}, nil
+}
+
+type systemJournalEntry struct {
+	Timestamp time.Time `json:"timestamp"`
+	Priority  int       `json:"priority"`
+	Message   string    `json:"message"`
+}
+
+func readSystemJournal(ctx context.Context, payload json.RawMessage, policy nativePolicy) (map[string]any, error) {
+	var req struct {
+		Unit, Since, Priority string
+		Lines                 int
+	}
+	if strictTask(payload, &req) != nil || !serviceName(req.Unit) || req.Lines < 1 || req.Lines > 300 {
+		return nil, errors.New("invalid systemd journal request")
+	}
+	if !slices.Contains(logSources, "systemd:"+req.Unit) && len(policy.SystemdActions[req.Unit]) == 0 {
+		return nil, errors.New("systemd journal is not enabled for this service")
+	}
+	period, ok := map[string]string{"15m": "15 minutes ago", "1h": "1 hour ago", "24h": "24 hours ago"}[req.Since]
+	if !ok {
+		return nil, errors.New("unsupported journal period")
+	}
+	args := []string{"--quiet", "--no-pager", "--output=json", "--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP", "--since", period, "--lines", strconv.Itoa(req.Lines), "--unit", req.Unit}
+	if req.Priority != "all" {
+		level, ok := map[string]string{"warning": "warning", "warnings": "warning", "err": "err", "error": "err", "errors": "err", "3": "err", "4": "warning"}[req.Priority]
+		if !ok {
+			return nil, errors.New("unsupported journal priority")
+		}
+		args = append(args, "--priority", level)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	cmd.WaitDelay = time.Second
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/usr/sbin:/bin:/sbin"}
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		return nil, errors.New("journalctl unavailable")
+	}
+	const limit = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(pipe, limit+1))
+	if err != nil || len(raw) > limit {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, errors.New("incomplete or oversized journal result")
+	}
+	if err = cmd.Wait(); err != nil {
+		return nil, errors.New("cannot read service journal")
+	}
+	entries, err := parseSystemJournal(raw)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"captured_at": time.Now().UTC(), "unit": req.Unit, "entries": entries, "truncated": len(entries) == req.Lines}, nil
+}
+
+func parseSystemJournal(raw []byte) ([]systemJournalEntry, error) {
+	entries := []systemJournalEntry{}
+	redactPEM := false
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte{'\n'}) {
+		if len(line) == 0 {
+			continue
+		}
+		var row struct {
+			TS       string `json:"__REALTIME_TIMESTAMP"`
+			Priority string
+			Message  json.RawMessage
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return nil, errors.New("invalid journal entry")
+		}
+		us, err := strconv.ParseInt(row.TS, 10, 64)
+		if err != nil || us <= 0 {
+			return nil, errors.New("invalid journal timestamp")
+		}
+		level, err := strconv.Atoi(row.Priority)
+		if err != nil || level < 0 || level > 7 {
+			return nil, errors.New("invalid journal priority")
+		}
+		var message string
+		if err := json.Unmarshal(row.Message, &message); err != nil {
+			message = "[binary message]"
+		}
+		lower := strings.ToLower(message)
+		if strings.Contains(lower, "-----begin ") {
+			redactPEM = true
+		}
+		if redactPEM {
+			message = "[redacted]"
+		}
+		if strings.Contains(lower, "-----end ") {
+			redactPEM = false
+		}
+		var safe logWindow
+		_, _ = safe.Write([]byte(message))
+		entries = append(entries, systemJournalEntry{time.UnixMicro(us).UTC(), level, safe.text()})
+	}
+	return entries, nil
 }
