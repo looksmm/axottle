@@ -76,6 +76,7 @@ func TestRestoreCompileAndApply(t *testing.T) {
 	api := nativeengine.NewAPIPlane(db, nil)
 	service := LocalReality{Database: db}
 	var observedPort atomic.Int32
+	var hostPositionNow atomic.Int32
 	var mutations atomic.Int32
 	var disconnect atomic.Pointer[context.CancelFunc]
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +85,11 @@ func TestRestoreCompileAndApply(t *testing.T) {
 		}
 		var result any = map[string]any{}
 		switch r.Method + " " + r.URL.Path {
-		case "GET /api/internal-squads", "GET /api/config-profiles", "GET /api/nodes/remote", "PATCH /api/nodes", "GET /api/subscription-templates", "PATCH /api/subscription-templates":
+		case "GET /api/internal-squads":
+			result = map[string]any{"internalSquads": []map[string]string{{"uuid": "selected"}, {"uuid": "other"}}}
+		case "GET /api/internal-squads/selected":
+			result = map[string]any{"uuid": "selected", "inbounds": []map[string]string{{"uuid": "inbound"}}}
+		case "GET /api/config-profiles", "GET /api/nodes/remote", "PATCH /api/nodes", "GET /api/subscription-templates", "PATCH /api/subscription-templates":
 		case "POST /api/subscription-templates":
 			result = map[string]any{"uuid": "template"}
 		case "POST /api/config-profiles":
@@ -99,16 +104,51 @@ func TestRestoreCompileAndApply(t *testing.T) {
 			result = map[string]any{"uuid": "profile", "inbounds": []map[string]string{{"uuid": "inbound", "tag": input.Config.Inbounds[0].Tag}}}
 		case "GET /api/hosts":
 			result = []any{}
+			if pos := hostPositionNow.Load(); pos != 0 {
+				result = []any{map[string]any{"uuid": "host", "viewPosition": pos}, map[string]any{"uuid": "other", "viewPosition": 2}}
+			}
+		case "POST /api/hosts/actions/reorder":
+			var body struct{ Hosts []hostPosition }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Hosts) != 1 || body.Hosts[0] != (hostPosition{"host", 1}) {
+				t.Error("must restore just the manually ordered host")
+				w.WriteHeader(400)
+				return
+			}
+			hostPositionNow.Store(1)
+			result = map[string]bool{"isUpdated": true}
 		case "POST /api/hosts", "PATCH /api/hosts":
 			var host struct {
-				Port        int
-				Fingerprint string
+				Port           int
+				Fingerprint    string
+				InternalSquads json.RawMessage
+				ViewPosition   json.RawMessage
 			}
 			if err := json.NewDecoder(r.Body).Decode(&host); err != nil {
 				t.Error(err)
 			}
 			if host.Fingerprint != "edge" {
 				t.Errorf("wrong published fingerprint %q", host.Fingerprint)
+			}
+			if host.ViewPosition != nil {
+				t.Error("order is not a host write property")
+			}
+			if r.Method == "POST" {
+				if host.InternalSquads != nil {
+					t.Error("unexpected filter for unassigned Flow")
+				}
+				if !hostPositionNow.CompareAndSwap(0, 1) {
+					t.Error("existing host was recreated")
+				}
+			} else {
+				var squads struct {
+					Mode   string
+					Squads []string
+				}
+				if err := json.Unmarshal(host.InternalSquads, &squads); err != nil || squads.Mode != "ALLOW_ONLY" || len(squads.Squads) != 1 || squads.Squads[0] != "selected" {
+					t.Error("host update must only allow the selected squad")
+				}
+				// Simulate Remnawave moving an existing host to the end on save.
+				hostPositionNow.Store(298)
 			}
 			observedPort.Store(int32(host.Port))
 			// Remnawave has the host but the original browser request ends
@@ -173,6 +213,9 @@ func TestRestoreCompileAndApply(t *testing.T) {
 		port       int
 	}{{"discard-draft", "{}", 8443}, {"rollback", `{"version_id":"older"}`, 9443}} {
 		root := "connection-units/flow/"
+		if tc.path == "rollback" {
+			fixtureSQL(t, db, "UPDATE connection_bundles SET internal_squad_id='selected' WHERE id='flow'")
+		}
 		w := httptest.NewRecorder()
 		if !api.Handle(w, fixtureRequest("POST", root+tc.path, tc.body)) || w.Code != 200 {
 			t.Fatalf("%s: %d %s", tc.path, w.Code, w.Body.String())
@@ -225,7 +268,7 @@ func TestRestoreCompileAndApply(t *testing.T) {
 		service.SharedTransitApply(w, req.WithContext(ctx), read, http.NotFoundHandler())
 		disconnected := ctx.Err() != nil
 		cancel()
-		if !disconnected || w.Code != 200 || int(observedPort.Load()) != tc.port {
+		if !disconnected || w.Code != 200 || int(observedPort.Load()) != tc.port || hostPositionNow.Load() != 1 {
 			t.Fatalf("apply after %s: %d port=%d %s", tc.path, w.Code, observedPort.Load(), w.Body.String())
 		}
 		// The client saw a disconnect. Retrying the same plan must recover

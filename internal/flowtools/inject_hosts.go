@@ -49,6 +49,7 @@ type remnaHostSummary struct {
 	TemplateUUID string `json:"xrayJsonTemplateUuid"`
 	IsDisabled   bool   `json:"isDisabled"`
 	UUID         string `json:"uuid"`
+	ViewPosition *int   `json:"viewPosition"`
 	Remark       string `json:"remark"`
 	IsHidden     bool   `json:"isHidden"`
 	VlessRouteID *int   `json:"vlessRouteId"`
@@ -787,15 +788,11 @@ func reconcileConfiguratorClientDelivery(
 	flowID string,
 	mode string,
 	bundle bundleMeta,
-	allSquads []string,
+	existingHosts []remnaHostSummary,
 	topo injectTopology,
 	clientTransport clientTransportSpec,
 ) (templateUUID string, hiddenCount int, err error) {
 	prefix := injectHostPrefix(flowID)
-	existingHosts, err := rw.listHosts(ctx)
-	if err != nil {
-		return "", 0, fmt.Errorf("remnawave list hosts: %w", err)
-	}
 	existingByRemark := map[string]remnaHostSummary{}
 	for _, h := range existingHosts {
 		if h.IsHidden && strings.HasPrefix(h.Remark, prefix) {
@@ -811,7 +808,6 @@ func reconcileConfiguratorClientDelivery(
 			p.Fingerprint = clientTransport.Fingerprint
 		}
 		p.IncludeSquadID = bundle.InternalSquadID
-		p.AllSquadIDs = allSquads
 		existingID := existingByRemark[remark].UUID
 		if _, err := rw.writeHost(ctx, existingID, p); err != nil {
 			return err

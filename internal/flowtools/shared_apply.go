@@ -501,18 +501,23 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		http:  &http.Client{Timeout: 20 * time.Second},
 	}
 
-	// Load existing Remnawave squads once (for Host EXCLUDE list AND transit service squad).
+	// Validate the assigned squad before changing any remote resources.
 	squadRefs, err := rw.listSquadRefs(ctx)
 	if err != nil {
 		return true, fmt.Errorf("remnawave list squads: %w", err)
 	}
-	allSquads := make([]string, 0, len(squadRefs))
+	squadFound := bundle.InternalSquadID == ""
 	transitSquadUUID := ""
 	for _, sq := range squadRefs {
-		allSquads = append(allSquads, sq.UUID)
+		if sq.UUID == bundle.InternalSquadID {
+			squadFound = true
+		}
 		if sq.Name == "axottle-transit" || (transitSquadUUID == "" && strings.HasPrefix(sq.Name, "axottle-cu-") && strings.HasSuffix(sq.Name, "-transit")) {
 			transitSquadUUID = sq.UUID
 		}
+	}
+	if !squadFound {
+		return true, errors.New("Remnawave не нашёл внутренний сквад, выбранный для этого Flow. Проверьте назначение сквада")
 	}
 
 	// Load all currently active transit inbounds in this project so we preserve existing keys/UUIDs.
@@ -568,6 +573,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	prevHostByNode, err := loadPreviousFlowHosts(ctx, s.Database, flow, connID)
 	if err != nil {
 		return true, fmt.Errorf("load previous Flow hosts: %w", err)
+	}
+	// Capture the operator's current ordering before any profile or host changes.
+	hostsBefore, err := rw.listHosts(ctx)
+	if err != nil {
+		return true, fmt.Errorf("remnawave list hosts: %w", err)
 	}
 	// Inspect all entries before modifying exit profiles or recording an apply.
 	draftPorts := draftGraphPorts(draftGraphRaw)
@@ -924,7 +934,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		})
 	}
 	topo := extractInjectTopology(entryProfile, entryOutbounds, entryRules, entryBalancers, activeTransit, nodesByID, relays, clientTransport, exitRouteByTag)
-	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, allSquads, topo, clientTransport)
+	templateUUID, hiddenCount, err := reconcileConfiguratorClientDelivery(ctx, rw, s.Database, flow, configMode, bundle, hostsBefore, topo, clientTransport)
 	if err != nil {
 		return true, fmt.Errorf("configure client delivery (%s): %w", configMode, err)
 	}
@@ -951,7 +961,6 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			InboundUUID:          pe.InboundUUID,
 			VlessRouteID:         routeID,
 			IncludeSquadID:       bundle.InternalSquadID,
-			AllSquadIDs:          allSquads,
 			IsHidden:             false,
 			XrayJSONTemplateUUID: templateUUID,
 		}
@@ -965,6 +974,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			return true, fmt.Errorf("remnawave upsert host: %w", err)
 		}
 		pe.HostUUID = hostUUID
+	}
+	if err := rw.restorePublicHostOrder(ctx, hostsBefore, pushed, prevHostByNode, routeID, configMode != ConfiguratorModeServerBalancer); err != nil {
+		return true, fmt.Errorf("remnawave restore host order: %w", err)
 	}
 
 	// 3. Commit applied state in PostgreSQL so Axottle UI shows "applied" and
@@ -2676,7 +2688,6 @@ type hostUpsertParams struct {
 	InboundUUID          string
 	VlessRouteID         int
 	IncludeSquadID       string
-	AllSquadIDs          []string
 	IsHidden             bool
 	XrayJSONTemplateUUID string
 }
@@ -2759,14 +2770,8 @@ func (c *remnawaveClient) writeHost(ctx context.Context, existingHostUUID string
 	if p.ServerDescription != "" {
 		payload["serverDescription"] = p.ServerDescription
 	}
-	if p.IncludeSquadID != "" && len(p.AllSquadIDs) > 0 {
-		exclude := make([]string, 0, len(p.AllSquadIDs))
-		for _, id := range p.AllSquadIDs {
-			if id != p.IncludeSquadID {
-				exclude = append(exclude, id)
-			}
-		}
-		payload["internalSquads"] = map[string]any{"mode": "EXCLUDE", "squads": exclude}
+	if p.IncludeSquadID != "" {
+		payload["internalSquads"] = map[string]any{"mode": "ALLOW_ONLY", "squads": []string{p.IncludeSquadID}}
 	}
 	if existingHostUUID != "" {
 		// A failed update might already have reached Remnawave. Never
