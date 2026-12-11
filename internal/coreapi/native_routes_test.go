@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -461,5 +462,33 @@ func TestAgentInventoryAndExpiredTaskDB(t *testing.T) {
 	}
 	if w := call(p.http, "POST", "/agent/v1/tasks/gone/result", `{"status":"succeeded"}`, token, ""); w.Code != 410 {
 		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func TestHealthPolicyWriteFailureDB(t *testing.T) {
+	p := openNativePanel(t)
+	const route = "/api/v1/health/settings"
+	first := call(p.http, "PATCH", route, `{"metrics_retention_days":5}`, p.owner, "")
+	if first.Code != 200 {
+		t.Fatal(first.Code, first.Body)
+	}
+	if _, err := p.app.db.Exec(`ALTER TABLE system_settings ADD CHECK(key<>'health.settings' OR (value_json->>'metrics_retention_days')::int<10)`); err != nil {
+		t.Fatal(err)
+	}
+	w := call(p.http, "PATCH", route, `{"metrics_retention_days":15}`, p.owner, "")
+	if w.Code != 503 {
+		t.Fatal(w.Code, w.Body)
+	}
+	w = call(p.http, "GET", route, "", p.owner, "")
+	var want, got map[string]any
+	if e := json.Unmarshal(first.Body.Bytes(), &want); e != nil {
+		t.Fatal(e)
+	}
+	if e := json.Unmarshal(w.Body.Bytes(), &got); e != nil || w.Code != 200 || !reflect.DeepEqual(got, want) {
+		t.Fatal(w.Code, w.Body, e)
+	}
+	var n int
+	if err := p.app.db.QueryRow("SELECT count(*) FROM audit_log WHERE action='health.settings.update' AND status='ok'").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 }
