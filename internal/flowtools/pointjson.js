@@ -229,7 +229,9 @@ async function pointEditor(box,flow){
   }
   async function start(){
     try{
-      const d=await xjApi(flow);if(!live())return;points=d.points;
+      const d=await xjApi(flow);if(!live())return;
+      if(!Array.isArray(d?.points)||d.points.some(p=>!p||typeof p.id!=='string'||!p.id))throw Error('Панель вернула некорректный список точек.');
+      points=d.points;controls.replaceChildren();panel.replaceChildren();say('');
       if(!points.length){summary.textContent='После публикации Flow здесь появятся его точки подписки.';return;}
       await load(points[0].id);
     }catch(e){if(live()){summary.textContent=e.message;controls.replaceChildren();xjButton(controls,'Обновить',start);}}

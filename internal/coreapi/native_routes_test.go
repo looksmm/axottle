@@ -401,3 +401,20 @@ func TestGraphRestoreReplacesCompilerDraftDB(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicPointJSONRouteDB(t *testing.T) {
+	p := graphPanel(t)
+	_, err := p.app.db.Exec(`CREATE TABLE remnawave_connections(id text primary key, project_id text,api_url text,api_token_encrypted text);
+	CREATE TABLE flow_generated_resources(resource_id text,bundle_id text,version_id text,resource_type text,ownership text,metadata_json jsonb)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/api/v1/connection-units/flow/xray-json", nil)
+	r.Header.Set("X-Axottle-Project", "pa")
+	r.Header.Set("Authorization", "Bearer "+p.owner)
+	w := httptest.NewRecorder()
+	p.http.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"points":[]`) {
+		t.Fatal(w.Code, w.Body)
+	}
+}

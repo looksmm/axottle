@@ -294,7 +294,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 	}
 	if rest, ok := strings.CutPrefix(p, "/api/v1/connection-units/"); ok {
 		parts := strings.Split(rest, "/")
-		if len(parts) >= 2 && agentIDPattern.MatchString(parts[0]) && parts[1] != "compile" && parts[1] != "compile-plan" && parts[1] != "apply" {
+		if len(parts) >= 2 && agentIDPattern.MatchString(parts[0]) && parts[1] != "compile" && parts[1] != "compile-plan" && parts[1] != "apply" && parts[1] != "xray-json" {
 			if _, ok := a.requireOperator(w, r); !ok {
 				return true
 			}
