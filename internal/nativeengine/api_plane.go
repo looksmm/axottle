@@ -416,14 +416,35 @@ func (a *APIPlane) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var hasInventory bool
-	if err := a.db.QueryRowContext(r.Context(), `SELECT to_regclass('nodes') IS NOT NULL`).Scan(&hasInventory); err != nil {
+	var hasInventory, hasConnections bool
+	if err := a.db.QueryRowContext(r.Context(), `SELECT to_regclass('nodes') IS NOT NULL, to_regclass('remnawave_connections') IS NOT NULL`).Scan(&hasInventory, &hasConnections); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "inventory unavailable"})
 		return
 	}
 	count := "0"
 	if hasInventory {
 		count = "(SELECT count(*) FROM nodes n WHERE n.project_id = p.id AND n.status <> 'removed')"
+	}
+	connByProject := map[string]map[string]any{}
+	if hasConnections {
+		if cRows, cErr := a.db.QueryContext(r.Context(), `
+			SELECT DISTINCT ON (project_id) project_id, id, coalesce(name,''), coalesce(api_url,''), coalesce(status,'unknown')
+			FROM remnawave_connections
+			WHERE coalesce(project_id,'') <> ''
+			ORDER BY project_id, created_at ASC`); cErr == nil {
+			for cRows.Next() {
+				var cProj, cID, cName, cURL, cStatus string
+				if cRows.Scan(&cProj, &cID, &cName, &cURL, &cStatus) == nil && cID != "" {
+					connByProject[cProj] = map[string]any{
+						"id":      cID,
+						"name":    cName,
+						"api_url": cURL,
+						"status":  cStatus,
+					}
+				}
+			}
+			_ = cRows.Close()
+		}
 	}
 	rows, err := a.db.QueryContext(r.Context(), `
 		SELECT p.id, p.name, coalesce(p.description,''), p.created_at, p.updated_at, `+count+` AS node_count
@@ -443,14 +464,19 @@ func (a *APIPlane) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		var createdAt, updatedAt time.Time
 		var nodeCount int
 		if rows.Scan(&id, &name, &desc, &createdAt, &updatedAt, &nodeCount) == nil {
-			list = append(list, map[string]any{
+			item := map[string]any{
 				"id":          id,
 				"name":        name,
 				"description": desc,
 				"node_count":  nodeCount,
 				"created_at":  createdAt,
 				"updated_at":  updatedAt,
-			})
+			}
+			if conn, ok := connByProject[id]; ok {
+				item["connection"] = conn
+				item["connection_id"] = conn["id"]
+			}
+			list = append(list, item)
 		}
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
@@ -480,14 +506,31 @@ func (a *APIPlane) handleGetProject(w http.ResponseWriter, r *http.Request, id s
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "project lookup failed"})
 		return
 	}
-	w.Header().Set("X-Axottle-Engine", "native-go")
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"id":          id,
 		"name":        name,
 		"description": desc,
 		"created_at":  createdAt,
 		"updated_at":  updatedAt,
-	})
+	}
+	var hasConnections bool
+	if a.db.QueryRowContext(r.Context(), `SELECT to_regclass('remnawave_connections') IS NOT NULL`).Scan(&hasConnections) == nil && hasConnections {
+		var cID, cName, cURL, cStatus string
+		if a.db.QueryRowContext(r.Context(), `
+			SELECT id, coalesce(name,''), coalesce(api_url,''), coalesce(status,'unknown')
+			FROM remnawave_connections WHERE project_id = $1 ORDER BY created_at ASC LIMIT 1`, id,
+		).Scan(&cID, &cName, &cURL, &cStatus) == nil && cID != "" {
+			out["connection"] = map[string]any{
+				"id":      cID,
+				"name":    cName,
+				"api_url": cURL,
+				"status":  cStatus,
+			}
+			out["connection_id"] = cID
+		}
+	}
+	w.Header().Set("X-Axottle-Engine", "native-go")
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (o *Operator) allowsResource(r *http.Request, projectID string) bool {

@@ -254,6 +254,8 @@ func (a *APIPlane) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		ServerDescription string         `json:"server_description"`
 		Mode              string         `json:"mode"`
 		InternalSquadID   string         `json:"internal_squad_id"`
+		GatewayLabel      string         `json:"gateway_label"`
+		GatewayVisibility string         `json:"gateway_visibility"`
 		BalancerSettings  map[string]any `json:"balancer_settings"`
 	}
 	if err := decodeJSONLimit(r, &req, 64<<10); err != nil || strings.TrimSpace(req.Name) == "" {
@@ -315,7 +317,15 @@ func (a *APIPlane) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create graph"})
 		return
 	}
-	gwData, _ := json.Marshal(map[string]any{"name": req.Name, "mode": mode, "role": "gateway_root", "visibility": "visible", "protocol_template": "vless_reality_vision"})
+	gwLabel := strings.TrimSpace(req.GatewayLabel)
+	if gwLabel == "" {
+		gwLabel = strings.TrimSpace(req.Name)
+	}
+	gwVis := strings.TrimSpace(req.GatewayVisibility)
+	if gwVis != "hidden" && gwVis != "internal" {
+		gwVis = "visible"
+	}
+	gwData, _ := json.Marshal(map[string]any{"name": gwLabel, "mode": mode, "role": "gateway_root", "visibility": gwVis, "protocol_template": "vless_reality_vision"})
 	_, _ = tx.ExecContext(ctx, `
 		INSERT INTO flow_blocks (id, bundle_id, graph_id, type, position_x, position_y, data_json, status, created_at, updated_at)
 		VALUES ($1, $2, $3, 'gateway_root', 80, 260, $4::jsonb, 'ok', now(), now()),

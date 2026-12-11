@@ -144,7 +144,11 @@ func (a *APIPlane) resolveRemnawaveConn(ctx context.Context, projectID, connID s
 }
 
 func fetchRemnawaveJSON(ctx context.Context, apiURL, token, endpoint string) (map[string]any, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+endpoint, nil)
+	base := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if strings.HasPrefix(endpoint, "/api/") && strings.HasSuffix(base, "/api") {
+		base = strings.TrimSuffix(base, "/api")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -217,7 +221,7 @@ func (a *APIPlane) handleRemnawaveInternalSquads(w http.ResponseWriter, r *http.
 							usersCount = int(mc)
 						}
 					}
-					squads = append(squads, map[string]any{
+					sqObj := map[string]any{
 						"id":             uuid,
 						"uuid":           uuid,
 						"name":           name,
@@ -225,7 +229,11 @@ func (a *APIPlane) handleRemnawaveInternalSquads(w http.ResponseWriter, r *http.
 						"inbounds_count": inboundsCount,
 						"members_count":  usersCount,
 						"inbounds":       m["inbounds"],
-					})
+					}
+					if info, ok := m["info"].(map[string]any); ok {
+						sqObj["info"] = info
+					}
+					squads = append(squads, sqObj)
 				}
 			}
 		}
@@ -237,9 +245,11 @@ func (a *APIPlane) handleRemnawaveInternalSquads(w http.ResponseWriter, r *http.
 		"squads":          squads,
 		"items":           squads,
 	}
-	rwCacheMu.Lock()
-	rwCache[cacheKey] = rwCacheEntry{data: out, expiresAt: time.Now().Add(30 * time.Second)}
-	rwCacheMu.Unlock()
+	if err == nil && code == http.StatusOK {
+		rwCacheMu.Lock()
+		rwCache[cacheKey] = rwCacheEntry{data: out, expiresAt: time.Now().Add(30 * time.Second)}
+		rwCacheMu.Unlock()
+	}
 
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, out)
