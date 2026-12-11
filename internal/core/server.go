@@ -2,12 +2,12 @@
 package core
 
 import (
- "github.com/looksmm/axottle/internal/secretstore"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/looksmm/axottle/internal/secretstore"
 	"io"
 	"log"
 	"net/http"
@@ -35,7 +35,7 @@ import (
 )
 
 type Config struct {
- Secrets *secretstore.Service
+	Secrets        *secretstore.Service
 	SourceEngine   bool
 	Version        string
 	EngineSocket   string
@@ -47,22 +47,22 @@ type Config struct {
 }
 
 type Server struct {
-	healthPolls     healthPolls
-	config          Config
-	engine          *enginebridge.Client
-	proxy           http.Handler
-	trustedProxies  []netip.Prefix
-	probeMu         sync.Mutex
-	statusMu        sync.Mutex
-	statusUntil     time.Time
-	statusErr       error
-	statusDatabase  bool
-	verifiedSocket  os.FileInfo
-	verifiedUntil   time.Time
-	regionChecks    flowtools.RegionChecks
-	localReality    flowtools.LocalReality
-	listenerWorkers nodediag.ListenerWorkers
-	agentPolicies   flowtools.AgentPolicies
+	healthPolls       healthPolls
+	config            Config
+	engine            *enginebridge.Client
+	proxy             http.Handler
+	trustedProxies    []netip.Prefix
+	probeMu           sync.Mutex
+	statusMu          sync.Mutex
+	statusUntil       time.Time
+	statusErr         error
+	statusDatabase    bool
+	verifiedSocket    os.FileInfo
+	verifiedUntil     time.Time
+	regionChecks      flowtools.RegionChecks
+	localReality      flowtools.LocalReality
+	listenerWorkers   nodediag.ListenerWorkers
+	agentPolicies     flowtools.AgentPolicies
 	pointJSON         *pointjson.Service
 	database          *sql.DB
 	agentPlane        *nativeengine.AgentPlane
@@ -110,7 +110,7 @@ func New(cfg Config) (*Server, error) {
 		s.database.SetConnMaxIdleTime(2 * time.Minute)
 		s.localReality.Database = s.database
 		s.localReality.Secrets = cfg.Secrets
-		s.pointJSON = pointjson.New(s.database,cfg.Secrets)
+		s.pointJSON = pointjson.New(s.database, cfg.Secrets)
 		s.agentPlane = nativeengine.NewAgentPlane(s.database, func(ctx context.Context, taskID, kind, status string) {
 			if status == "succeeded" && kind == "cert.issue" {
 				flowtools.SyncCertStatusForTask(ctx, s.database, taskID)
@@ -375,7 +375,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		agentupdates.Serve(w, r)
 		return
 	}
-	if r.URL.Path=="/axottle-assets/provider-icon"{serveProviderIcon(w,r);return}
+	if r.URL.Path == "/axottle-assets/provider-icon" {
+		serveProviderIcon(w, r)
+		return
+	}
 	if r.URL.Path == "/axottle-assets/operations.css" {
 		flowtools.Styles(w, r)
 		return
@@ -393,9 +396,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.engine == nil && (r.URL.Path == "/api/v1/backup-restore/status" || strings.HasPrefix(r.URL.Path, "/api/v1/backups/")) {
-		w.Header().Set("Content-Type","application/json")
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error":"backup service unavailable"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "backup service unavailable"})
 		return
 	}
 	if s.config.Application != nil && commonAPIRoute(r.URL.Path) {
@@ -701,7 +704,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}).ServeHTTP(w, request)
 		return
 	}
-	if request.Method=="GET" && providerChunk(request.URL.Path){request.Header.Set("Accept-Encoding","identity");request.Header.Del("If-None-Match");request.Header.Del("If-Modified-Since");s.engine.ProjectedProxy(projectProviderChunk).ServeHTTP(w,request);return}
+	if request.Method == "GET" && providerChunk(request.URL.Path) {
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Del("If-None-Match")
+		request.Header.Del("If-Modified-Since")
+		s.engine.ProjectedProxy(projectProviderChunk).ServeHTTP(w, request)
+		return
+	}
 	if flowtools.Document(request) {
 		wantGzip := flowtools.AcceptsGzip(request)
 		request.Header.Set("Accept-Encoding", "identity")

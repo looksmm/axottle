@@ -1806,12 +1806,12 @@ func (a *APIPlane) handleCreateNodeEnrollmentToken(w http.ResponseWriter, r *htt
 	cmd := "curl -fsSL " + panelURL + "/install/axottle-agent.sh | AXE_URL=" + panelURL + " AXE_TOKEN=" + rawTok + " AXE_ROLE=node bash"
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":              tokID,
-		"node_id":         nodeID,
-		"token":           rawTok,
+		"id":               tokID,
+		"node_id":          nodeID,
+		"token":            rawTok,
 		"enrollment_token": rawTok,
-		"expires_at":      expires,
-		"install_command": cmd,
+		"expires_at":       expires,
+		"install_command":  cmd,
 	})
 }
 

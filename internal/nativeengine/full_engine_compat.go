@@ -107,8 +107,10 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 			return true
 		}
 		pid, allowed := a.requireProject(w, r, op)
-	if !allowed { return true }
-		a.refreshAgentFreshness(r.Context(),pid)
+		if !allowed {
+			return true
+		}
+		a.refreshAgentFreshness(r.Context(), pid)
 		synced := a.syncRemnawaveNodesSnapshot(r.Context(), pid, true)
 		w.Header().Set("X-Axottle-Engine", "native-go")
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -342,7 +344,7 @@ func (a *APIPlane) handleFullEngineCompat(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled": false, "configured": false, "installed": false, "status": "not_installed",
 			"installation": map[string]any{"status": "not_installed"},
-			"nodes": []any{}, "cloudflare_zones": []any{}, "items": []any{},
+			"nodes":        []any{}, "cloudflare_zones": []any{}, "items": []any{},
 		})
 		return true
 	case p == "/api/v1/support/channels" || p == "/api/v1/support/account-channels" || p == "/api/v1/support/forum/rejections":
