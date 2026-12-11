@@ -318,7 +318,8 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 	_ = json.Unmarshal([]byte(rwRawJSON), &rwRaw)
 
 	// Reconcile Remnawave live status & active inbounds from remnawave_nodes_snapshot.raw_json
-	rwHasActiveInbounds := false
+	hasFlow := len(activeFlows) > 0
+	inUse := hasFlow
 	if len(rwRaw) > 0 {
 		if isDis, ok := rwRaw["isDisabled"].(bool); ok && isDis {
 			rwStatus = "disabled"
@@ -330,8 +331,16 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 			}
 		}
 		if cp, ok := rwRaw["configProfile"].(map[string]any); ok {
-			if inbs, ok := cp["activeInbounds"].([]any); ok && len(inbs) > 0 {
-				rwHasActiveInbounds = true
+			inbounds, _ := cp["activeInbounds"].([]any)
+			for _, inbound := range inbounds {
+				id, _ := inbound.(string)
+				if ref, ok := inbound.(map[string]any); ok {
+					id = strField(ref, "uuid")
+				}
+				if strings.TrimSpace(id) != "" {
+					inUse = true
+					break
+				}
 			}
 			if cfgProfUUID == "" {
 				if pu := strField(cp, "activeConfigProfileUuid"); pu != "" {
@@ -343,7 +352,6 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 
 	// Active and standby can predate the current configuration. Reconcile them
 	// on read while preserving explicit traffic overrides.
-	hasFlow := len(activeFlows) > 0
 	switch trafficSt {
 	case "", "standby", "active":
 		switch {
@@ -351,7 +359,7 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 			trafficSt = "disabled"
 		case isDrained:
 			trafficSt = "draining"
-		case hasFlow || (rwHasActiveInbounds && rwStatus == "connected"):
+		case inUse:
 			trafficSt = "active"
 		case trafficSt != "" || agStatus == "online" || rwStatus == "connected":
 			trafficSt = "standby"
@@ -436,7 +444,7 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 		"connection_id":                  connID,
 		"status":                         status,
 		"traffic_status":                 trafficSt,
-		"in_use":                         hasFlow || rwHasActiveInbounds,
+		"in_use":                         inUse,
 		"flows":                          activeFlows,
 		"connection_units":               activeFlows,
 		"is_suppressed":                  isSuppressed,

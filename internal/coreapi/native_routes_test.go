@@ -592,7 +592,12 @@ func TestPublicNodeTrafficListAndDetailDB(t *testing.T) {
 	INSERT INTO projects(id,name) VALUES ('pa','A');
 	INSERT INTO nodes(id,project_id,name,status,traffic_status,agent_status,location_json)
 	VALUES ('applied','pa','Applied','active','standby','online','{"provider":"dhost.su","provider_id":"dhost-su"}'),
-	('draft','pa','Draft','active','standby','online','{"provider":"QWINS","provider_id":"qwins-hoster"}');
+	('draft','pa','Draft','active','standby','online','{"provider":"QWINS","provider_id":"qwins-hoster"}'),
+	('bound','pa','Bound','active','standby','offline','{}');
+	INSERT INTO remnawave_connections VALUES ('rw','pa');
+	UPDATE nodes SET remnawave_node_id='bound-rw', connection_id='rw' WHERE id='bound';
+	INSERT INTO remnawave_nodes_snapshot VALUES ('rw','bound-rw','disconnected',
+	'{"isConnected":false,"configProfile":{"activeConfigProfileUuid":"p1","activeInbounds":[{"uuid":"in1"}]}}',now());
 	INSERT INTO connection_bundles VALUES ('flow','Flow');
 	INSERT INTO node_config_contributions VALUES ('applied','flow','entry','active'),('draft','flow','entry','draft')`)
 	if err != nil {
@@ -601,24 +606,36 @@ func TestPublicNodeTrafficListAndDetailDB(t *testing.T) {
 	type node struct {
 		ID       string
 		Traffic  string `json:"traffic_status"`
+		InUse    bool   `json:"in_use"`
+		Remna    string `json:"remnawave_status"`
 		Location map[string]any
 	}
 	w := call(p.http, "GET", "/api/v1/nodes?project_id=pa", "", p.owner, "")
 	var list struct{ Nodes []node }
-	if err = json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != 200 || len(list.Nodes) != 2 {
+	if err = json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != 200 || len(list.Nodes) != 3 {
 		t.Fatal(w.Code, w.Body, err)
 	}
+	expected := map[string]struct{ traffic, domain string }{
+		"applied": {"active", "dhost.su"},
+		"draft":   {"standby", "qwins.co"},
+		"bound":   {"active", ""},
+	}
 	for _, n := range list.Nodes {
-		want := "standby"
-		domain := "qwins.co"
-		if n.ID == "applied" {
-			want = "active"
-			domain = "dhost.su"
+		want, ok := expected[n.ID]
+		if !ok {
+			t.Fatalf("unexpected node %q", n.ID)
 		}
+		delete(expected, n.ID)
 		w = call(p.http, "GET", "/api/v1/nodes/"+n.ID+"?project_id=pa", "", p.owner, "")
 		var detail node
-		if err = json.Unmarshal(w.Body.Bytes(), &detail); err != nil || w.Code != 200 || n.Traffic != want || detail.Traffic != want || detail.Location["provider_logo_url"] != "/axottle-assets/provider-icon?domain="+domain {
-			t.Fatal(n, w.Code, w.Body, err)
+		if err = json.Unmarshal(w.Body.Bytes(), &detail); err != nil || w.Code != 200 || n.Traffic != want.traffic || detail.Traffic != want.traffic || n.InUse != (want.traffic == "active") || detail.InUse != n.InUse {
+			t.Fatal(n.ID, n.Traffic, detail.Traffic, n.InUse, detail.InUse, w.Code, err)
+		}
+		if n.ID == "bound" && (n.Remna != "disconnected" || detail.Remna != n.Remna) {
+			t.Fatal("bound node connectivity", n.Remna, detail.Remna)
+		}
+		if want.domain != "" && detail.Location["provider_logo_url"] != "/axottle-assets/provider-icon?domain="+want.domain {
+			t.Fatal(n.ID, detail.Location)
 		}
 	}
 }

@@ -374,6 +374,7 @@ func TestNodeSummaryTrafficStatus(t *testing.T) {
 	}{
 		{"applied flow", nodeTrafficTestRow{stored: "standby", activeFlows: applied}, "active", true, "В трафике"},
 		{"bound inbound", nodeTrafficTestRow{stored: "standby", snapshot: bound}, "active", true, "В трафике"},
+		{"empty inbound references", nodeTrafficTestRow{stored: "standby", snapshot: `{"isConnected":true,"configProfile":{"activeInbounds":[null," ",{},{"uuid":""}]}}`}, "standby", false, "В резерве"},
 		{"online without applied configuration", nodeTrafficTestRow{stored: "standby", activeFlows: "[]", snapshot: connected}, "standby", false, "В резерве"},
 		{"last assignment removed", nodeTrafficTestRow{stored: "active", activeFlows: "[]", snapshot: connected}, "standby", false, "В резерве"},
 		{"drained pool member", nodeTrafficTestRow{stored: "standby", activeFlows: applied, drained: true}, "draining", true, "Выводится"},
