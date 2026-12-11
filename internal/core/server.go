@@ -405,6 +405,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveApplication(w, request)
 		return
 	}
+	hasBackend := s.engine != nil || s.database != nil
+	// The Settings card and the updater share the signed fork channel.
+	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
+		return
+	}
 	if s.apiPlane != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
 		if strings.HasSuffix(r.URL.Path, "/tasks/sync") {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
@@ -413,7 +418,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hasBackend := s.engine != nil || s.database != nil
 	if hasBackend && strings.HasPrefix(r.URL.Path, "/agent-policy/v1/listener-worker/") {
 		s.listenerWorkers.Serve(w, request, s.listenerWorkerIdentity)
 		return
@@ -439,9 +443,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasBackend && (strings.HasPrefix(r.URL.Path, "/agent-policy/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/flow-tools/agent-policy/")) {
 		s.agentPolicies.Serve(w, request, s.readJSON)
-		return
-	}
-	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/panel/") && flowtools.PanelRoute(w, request, s.readJSON) {
 		return
 	}
 	if hasBackend && strings.HasPrefix(r.URL.Path, "/api/v1/connection-units/") {

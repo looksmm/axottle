@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/looksmm/axottle/internal/core"
+	"github.com/looksmm/axottle/internal/flowtools"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -619,5 +620,26 @@ func TestPublicNodeTrafficListAndDetailDB(t *testing.T) {
 		if err = json.Unmarshal(w.Body.Bytes(), &detail); err != nil || w.Code != 200 || n.Traffic != want || detail.Traffic != want || detail.Location["provider_logo_url"] != "/axottle-assets/provider-icon?domain="+domain {
 			t.Fatal(n, w.Code, w.Body, err)
 		}
+	}
+}
+
+func TestPublicPanelVersionWithNativeAPI(t *testing.T) {
+	panel := openNativePanel(t)
+	oldBuild := flowtools.Build
+	flowtools.Build = "96"
+	t.Cleanup(func() { flowtools.Build = oldBuild })
+	w := call(panel.http, "GET", "/api/v1/panel/version", "", panel.owner, "")
+	var payload struct {
+		Current struct {
+			Version string `json:"current_version"`
+			Stamped bool
+		}
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &payload) != nil || payload.Current.Version != "flow-96" || !payload.Current.Stamped {
+		t.Fatalf("Settings cannot identify the installed Core: HTTP %d %s", w.Code, w.Body)
+	}
+	w = call(panel.http, "GET", "/api/v1/panel/check", "", panel.owner, "")
+	if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "POST" {
+		t.Fatalf("unexpected check handler: HTTP %d %s", w.Code, w.Body)
 	}
 }

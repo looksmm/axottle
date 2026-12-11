@@ -64,15 +64,31 @@ func tag(n int) string    { return "flow-" + strconv.Itoa(n) }
 func installedBuild() int { n, _ := strconv.Atoi(Build); return n }
 
 func versionInfo(s channelState) map[string]any {
-	available := s.Latest > installedBuild() && s.Status != "offline"
-	current := map[string]any{"stamped": true, "current_version": "flow-" + Build, "latest_version": tag(s.Latest),
-		"update_available": available, "can_apply": available && s.Status != "updating",
-		"latest": map[string]any{"version": tag(s.Latest), "type": "regular", "channel": "stable", "notes": repositoryURL + "/releases/tag/" + tag(s.Latest)}}
+	installed := installedBuild()
+	stamped := installed > 0
+	currentVersion := "dev"
+	if stamped {
+		currentVersion = tag(installed)
+	}
+	available := stamped && s.Latest > installed && s.Status != "offline"
+	current := map[string]any{"stamped": stamped, "current_version": currentVersion,
+		"update_available": available, "can_apply": available && s.Status == "available"}
+	info := map[string]any{
+		"build":   map[string]string{"release": "axottle@" + currentVersion, "commit": version.Commit, "dist": runtime.GOOS + "-" + runtime.GOARCH},
+		"current": current,
+	}
+	if s.Latest == 0 {
+		current["blocked_reason"] = "Состояние канала обновлений недоступно."
+		return info
+	}
+	latest := tag(s.Latest)
+	current["latest_version"] = latest
+	current["latest"] = map[string]any{"version": latest, "type": "regular", "channel": "stable", "notes": repositoryURL + "/releases/tag/" + latest}
 	if s.Status == "offline" {
 		current["blocked_reason"] = "GitHub недоступен. Повторите проверку позже."
 	}
-	return map[string]any{"build": map[string]string{"release": "axottle@flow-" + Build, "commit": version.Commit, "dist": runtime.GOOS + "-" + runtime.GOARCH}, "current": current,
-		"last_check": map[string]any{"status": s.Status, "created_at": s.Checked, "current_version": "flow-" + Build, "latest_version": tag(s.Latest), "update_available": available}}
+	info["last_check"] = map[string]any{"status": s.Status, "created_at": s.Checked, "current_version": currentVersion, "latest_version": latest, "update_available": available}
+	return info
 }
 
 // The native Check button uses the same pinned release and signature as the system updater.
@@ -267,7 +283,12 @@ func PanelRoute(w http.ResponseWriter, r *http.Request, read Reader) bool {
 	}
 	s, err := diskState()
 	if err != nil {
-		http.Error(w, "Fork update channel unavailable", 503)
+		if r.URL.Path == "/api/v1/panel/version" {
+			// The running binary carries its build number independently of the updater.
+			response(w, http.StatusOK, versionInfo(channelState{}))
+		} else {
+			response(w, http.StatusServiceUnavailable, map[string]string{"code": "channel_state_unavailable", "error": "Не удалось прочитать состояние канала обновлений."})
+		}
 		return true
 	}
 	if r.URL.Path == "/api/v1/panel/upgrade/status" {
@@ -287,7 +308,7 @@ func PanelRoute(w http.ResponseWriter, r *http.Request, read Reader) bool {
 		var v struct {
 			Target string `json:"target_version"`
 		}
-		if !readOnlyJSON(r, w, &v) || v.Target != tag(s.Latest) || s.Latest <= installedBuild() || s.Status != "available" {
+		if !readOnlyJSON(r, w, &v) || v.Target != tag(s.Latest) || installedBuild() <= 0 || s.Latest <= installedBuild() || s.Status != "available" {
 			response(w, 409, map[string]string{"error": "Проверьте доступную версию форка."})
 			return true
 		}

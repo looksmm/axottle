@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
-	"github.com/looksmm/axottle/internal/version"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/looksmm/axottle/internal/version"
 )
 
 func TestNativeUpdatesKeepSourcePinned(t *testing.T) {
@@ -117,11 +118,38 @@ func TestSignedChannelLifecycle(t *testing.T) {
 		}
 		return w.Body.String()
 	}
+	// The shipped Settings card reads "current" on both initial load and Check.
+	assertCard := func(raw, installed, latest string, stamped, canApply bool) {
+		t.Helper()
+		var v struct {
+			Current struct {
+				Installed string `json:"current_version"`
+				Latest    string `json:"latest_version"`
+				Stamped   bool   `json:"stamped"`
+				Available bool   `json:"update_available"`
+				CanApply  bool   `json:"can_apply"`
+			}
+			LastCheck *struct {
+				CreatedAt time.Time `json:"created_at"`
+			} `json:"last_check"`
+		}
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Current.Installed != installed || v.Current.Latest != latest || v.Current.Stamped != stamped || v.Current.Available != canApply || v.Current.CanApply != canApply {
+			t.Fatalf("unexpected Settings card: %s", raw)
+		}
+		if latest == "" && v.LastCheck != nil || latest != "" && (v.LastCheck == nil || v.LastCheck.CreatedAt.IsZero()) {
+			t.Fatalf("unexpected check timestamp: %s", raw)
+		}
+	}
+	assertCard(run("GET", "version", "", 200), "flow-96", "", true, false)
+	run("POST", "check", "", 503)
 	writeState("current", 96)
 	checks.when = time.Time{}
-	if !strings.Contains(run("POST", "check", "", 200), `"update_available":true`) {
-		t.Fatal("missing update")
-	}
+	assertCard(run("GET", "version", "", 200), "flow-96", "flow-96", true, false)
+	assertCard(run("POST", "check", "", 200), "flow-96", "flow-97", true, true)
+	assertCard(run("GET", "version", "", 200), "flow-96", "flow-97", true, true)
 	run("POST", "upgrade", `{"target_version":"flow-97"}`, 202)
 	if b, e := os.ReadFile(requestPath); e != nil || string(b) != "97" {
 		t.Fatal(e, string(b))
@@ -135,9 +163,11 @@ func TestSignedChannelLifecycle(t *testing.T) {
 	if !strings.Contains(run("GET", "upgrade/status", "", 200), "succeeded") {
 		t.Fatal("missing success")
 	}
-	if !strings.Contains(run("POST", "check", "", 200), `"update_available":false`) {
-		t.Fatal("already current")
-	}
+	assertCard(run("POST", "check", "", 200), "flow-97", "flow-97", true, false)
+	Build = "dev"
+	assertCard(run("GET", "version", "", 200), "dev", "flow-97", false, false)
+	run("POST", "upgrade", `{"target_version":"flow-97"}`, 409)
+	Build = "97"
 	invalid = true
 	checks.when = time.Time{}
 	run("POST", "check", "", 422)
