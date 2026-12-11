@@ -147,6 +147,7 @@ func run() error {
 		}
 		defer app.Close()
 		coreConfig.Application = app
+		coreConfig.Secrets = app.SecretStore()
 		if socket == "" {
 			coreConfig.Readiness = app.Ready
 		}

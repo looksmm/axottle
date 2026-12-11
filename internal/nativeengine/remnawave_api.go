@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/looksmm/axottle/internal/secretstore"
 	"io"
 	"net/http"
 	"strings"
@@ -135,6 +136,9 @@ func (a *APIPlane) resolveRemnawaveConn(ctx context.Context, projectID, connID s
 			WHERE project_id = $1
 			ORDER BY created_at ASC LIMIT 1`, projectID,
 		).Scan(&id, &apiURL, &token)
+	}
+	if err == nil {
+		token, err = a.Secrets.RemnawaveToken(ctx, id, token)
 	}
 	return strings.TrimSpace(id), strings.TrimRight(strings.TrimSpace(apiURL), "/"), strings.TrimSpace(token), err
 }
@@ -376,11 +380,29 @@ func (a *APIPlane) handleCreateRemnawaveConnection(w http.ResponseWriter, r *htt
 		return
 	}
 	id := "rw_" + randomHex(12)
-	_, err := a.db.ExecContext(r.Context(), `
+	if a.Secrets == nil {
+		writeJSON(w, 503, map[string]string{"error": "secret store unavailable"})
+		return
+	}
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "connection transaction unavailable"})
+		return
+	}
+	defer tx.Rollback()
+	ref := secretstore.RemnawaveReference(id)
+	if err := a.Secrets.WithTx(tx).Put(r.Context(), ref, "remnawave-token", []byte(strings.TrimSpace(req.APIToken)), nil); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "credential write failed"})
+		return
+	}
+	_, err = tx.ExecContext(r.Context(), `
 		INSERT INTO remnawave_connections (id, name, api_url, api_token_encrypted, status, project_id, created_at)
 		VALUES ($1, $2, $3, $4, 'connected', $5, now())`,
-		id, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), strings.TrimSpace(req.APIToken), pid,
+		id, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), ref, pid,
 	)
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save connection"})
 		return
@@ -410,13 +432,23 @@ func (a *APIPlane) handleUpdateRemnawaveConnection(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	res, err := a.db.ExecContext(r.Context(), `
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "connection transaction unavailable"})
+		return
+	}
+	defer tx.Rollback()
+	ref := ""
+	if strings.TrimSpace(req.APIToken) != "" {
+		ref = secretstore.RemnawaveReference(connID)
+	}
+	res, err := tx.ExecContext(r.Context(), `
 		UPDATE remnawave_connections
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		    api_url = CASE WHEN $3 <> '' THEN $3 ELSE api_url END,
 		    api_token_encrypted = CASE WHEN $4 <> '' THEN $4 ELSE api_token_encrypted END
 		WHERE id = $1 AND project_id = $5`,
-		connID, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), strings.TrimSpace(req.APIToken), pid,
+		connID, strings.TrimSpace(req.Name), strings.TrimRight(strings.TrimSpace(req.APIURL), "/"), ref, pid,
 	)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
@@ -429,6 +461,20 @@ func (a *APIPlane) handleUpdateRemnawaveConnection(w http.ResponseWriter, r *htt
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update failed"})
+		return
+	}
+	if ref != "" {
+		if a.Secrets == nil {
+			writeJSON(w, 503, map[string]string{"error": "secret store unavailable"})
+			return
+		}
+		if err := a.Secrets.WithTx(tx).Put(r.Context(), ref, "remnawave-token", []byte(strings.TrimSpace(req.APIToken)), nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "credential write failed"})
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "connection commit failed"})
 		return
 	}
 	a.handleGetRemnawaveConnection(w, r, connID)
@@ -447,7 +493,13 @@ func (a *APIPlane) handleDeleteRemnawaveConnection(w http.ResponseWriter, r *htt
 	if !allowed {
 		return
 	}
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM remnawave_connections WHERE id = $1 AND project_id=$2`, connID, pid)
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "connection transaction unavailable"})
+		return
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM remnawave_connections WHERE id = $1 AND project_id=$2`, connID, pid)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
 			writeJSON(w, 404, map[string]string{"error": "connection not found"})
@@ -456,6 +508,14 @@ func (a *APIPlane) handleDeleteRemnawaveConnection(w http.ResponseWriter, r *htt
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), "DELETE FROM secrets WHERE id=$1 AND kind='remnawave-token'", secretstore.RemnawaveReference(connID)); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "credential delete failed"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "connection commit failed"})
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")

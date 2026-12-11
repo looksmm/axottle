@@ -31,7 +31,7 @@ func (s *Service) Serve(w http.ResponseWriter, r *http.Request, project, flow, i
 		sendError(err)
 		return
 	}
-	list, err := points(ctx, s.db, project, flow)
+	list, err := s.points(ctx, s.db, project, flow)
 	if err != nil {
 		sendError(err)
 		return

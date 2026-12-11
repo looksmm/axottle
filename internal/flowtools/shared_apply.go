@@ -450,7 +450,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	if err != nil {
 		return true, fmt.Errorf("load nodes: %w", err)
 	}
-	connID, apiURL, apiToken, err := loadRemnawaveConnection(ctx, s.Database, project)
+	connID, apiURL, apiToken, err := s.loadRemnawaveConnection(ctx, s.Database, project)
 	if err != nil {
 		return true, fmt.Errorf("load remnawave connection: %w", err)
 	}
@@ -2043,8 +2043,9 @@ func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[stri
 	return out, nil
 }
 
-func loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (connID, apiURL, token string, err error) {
+func (s *LocalReality) loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (connID, apiURL, token string, err error) {
 	err = db.QueryRowContext(ctx, `SELECT id, api_url, api_token_encrypted FROM remnawave_connections WHERE project_id=$1 LIMIT 1`, project).Scan(&connID, &apiURL, &token)
+	if err==nil { token,err=s.Secrets.RemnawaveToken(ctx,connID,token) }
 	return strings.TrimSpace(connID), apiURL, strings.TrimSpace(token), err
 }
 

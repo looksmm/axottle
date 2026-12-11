@@ -230,16 +230,16 @@ func MigrateRestored(ctx context.Context, database *sql.DB, master string) (Rest
 		res.Flows++
 		res.Revisions += n
 	}
-	rows, err = tx.QueryContext(ctx, "SELECT project_id,api_url,api_token_encrypted FROM remnawave_connections ORDER BY project_id,id")
+	rows, err = tx.QueryContext(ctx, "SELECT id,project_id,api_url,api_token_encrypted FROM remnawave_connections ORDER BY project_id,id")
 	if err != nil {
 		return res, err
 	}
-	type connection struct{ project, origin, token string }
+	type connection struct{ id, project, origin, token string }
 	var conns []connection
 	counts := map[string]int{}
 	for rows.Next() {
 		var c connection
-		if err = rows.Scan(&c.project, &c.origin, &c.token); err != nil {
+		if err = rows.Scan(&c.id, &c.project, &c.origin, &c.token); err != nil {
 			rows.Close()
 			return res, err
 		}
@@ -257,6 +257,10 @@ func MigrateRestored(ctx context.Context, database *sql.DB, master string) (Rest
 		u, err := url.Parse(c.origin)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (strings.TrimSuffix(u.Path, "/") != "" && strings.TrimSuffix(u.Path, "/") != "/api") {
 			return res, errors.New("unexpected restored Remnawave origin")
+		}
+		c.token, err = vault.RemnawaveToken(ctx, c.id, c.token)
+		if err != nil {
+			return res, err
 		}
 		key := "bridge_rw_" + c.project
 		data, _ := json.Marshal(bridgeConnection{Origin: "https://" + u.Host, Token: c.token})

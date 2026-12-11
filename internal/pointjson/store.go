@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/looksmm/axottle/internal/secretstore"
 	"sync"
 	"time"
 
@@ -15,16 +16,17 @@ import (
 )
 
 type Service struct {
-	db     *sql.DB
-	cancel context.CancelFunc
-	done   chan struct{}
-	initMu sync.Mutex
-	ready  bool
+	secrets *secretstore.Service
+	db      *sql.DB
+	cancel  context.CancelFunc
+	done    chan struct{}
+	initMu  sync.Mutex
+	ready   bool
 }
 
-func New(db *sql.DB) *Service {
+func New(db *sql.DB, secrets *secretstore.Service) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Service{db: db, cancel: cancel, done: make(chan struct{})}
+	s := &Service{secrets: secrets, db: db, cancel: cancel, done: make(chan struct{})}
 	go s.watch(ctx)
 	return s
 }
@@ -76,7 +78,7 @@ const pointsSQL = `SELECT r.resource_id,COALESCE(r.metadata_json->>'name',''),c.
  AND coalesce(r.metadata_json->>'role','') NOT IN ('','health_probe','cu_transit')
  AND coalesce(r.metadata_json->>'local_ref','')<>''`
 
-func points(ctx context.Context, q queryer, project, flow string) ([]point, error) {
+func (s *Service) points(ctx context.Context, q queryer, project, flow string) ([]point, error) {
 	rows, err := q.QueryContext(ctx, pointsSQL, project, flow)
 	if err != nil {
 		return nil, err
@@ -96,7 +98,18 @@ func points(ctx context.Context, q queryer, project, flow string) ([]point, erro
 		seen[key] = true
 		list = append(list, p)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range list {
+		p := &list[i]
+		p.api.token, err = s.secrets.RemnawaveToken(ctx, p.conn, p.api.token)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
 }
 func (p point) load(ctx context.Context, q queryer) (state, error) {
 	var v state

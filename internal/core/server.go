@@ -2,6 +2,7 @@
 package core
 
 import (
+ "github.com/looksmm/axottle/internal/secretstore"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -34,6 +35,7 @@ import (
 )
 
 type Config struct {
+ Secrets *secretstore.Service
 	SourceEngine   bool
 	Version        string
 	EngineSocket   string
@@ -107,7 +109,8 @@ func New(cfg Config) (*Server, error) {
 		s.database.SetMaxIdleConns(3)
 		s.database.SetConnMaxIdleTime(2 * time.Minute)
 		s.localReality.Database = s.database
-		s.pointJSON = pointjson.New(s.database)
+		s.localReality.Secrets = cfg.Secrets
+		s.pointJSON = pointjson.New(s.database,cfg.Secrets)
 		s.agentPlane = nativeengine.NewAgentPlane(s.database, func(ctx context.Context, taskID, kind, status string) {
 			if status == "succeeded" && kind == "cert.issue" {
 				flowtools.SyncCertStatusForTask(ctx, s.database, taskID)
@@ -117,6 +120,7 @@ func New(cfg Config) (*Server, error) {
 		s.maintenanceCancel = mCancel
 		s.agentPlane.StartMaintenance(mCtx)
 		s.apiPlane = nativeengine.NewAPIPlane(s.database, s.agentPlane)
+		s.apiPlane.Secrets = cfg.Secrets
 		s.localReality.PostTask = s.postJSON
 		if s.engine != nil {
 			s.engine.ApplyReceipt = applyreceipt.Store(s.database)

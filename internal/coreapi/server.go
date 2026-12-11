@@ -81,6 +81,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		database.Close()
 		return nil, err
 	}
+	if err := secrets.MigrateRemnawave(ctx,database.DB); err != nil { database.Close(); return nil,err }
 	if cfg.SourceEngine {
 		if _, err := database.ExecContext(ctx, sourceSchema); err != nil {
 			database.Close()
@@ -130,6 +131,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func (s *Server) SecretStore() *secretstore.Service { return s.secrets }
 func (s *Server) Close() error                    { return s.db.Close() }
 func (s *Server) Ready(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -272,7 +272,7 @@ func validate(doc json.RawMessage) ([]byte, error) {
 func (s *Service) update(ctx context.Context, p point, ch change) error {
 	return s.locked(ctx, p.conn, func(q *sql.Conn) error {
 		// Resolve the active version again after acquiring the lock.
-		rows, err := points(ctx, q, p.project, p.flow)
+		rows, err := s.points(ctx, q, p.project, p.flow)
 		if err != nil {
 			return err
 		}
@@ -391,14 +391,14 @@ func (s *Service) reconcile(ctx context.Context) error {
 		return err
 	}
 	for _, f := range flows {
-		active, err := points(ctx, s.db, f[0], f[1])
+		active, err := s.points(ctx, s.db, f[0], f[1])
 		if err != nil {
 			continue
 		}
 		for _, p := range active {
 			action, cancel := context.WithTimeout(ctx, 25*time.Second)
 			err = s.locked(action, p.conn, func(q *sql.Conn) error {
-				latest, e := points(action, q, p.project, p.flow)
+				latest, e := s.points(action, q, p.project, p.flow)
 				if e != nil {
 					return e
 				}

@@ -151,11 +151,11 @@ func TestEditorLifecycle(t *testing.T) {
 	if err = s.init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	list, err := points(ctx, db, "p", "f")
+	list, err := s.points(ctx, db, "p", "f")
 	if err != nil || len(list) != 1 {
 		t.Fatalf("point scope: %v %v", list, err)
 	}
-	other, err := points(ctx, db, "other", "f")
+	other, err := s.points(ctx, db, "other", "f")
 	if err != nil || len(other) != 0 {
 		t.Fatal("cross-project read", err)
 	}
@@ -220,7 +220,7 @@ func TestEditorLifecycle(t *testing.T) {
 	if err = s.reconcile(ctx); err != nil || hs[rebuilt].Template != target {
 		t.Fatal("restore after Flow recreate", err)
 	}
-	list, _ = points(ctx, db, "p", "f")
+	list, _ = s.points(ctx, db, "p", "f")
 	ed = load(list[0])
 	if err = s.update(ctx, list[0], change{Mode: "release", Template: ed.Source, Revision: ed.Revision}); err != nil || hs[rebuilt].Template != "" {
 		t.Fatal("release", err)

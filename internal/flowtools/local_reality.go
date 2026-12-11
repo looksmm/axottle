@@ -1,6 +1,7 @@
 package flowtools
 
 import (
+ "github.com/looksmm/axottle/internal/secretstore"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -376,6 +377,7 @@ type localJob struct {
 	expires                                             time.Time
 }
 type LocalReality struct {
+ Secrets *secretstore.Service
 	Database *sql.DB
 	PostTask func(*http.Request, string, any, any) int
 	mu       sync.Mutex

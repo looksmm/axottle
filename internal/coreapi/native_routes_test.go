@@ -25,7 +25,7 @@ type nativeTestPanel struct {
 func openNativePanel(t *testing.T) nativeTestPanel {
 	t.Helper()
 	app, cfg := standaloneDB(t)
-	h, err := core.New(core.Config{Version: "test", DatabaseURL: cfg.DatabaseURL, Application: app})
+	h, err := core.New(core.Config{Version: "test", DatabaseURL: cfg.DatabaseURL, Application: app, Secrets: app.secrets})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,4 +193,45 @@ func TestNativeAccountGrantsDB(t *testing.T) {
 			t.Fatalf("read: %d %s", w.Code, w.Body)
 		}
 	}
+}
+
+func TestNativeRemnawaveCredentialMigrationDB(t *testing.T) {
+	p := openNativePanel(t)
+	_, err := p.app.db.Exec(`CREATE TABLE remnawave_connections (id text PRIMARY KEY, name text, project_id text, api_url text, api_token_encrypted text, status text, last_test_at timestamptz, last_sync_at timestamptz, created_at timestamptz DEFAULT now());
+	INSERT INTO projects(id,name) VALUES ('pa','A'); INSERT INTO remnawave_connections(id,name,project_id,api_url,api_token_encrypted,status) VALUES ('old','Old','pa','http://example.invalid','fixture-old','unknown')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := p.app.secrets.MigrateRemnawave(t.Context(), p.app.db.DB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id, want string) {
+		t.Helper()
+		var stored string
+		var ciphertext []byte
+		if err := p.app.db.QueryRow("SELECT api_token_encrypted,value_encrypted FROM remnawave_connections c JOIN secrets s ON s.id=c.api_token_encrypted WHERE c.id=$1", id).Scan(&stored, &ciphertext); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(stored, want) || strings.Contains(string(ciphertext), want) {
+			t.Fatal("credential was stored in clear")
+		}
+		got, err := p.app.secrets.RemnawaveToken(t.Context(), id, stored)
+		if err != nil || got != want {
+			t.Fatal("stored credential is unreadable", err)
+		}
+	}
+	check("old", "fixture-old")
+	w := call(p.http, "POST", "/api/v1/remnawave/connections", `{"name":"new","api_url":"http://example.invalid","api_token":"fixture-new"}`, p.owner, "")
+	var v struct{ ID string }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.ID == "" {
+		t.Fatalf("create HTTP %d", w.Code)
+	}
+	check(v.ID, "fixture-new")
+	w = call(p.http, "PATCH", "/api/v1/remnawave/connections/"+v.ID, `{"api_token":"fixture-changed"}`, p.owner, "")
+	if w.Code != 200 {
+		t.Fatal("rotate HTTP", w.Code)
+	}
+	check(v.ID, "fixture-changed")
 }

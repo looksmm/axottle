@@ -1,6 +1,7 @@
 package nativeengine
 
 import (
+ "github.com/looksmm/axottle/internal/secretstore"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -68,6 +69,7 @@ func (o *Operator) CanAccessProject(projectID string) bool {
 // Postgres (auth/me, projects, node agent, task queue async/sync, metrics, services)
 // so core requests no longer depend on the closed Axottle Engine.
 type APIPlane struct {
+ Secrets *secretstore.Service
 	db     *sql.DB
 	agents *AgentPlane
 
