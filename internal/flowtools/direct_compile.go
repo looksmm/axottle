@@ -113,7 +113,7 @@ func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow st
 			ufwOpen := func(nodeID string, port int, srcIP string) bool {
 				return isPortOpenInUFW(ctx, db, nodeID, port, []string{srcIP})
 			}
-			if rewritten, changed, rErr := rewriteSharedTransitPlanJSON([]byte(raw), plan, nil, ufwOpen); rErr == nil && changed {
+			if rewritten, changed, rErr := rewriteSharedTransitPlanJSON([]byte(raw), plan, ufwOpen); rErr == nil && changed {
 				return rewritten, true
 			}
 		}

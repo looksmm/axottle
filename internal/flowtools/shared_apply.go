@@ -213,11 +213,7 @@ type bundleMeta struct {
 	BalancerSettings  bundleBalancerSettings
 }
 
-// SharedTransitCompileRewrite detects when a compiled Flow plan can be applied
-// directly via the Direct Remnawave Configurator (per-exit + per-entry profiles).
-// It clears panel-side loopback REALITY errors (e.g. [::1]:2053) and false UFW
-// will_open blockers (e.g. Anywhere already open) so the operator can apply
-// immediately in seconds without waiting on redundant node probes.
+// SharedTransitCompileRewrite reconciles firewall rules with observed UFW state.
 func (s *LocalReality) SharedTransitCompileRewrite(ctx context.Context, raw []byte, project, flow string) ([]byte, bool, error) {
 	if s == nil || s.Database == nil || project == "" || flow == "" {
 		return nil, false, nil
@@ -236,18 +232,17 @@ func (s *LocalReality) SharedTransitCompileRewrite(ctx context.Context, raw []by
 	if !hasEntry {
 		return nil, false, nil
 	}
-	activeTransit, _ := loadAllActiveTransitInbounds(ctx, s.Database, project)
 	ufwOpen := func(nodeID string, port int, srcIP string) bool {
 		return isPortOpenInUFW(ctx, s.Database, nodeID, port, []string{srcIP})
 	}
-	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, activeTransit, ufwOpen)
+	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, ufwOpen)
 	if err != nil || !changed {
 		return nil, false, err
 	}
 	return out, true, nil
 }
 
-func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, active map[string][]activeTransitInbound, ufwOpen func(nodeID string, port int, srcIP string) bool) ([]byte, bool, error) {
+func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, ufwOpen func(nodeID string, port int, srcIP string) bool) ([]byte, bool, error) {
 	var doc map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -256,68 +251,18 @@ func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, active map[s
 	}
 
 	// Build set of transit blocks and transit nodes covered by the Direct Remnawave Configurator.
-	sharedTransitBlocks := map[string]bool{}
 	sharedTransitNodes := map[string]bool{}
 	for _, p := range plan.Profiles {
 		if p.Role != "transit" {
 			continue
 		}
-		for tag, nids := range p.InboundNodeIDs {
-			blk := p.InboundBlockIDs[tag]
+		for _, nids := range p.InboundNodeIDs {
 			for _, nid := range nids {
 				sharedTransitNodes[nid] = true
-				if blk != "" {
-					sharedTransitBlocks[blk] = true
-				}
 			}
 		}
 	}
-	_ = active
-
 	changed := false
-	resolvedRealityBlocks := map[string]bool{}
-
-	// 1. Mark loopback / shared-transit REALITY preflight targets ready.
-	if pre, ok := doc["reality_preflight"].(map[string]any); ok {
-		if entries, ok := pre["targets"].([]any); ok {
-			allReady := true
-			for _, item := range entries {
-				rec, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				if stringVal(rec["status"]) == "ready" {
-					continue
-				}
-				tgt := stringVal(rec["target"])
-				_, isLoop := parseLoopbackAddrPort(tgt)
-				blocks := sliceStrings(rec["block_ids"])
-				isSharedBlock := false
-				for _, b := range blocks {
-					if sharedTransitBlocks[b] {
-						isSharedBlock = true
-					}
-				}
-				if isLoop || isSharedBlock {
-					rec["status"] = "ready"
-					rec["probe_source"] = "shared_transit"
-					rec["message"] = "Используется активный транзитный вход на ноде."
-					for _, b := range blocks {
-						resolvedRealityBlocks[b] = true
-					}
-					changed = true
-					continue
-				}
-				allReady = false
-			}
-			if allReady && stringVal(pre["status"]) != "ready" {
-				pre["status"] = "ready"
-				changed = true
-			}
-		}
-	}
-
-	// 2. Resolve UFW preflight rules on shared transit nodes.
 	clearFirewallIssue := false
 	if fw, ok := doc["firewall_preflight"].(map[string]any); ok {
 		if rules, ok := fw["rules"].([]any); ok {
@@ -373,12 +318,7 @@ func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, active map[s
 				continue
 			}
 			code := stringVal(im["code"])
-			blk := stringVal(im["block_id"])
 			sev := stringVal(im["severity"])
-			if (code == "flow.reality_target_preflight_failed" || code == "flow.node_reality_check_failed") && resolvedRealityBlocks[blk] {
-				changed = true
-				continue
-			}
 			if code == "flow.firewall_preflight_failed" && clearFirewallIssue {
 				changed = true
 				continue

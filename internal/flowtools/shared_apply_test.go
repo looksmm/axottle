@@ -369,11 +369,7 @@ func TestRewriteSharedTransitPlanJSONClearsLoopbackAndUFW(t *testing.T) {
 	if err := json.Unmarshal(raw, &plan); err != nil {
 		t.Fatal(err)
 	}
-	active := map[string][]activeTransitInbound{
-		"ne1": {{NodeID: "ne1", Listen: "::1", Port: 2053}},
-		"ge4": {{NodeID: "ge4", Listen: "::1", Port: 2053}},
-	}
-	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, active, func(nodeID string, port int, srcIP string) bool {
+	out, changed, err := rewriteSharedTransitPlanJSON(raw, plan, func(nodeID string, port int, srcIP string) bool {
 		return nodeID == "ge4" && port == 2053
 	})
 	if err != nil || !changed {
@@ -383,17 +379,17 @@ func TestRewriteSharedTransitPlanJSONClearsLoopbackAndUFW(t *testing.T) {
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got["status"] != "compiled" {
-		t.Fatalf("expected status=compiled, got %v", got["status"])
+	if got["status"] != "failed" {
+		t.Fatalf("expected status=failed, got %v", got["status"])
 	}
-	if got["reality_preflight"].(map[string]any)["status"] != "ready" {
-		t.Fatalf("expected reality_preflight=ready, got %+v", got["reality_preflight"])
+	if got["reality_preflight"].(map[string]any)["status"] != "blocked" {
+		t.Fatalf("expected reality_preflight=blocked, got %+v", got["reality_preflight"])
 	}
 	if got["firewall_preflight"].(map[string]any)["status"] != "ready" {
 		t.Fatalf("expected firewall_preflight=ready, got %+v", got["firewall_preflight"])
 	}
-	if len(got["issues"].([]any)) != 1 {
-		t.Fatalf("expected only balanced.single_entry info issue, got %+v", got["issues"])
+	if len(got["issues"].([]any)) != 2 {
+		t.Fatalf("expected the original REALITY failure, got %+v", got["issues"])
 	}
 }
 

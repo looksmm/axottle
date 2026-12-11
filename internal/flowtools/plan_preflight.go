@@ -67,7 +67,7 @@ func (s *LocalReality) CompileResponse(r *http.Request, resp *http.Response, rea
 		return nil
 	}
 	project := r.Header.Get("X-Axottle-Project")
-	if identifier.MatchString(project) && (bytes.Contains(raw, []byte(`"flow.reality_target_preflight_failed"`)) || bytes.Contains(raw, []byte(`"will_open"`)) || bytes.Contains(raw, []byte(`"changes_required"`)) || bytes.Contains(raw, []byte(`"flow.firewall_preflight_failed"`))) {
+	if identifier.MatchString(project) && !bytes.Contains(raw, []byte(`"flow.reality_target_preflight_failed"`)) && (bytes.Contains(raw, []byte(`"will_open"`)) || bytes.Contains(raw, []byte(`"changes_required"`)) || bytes.Contains(raw, []byte(`"flow.firewall_preflight_failed"`))) {
 		if out, ok, rErr := s.SharedTransitCompileRewrite(r.Context(), raw, project, flow); rErr == nil && ok {
 			_ = body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(out))
