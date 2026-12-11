@@ -114,7 +114,10 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 			a.handleGetNodeServices(w, r, nodeID)
 			return true
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "systemd":
-			a.handleGetNodeServices(w, r, nodeID)
+			a.handleSystemd(w, r, nodeID, false)
+			return true
+		case len(parts) == 4 && parts[1] == "agent" && parts[2] == "systemd" && parts[3] == "journal":
+			a.handleSystemd(w, r, nodeID, true)
 			return true
 		case len(parts) == 3 && parts[1] == "agent" && parts[2] == "host":
 			a.handleGetNodeAgentHost(w, r, nodeID)
@@ -122,6 +125,85 @@ func (a *APIPlane) handleExtraReads(w http.ResponseWriter, r *http.Request) bool
 		}
 	}
 	return false
+}
+
+func (a *APIPlane) handleSystemd(w http.ResponseWriter, r *http.Request, nodeID string, journal bool) {
+	op, ok := a.requireOperator(w, r)
+	if !ok {
+		return
+	}
+	if !op.Can("nodes.view") || journal && !op.Can("nodes.operate") {
+		writeJSON(w, 403, map[string]string{"error": "permission required"})
+		return
+	}
+	if _, code := a.verifyNodeAccess(r.Context(), op, r, nodeID); code != 200 {
+		writeJSON(w, code, map[string]string{"error": "node unavailable"})
+		return
+	}
+	unit := strings.TrimSpace(r.URL.Query().Get("unit"))
+	payload := map[string]any{}
+	kind := "systemd.inspect"
+	if unit != "" {
+		payload["unit"] = unit
+	}
+	if journal {
+		if unit == "" {
+			writeJSON(w, 400, map[string]string{"error": "service name required"})
+			return
+		}
+		kind = "logs.tail"
+		lines := 100
+		if raw := r.URL.Query().Get("lines"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 300 {
+				writeJSON(w, 400, map[string]string{"error": "invalid journal length"})
+				return
+			}
+			lines = n
+		}
+		payload = map[string]any{"source": "systemd:" + unit, "lines": lines}
+	}
+	var report map[string]any
+	if unit == "" {
+		var raw []byte
+		err := a.db.QueryRowContext(r.Context(), `SELECT result_json FROM agent_tasks WHERE node_id=$1 AND kind='systemd.inspect'
+			AND coalesce(payload_json->>'unit','')='' AND status='succeeded' AND finished_at>now()-interval '15 seconds'
+			ORDER BY finished_at DESC LIMIT 1`, nodeID).Scan(&raw)
+		if err == nil {
+			_ = json.Unmarshal(raw, &report)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, 500, map[string]string{"error": "systemd snapshot lookup failed"})
+			return
+		}
+	}
+	if report == nil {
+		var online bool
+		err := a.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM agents WHERE node_id=$1 AND status='online')`, nodeID).Scan(&online)
+		if err != nil || !online {
+			writeJSON(w, 503, map[string]string{"error": "Снимок systemd недоступен. Проверьте связь с агентом."})
+			return
+		}
+		_, result, message, err := a.runAgentTaskSync(r.Context(), nodeID, kind, payload, op.Username, 15*time.Second)
+		if err != nil || message != "" || result == nil {
+			writeJSON(w, 502, map[string]string{"error": "Агент не смог получить данные systemd."})
+			return
+		}
+		report = result
+	}
+	if !journal {
+		ts, err := time.Parse(time.RFC3339, strField(report, "captured_at"))
+		if err != nil || ts.IsZero() {
+			writeJSON(w, 502, map[string]string{"error": "Некорректная дата снимка systemd."})
+			return
+		}
+		if unit == "" {
+			if _, ok := report["units"].([]any); !ok {
+				writeJSON(w, 502, map[string]string{"error": "В снимке systemd отсутствует список служб."})
+				return
+			}
+		}
+	}
+	writeJSON(w, 200, report)
 }
 
 func (a *APIPlane) handleAgentReleaseLatest(w http.ResponseWriter, r *http.Request) {

@@ -293,3 +293,29 @@ func TestNativeRemnawaveSyncDB(t *testing.T) {
 		t.Fatal(conn, err)
 	}
 }
+
+func TestNativeSystemdSnapshotDB(t *testing.T) {
+	p := openNativePanel(t)
+	_, err := p.app.db.Exec(`INSERT INTO projects(id,name) VALUES ('pa','A'); CREATE TABLE nodes(id text,project_id text,status text);
+	INSERT INTO nodes VALUES ('n1','pa','active'); CREATE TABLE agent_tasks(node_id text,kind text,payload_json jsonb,status text,finished_at timestamptz,result_json jsonb);
+	INSERT INTO agent_tasks VALUES ('n1','systemd.inspect','{}','succeeded',now(),'{"captured_at":"2026-12-10T12:00:00Z","units":[{"name":"nginx.service","active_state":"active","sub_state":"running"},{"name":"caddy.service","active_state":"failed","sub_state":"failed"}]}');
+	CREATE TABLE node_services(node_id text,name text,state text,sub_state text,detail text,ts timestamptz);
+	INSERT INTO node_services VALUES ('n1','nginx','active','running','',now());`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := call(p.http, "GET", "/api/v1/nodes/n1/agent/systemd", "", p.owner, "")
+	var report struct {
+		Captured time.Time `json:"captured_at"`
+		Units    []struct {
+			State string `json:"active_state"`
+		}
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &report) != nil || report.Captured.IsZero() || len(report.Units) != 2 || report.Units[0].State != "active" || report.Units[1].State != "failed" {
+		t.Fatalf("systemd: %d %s", w.Code, w.Body)
+	}
+	w = call(p.http, "GET", "/api/v1/nodes/n1/agent/services", "", p.owner, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"services"`) || !strings.Contains(w.Body.String(), "nginx") {
+		t.Fatalf("summary: %d %s", w.Code, w.Body)
+	}
+}

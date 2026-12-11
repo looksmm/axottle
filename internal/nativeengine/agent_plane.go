@@ -974,6 +974,12 @@ func (p *AgentPlane) handleServices(w http.ResponseWriter, r *http.Request) {
 		ts = body.Timestamp.UTC()
 	}
 	ctx := r.Context()
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "service summary unavailable"})
+		return
+	}
+	defer tx.Rollback()
 	summary := map[string]string{}
 	for _, svc := range body.Services {
 		name := strings.TrimSpace(svc.Name)
@@ -985,7 +991,7 @@ func (p *AgentPlane) handleServices(w http.ResponseWriter, r *http.Request) {
 			state = "unknown"
 		}
 		summary[name] = state
-		_, _ = p.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO node_services (node_id, agent_id, name, state, sub_state, detail, ts)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (node_id, name) DO UPDATE SET
@@ -996,10 +1002,14 @@ func (p *AgentPlane) handleServices(w http.ResponseWriter, r *http.Request) {
 				ts = EXCLUDED.ts`,
 			ident.NodeID, ident.ID, name, state, svc.SubState, svc.Detail, ts,
 		)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "service summary write failed"})
+			return
+		}
 	}
 	if len(summary) > 0 {
 		if b, err := json.Marshal(summary); err == nil {
-			_, _ = p.db.ExecContext(ctx, `
+			_, err = tx.ExecContext(ctx, `
 				INSERT INTO node_current_status (node_id, services_json, updated_at)
 				VALUES ($1, $2::jsonb, now())
 				ON CONFLICT (node_id) DO UPDATE SET
@@ -1007,9 +1017,17 @@ func (p *AgentPlane) handleServices(w http.ResponseWriter, r *http.Request) {
 					updated_at = now()`,
 				ident.NodeID, string(b),
 			)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": "service state write failed"})
+				return
+			}
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "service summary commit failed"})
+		return
+	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
