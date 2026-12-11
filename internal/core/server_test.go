@@ -410,7 +410,7 @@ func TestBackupRoutesUseEngineResult(t *testing.T) {
 		{socket, "GET", "/api/v1/backups/runs/run1", 502, "failed"},
 		{"", "GET", "/api/v1/backups/restore-status", 503, "unavailable"},
 	} {
-		s, err := New(Config{Version: "v1", EngineSocket: tc.socket, DatabaseURL: "postgres://localhost/unused"})
+		s, err := New(Config{Version: "v1", EngineSocket: tc.socket, DatabaseURL: "postgres://127.0.0.1:1/unused"})
 		if err != nil {
 			t.Fatal(err)
 		}
