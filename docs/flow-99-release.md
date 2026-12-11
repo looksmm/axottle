@@ -80,3 +80,14 @@
 | Задача | Решение |
 | --- | --- |
 | [№104](https://github.com/looksmm/axottle/issues/104) | В native API чтение возвращает назначение из PostgreSQL. Назначение профиля и откат в этом режиме возвращают HTTP 501. Возможность синхронизировать файлы GeoAssets доступна отдельно. |
+
+## Опубликованные бинарники
+
+[Коммит сборки](https://github.com/looksmm/axottle/commit/752965f64cf10bb28d3f357340063328ec048a7a). SHA-256 скачанных файлов совпали со значениями подписанного манифеста.
+
+| Файл | SHA-256 |
+| --- | --- |
+| axottle-core-linux-amd64 | `33772cdf4bf9511b1d55113a19d751f9eb547691b53ee04e88ccec2df87caeff` |
+| axottle-core-linux-arm64 | `5f0ad0f5b0eb63cf97cc582245c99519c4f3c69436e6624cffd9ed8b621a93c4` |
+| looksmm-agent-linux-amd64 | `d975d9850d40d1412a2abc6a0b975f490262ff99c574afa03641c4e80280b09a` |
+| looksmm-agent-linux-arm64 | `8708bf3f7c45c9a50b5e3c2c381a8954fbda358430aa7020f4e0636d33a1610d` |
