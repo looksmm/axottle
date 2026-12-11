@@ -53,6 +53,22 @@ function opsObserved(state,health,now=Date.now()) {
   return (old?'Устаревший результат':'Последняя проверка всего Flow')+' · '+opsDate(obs.last_checked_at)+' · '+summary+
     (dial?' '+dial.NodeName+' · '+String(dial.VlessDial.error).slice(0,200):'');
 }
+async function showPendingApply(flow,main){
+  const key=project()+'/'+flow;
+  if(main.dataset.applyStatusFlow===key)return;
+  main.dataset.applyStatusFlow=key;
+  try{
+    const doc=await opsGet('connection-units/'+flow),applied=doc.state?.applied;
+    if(location.pathname.match(flowPath)?.[1]!==flow||main.dataset.applyStatusFlow!==key||applied?.transition!=='reconciliation_required')return;
+    const box=element('section','',diagBox);box.setAttribute('role','status');
+    opsText(box,'Применение ожидает подтверждения от панели. План '+applied.pending_plan_id+'.');
+    opsButton(box,'Сверить и завершить',async()=>{
+      await opsWrite('connection-units/'+flow+'/apply','POST',{expected_compile_plan_id:applied.pending_plan_id,expected_compile_revision:applied.pending_revision});
+      location.reload();
+    });
+    main.prepend(box);
+  }catch{}
+}
 function opsReview(box,flow) {
   const apply=[...document.querySelectorAll('main button')].find(b=>b.textContent.trim()==='Применить изменения');
   if(apply&&!apply.disabled)opsButton(box,'Посмотреть план',()=>apply.click());
@@ -507,6 +523,7 @@ function opsControls(){
   mountRealityDefaults();
   const flow=url.match(flowPath)?.[1];
   if(flow){
+    const main=document.querySelector('main');if(main&&!isTransitPoolView())void showPendingApply(flow,main);
     mountPoolGeoTab(flow);
     if(isTransitPoolView()){
       document.querySelector('[data-ops-kind=configurator]')?.remove();

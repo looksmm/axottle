@@ -40,7 +40,10 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 	if code := read(r, "/api/v1/auth/me", &actor); code != http.StatusOK {
 		return false
 	}
-	if code:=flowAccess(r,read,flow,project);code!=http.StatusOK{w.WriteHeader(code);return true}
+	if code := flowAccess(r, read, flow, project); code != http.StatusOK {
+		w.WriteHeader(code)
+		return true
+	}
 	if r.Method == http.MethodPost {
 		if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
 			return false
@@ -123,15 +126,15 @@ func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow st
 }
 
 type dcBundle struct {
-	ID                string
-	Name              string
-	DisplayName       string
-	Mode              string
-	Status            string
-	ProjectID         string
-	DraftVersionID    string
-	InternalSquadID   string
-	BalancerSettings  map[string]any
+	ID               string
+	Name             string
+	DisplayName      string
+	Mode             string
+	Status           string
+	ProjectID        string
+	DraftVersionID   string
+	InternalSquadID  string
+	BalancerSettings map[string]any
 }
 
 type dcBlock struct {
@@ -174,12 +177,12 @@ type dcPoolMember struct {
 }
 
 type dcCompileInput struct {
-	Bundle dcBundle
+	Bundle  dcBundle
 	GraphID string
-	Blocks []dcBlock
-	Edges  []dcEdge
-	Pools  map[string]dcPool
-	Nodes  map[string]nodeMeta
+	Blocks  []dcBlock
+	Edges   []dcEdge
+	Pools   map[string]dcPool
+	Nodes   map[string]nodeMeta
 }
 
 func compileFlowFromDB(ctx context.Context, db *sql.DB, project, flow string) ([]byte, bool, error) {
@@ -907,17 +910,17 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	}
 
 	doc := map[string]any{
-		"id":         dcRandomHex16(),
-		"revision":   revision,
-		"bundle_id":  in.Bundle.ID,
-		"version_id": in.Bundle.DraftVersionID,
-		"project_id": in.Bundle.ProjectID,
-		"mode":       in.Bundle.Mode,
-		"status":     status,
-		"created_at": time.Now().UTC().Format(time.RFC3339Nano),
-		"issues":     issues,
-		"profiles":   profiles,
-		"node_members": nodeMembers,
+		"id":                     dcRandomHex16(),
+		"revision":               revision,
+		"bundle_id":              in.Bundle.ID,
+		"version_id":             in.Bundle.DraftVersionID,
+		"project_id":             in.Bundle.ProjectID,
+		"mode":                   in.Bundle.Mode,
+		"status":                 status,
+		"created_at":             time.Now().UTC().Format(time.RFC3339Nano),
+		"issues":                 issues,
+		"profiles":               profiles,
+		"node_members":           nodeMembers,
 		"warp_required_on_nodes": warpRequiredOnNodes,
 		"bundle_snapshot": map[string]any{
 			"name":              in.Bundle.Name,

@@ -70,7 +70,10 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 		next.ServeHTTP(w, r)
 		return
 	}
-	if code:=flowAccess(r,read,flow,project);code!=http.StatusOK{w.WriteHeader(code);return}
+	if code := flowAccess(r, read, flow, project); code != http.StatusOK {
+		w.WriteHeader(code)
+		return
+	}
 	if actor.Username == "" {
 		actor.Username = "admin"
 	}
@@ -94,9 +97,16 @@ func (s *LocalReality) SharedTransitApply(w http.ResponseWriter, r *http.Request
 }
 
 func flowAccess(r *http.Request, read Reader, flow, project string) int {
-	var doc struct {ID string;Project string `json:"project_id"`}
-	if code:=read(r,"/api/v1/connection-units/"+flow,&doc); code!=http.StatusOK{return code}
-	if doc.ID!=flow||doc.Project!=project{return http.StatusForbidden}
+	var doc struct {
+		ID      string
+		Project string `json:"project_id"`
+	}
+	if code := read(r, "/api/v1/connection-units/"+flow, &doc); code != http.StatusOK {
+		return code
+	}
+	if doc.ID != flow || doc.Project != project {
+		return http.StatusForbidden
+	}
 	return http.StatusOK
 }
 
@@ -139,11 +149,11 @@ type activeTransitInbound struct {
 }
 
 type clientTransportSpec struct {
-	Network        string
-	SettingsKey    string
-	SettingsValue  map[string]any
-	Path           string
-	Fingerprint    string
+	Network       string
+	SettingsKey   string
+	SettingsValue map[string]any
+	Path          string
+	Fingerprint   string
 }
 
 func extractEntryClientTransport(entryProfile *compiledProfile) clientTransportSpec {
@@ -386,17 +396,30 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 
 	// Per-project profiles can be shared by multiple Flows. Hold the advisory
 	// lock on a dedicated transaction while the durable journal uses autocommit.
-	lock,err:=s.Database.BeginTx(ctx,nil)
-	if err!=nil{return true,err}
+	lock, err := s.Database.BeginTx(ctx, nil)
+	if err != nil {
+		return true, err
+	}
 	defer lock.Rollback()
 	var held bool
-	if err:=lock.QueryRowContext(ctx,`SELECT pg_try_advisory_xact_lock(hashtextextended($1, 84))`,project).Scan(&held);err!=nil{return true,err}
-	if !held {response(w,409,map[string]string{"error":"another Flow apply is running"});return true,nil}
+	if err := lock.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 84))`, project).Scan(&held); err != nil {
+		return true, err
+	}
+	if !held {
+		response(w, 409, map[string]string{"error": "another Flow apply is running"})
+		return true, nil
+	}
 	var previousVersion string
 	var previousNumber int
-	err=lock.QueryRowContext(ctx,`SELECT o.version_id,o.version_number FROM core_flow_apply_operations o JOIN connection_bundles b ON b.id=o.flow_id AND b.project_id=o.project_id AND b.active_version_id=o.version_id WHERE o.project_id=$1 AND o.flow_id=$2 AND o.plan_id=$3 AND o.revision=$4 AND o.status='applied'`,project,flow,planID,plan.Revision).Scan(&previousVersion,&previousNumber)
-	if err==nil{w.Header().Set("X-Axottle-Apply-Receipt","verified"); response(w,200,map[string]any{"status":"applied","apply_version_id":previousVersion,"version_number":previousNumber,"compile_plan_id":planID});return true,nil}
-	if !errors.Is(err,sql.ErrNoRows){return true,err}
+	err = lock.QueryRowContext(ctx, `SELECT o.version_id,o.version_number FROM core_flow_apply_operations o JOIN connection_bundles b ON b.id=o.flow_id AND b.project_id=o.project_id AND b.active_version_id=o.version_id WHERE o.project_id=$1 AND o.flow_id=$2 AND o.plan_id=$3 AND o.revision=$4 AND o.status='applied'`, project, flow, planID, plan.Revision).Scan(&previousVersion, &previousNumber)
+	if err == nil {
+		w.Header().Set("X-Axottle-Apply-Receipt", "verified")
+		response(w, 200, map[string]any{"status": "applied", "apply_version_id": previousVersion, "version_number": previousNumber, "compile_plan_id": planID})
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return true, err
+	}
 	// Execute Direct Remnawave Configurator: one clean profile per exit/country node
 	// (axottle-exit-<NODE>) and one clean combined profile per entry node (axottle-entry-<NODE>).
 	bundle, err := loadBundleMeta(ctx, s.Database, project, flow)
@@ -453,11 +476,13 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	directClientAccess := configMode == ConfiguratorModeInjectHosts
 	clientTransport := extractEntryClientTransport(entryProfile)
 
-	if _,err:=s.Database.ExecContext(ctx,`INSERT INTO core_flow_apply_operations(project_id,flow_id,plan_id,revision,status)
-		VALUES($1,$2,$3,$4,'reconciliation_required') ON CONFLICT(project_id,flow_id,plan_id)
-		DO UPDATE SET status='reconciliation_required',updated_at=now()`,project,flow,planID,plan.Revision);err!=nil{
-		return true,fmt.Errorf("cannot start apply; finish the pending plan first: %w",err)
+	frozenDraft, frozenGraph, err := recordApplyIntent(ctx, s.Database, project, flow, planID, plan.Revision, bundle.DraftVersionID, draftGraphRaw)
+	if err != nil {
+		return true, fmt.Errorf("cannot start apply; finish the pending plan first: %w", err)
 	}
+	bundle.DraftVersionID = frozenDraft
+	draftGraphRaw = frozenGraph
+	draftPorts = draftGraphPorts(frozenGraph)
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
 	//    connect directly), preserved live credentials, matching client-transport chained inbounds
@@ -499,23 +524,6 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	prevHostByNode := loadPreviousFlowHosts(ctx, s.Database, flow)
 
 	// 2. Push entry profile(s) to Remnawave for each entry node.
-	type pushedEntry struct {
-		NodeID       string
-		NodeName     string
-		RemnaNodeID  string
-		ProfileUUID  string
-		ProfileName  string
-		InboundUUID  string
-		InboundTag   string
-		HostUUID     string
-		HostRemark   string
-		HostAddress  string
-		HostPort     int
-		XHTTPPath    string
-		FragmentJSON []byte
-		InboundTags  []string
-		OutboundTags []string
-	}
 	var pushed []pushedEntry
 
 	// Compute deterministic vlessRouteId (61000..64999) for this Flow so unlimited Flows
@@ -1964,6 +1972,10 @@ func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (str
 	if err != nil {
 		return "", nil, err
 	}
+	return raw, draftGraphPorts(raw), nil
+}
+
+func draftGraphPorts(raw string) map[string]int {
 	var g struct {
 		Blocks []struct {
 			ID   string `json:"id"`
@@ -1982,7 +1994,7 @@ func loadDraftGraph(ctx context.Context, db *sql.DB, draftVersionID string) (str
 			}
 		}
 	}
-	return raw, ports, nil
+	return ports
 }
 
 func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[string]nodeMeta, error) {
@@ -2011,7 +2023,9 @@ func loadProjectNodes(ctx context.Context, db *sql.DB, project string) (map[stri
 
 func (s *LocalReality) loadRemnawaveConnection(ctx context.Context, db *sql.DB, project string) (connID, apiURL, token string, err error) {
 	err = db.QueryRowContext(ctx, `SELECT id, api_url, api_token_encrypted FROM remnawave_connections WHERE project_id=$1 LIMIT 1`, project).Scan(&connID, &apiURL, &token)
-	if err==nil { token,err=s.Secrets.RemnawaveToken(ctx,connID,token) }
+	if err == nil {
+		token, err = s.Secrets.RemnawaveToken(ctx, connID, token)
+	}
 	return strings.TrimSpace(connID), apiURL, strings.TrimSpace(token), err
 }
 
@@ -2086,6 +2100,32 @@ func loadPreviousFlowHosts(ctx context.Context, db *sql.DB, flow string) map[str
 	return out
 }
 
+type pushedEntry struct {
+	NodeID       string
+	NodeName     string
+	RemnaNodeID  string
+	ProfileUUID  string
+	ProfileName  string
+	InboundUUID  string
+	InboundTag   string
+	HostUUID     string
+	HostRemark   string
+	HostAddress  string
+	HostPort     int
+	XHTTPPath    string
+	FragmentJSON []byte
+	InboundTags  []string
+	OutboundTags []string
+}
+
+func recordApplyIntent(ctx context.Context, db *sql.DB, project, flow, plan, revision, draft, graph string) (string, string, error) {
+	err := db.QueryRowContext(ctx, `INSERT INTO core_flow_apply_operations(project_id,flow_id,plan_id,revision,status,draft_id,source_graph)
+		VALUES($1,$2,$3,$4,'reconciliation_required',$5,$6::jsonb) ON CONFLICT(project_id,flow_id,plan_id)
+		DO UPDATE SET status='reconciliation_required',updated_at=now() WHERE core_flow_apply_operations.revision=EXCLUDED.revision
+		RETURNING draft_id,source_graph::text`, project, flow, plan, revision, draft, graph).Scan(&draft, &graph)
+	return draft, graph, err
+}
+
 type commitParams struct {
 	Project      string
 	Flow         string
@@ -2096,7 +2136,7 @@ type commitParams struct {
 	Actor        string
 	RequestID    string
 	ConnectionID string
-	PushedNodes  any
+	PushedNodes  []pushedEntry
 	PushedExits  []pushedExitRow
 	TransitCount int
 }
@@ -2133,12 +2173,13 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 		return "", 0, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE connection_bundles
-		SET status='applied', work_state='applied', active_version_id=$1, updated_at=now()
-		WHERE id=$2 AND project_id=$3`,
-		versionID, p.Flow, p.Project,
-	); err != nil {
+	var savedID string
+	if err := tx.QueryRowContext(ctx, `UPDATE connection_bundles b SET
+	    status=CASE WHEN b.draft_version_id=$4 AND d.graph_snapshot_json=$5::jsonb THEN 'applied' ELSE 'ready_to_apply' END,
+	    work_state=CASE WHEN b.draft_version_id=$4 AND d.graph_snapshot_json=$5::jsonb THEN 'applied' ELSE 'dirty' END,
+	    active_version_id=$1, updated_at=now()
+	    FROM connection_bundle_versions d WHERE b.id=$2 AND b.project_id=$3 AND d.id=b.draft_version_id AND d.bundle_id=b.id RETURNING b.id`,
+		versionID, p.Flow, p.Project, p.DraftID, p.DraftGraph).Scan(&savedID); err != nil {
 		return "", 0, err
 	}
 
@@ -2149,27 +2190,7 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 		return "", 0, err
 	}
 
-	// Marshal pushed entries via JSON bridge to avoid exporting private struct.
-	type pushedRow struct {
-		NodeID       string          `json:"NodeID"`
-		RemnaNodeID  string          `json:"RemnaNodeID"`
-		ProfileUUID  string          `json:"ProfileUUID"`
-		ProfileName  string          `json:"ProfileName"`
-		InboundUUID  string          `json:"InboundUUID"`
-		InboundTag   string          `json:"InboundTag"`
-		HostUUID     string          `json:"HostUUID"`
-		HostRemark   string          `json:"HostRemark"`
-		HostAddress  string          `json:"HostAddress"`
-		HostPort     int             `json:"HostPort"`
-		FragmentJSON json.RawMessage `json:"FragmentJSON"`
-		InboundTags  []string        `json:"InboundTags"`
-		OutboundTags []string        `json:"OutboundTags"`
-	}
-	rawPushed, _ := json.Marshal(p.PushedNodes)
-	var rows []pushedRow
-	_ = json.Unmarshal(rawPushed, &rows)
-
-	for _, r := range rows {
+	for _, r := range p.PushedNodes {
 		var cid [16]byte
 		_, _ = rand.Read(cid[:])
 		contribID := hex.EncodeToString(cid[:])
@@ -2288,7 +2309,9 @@ func commitSharedTransitApply(ctx context.Context, db *sql.DB, p commitParams) (
 	)
 
 	var journalID string
-	if err:=tx.QueryRowContext(ctx,`UPDATE core_flow_apply_operations SET status='applied',version_id=$4,version_number=$5,updated_at=now() WHERE project_id=$1 AND flow_id=$2 AND plan_id=$3 AND status='reconciliation_required' RETURNING plan_id`,p.Project,p.Flow,p.PlanID,versionID,nextVer).Scan(&journalID);err!=nil{return "",0,err}
+	if err := tx.QueryRowContext(ctx, `UPDATE core_flow_apply_operations SET status='applied',version_id=$4,version_number=$5,updated_at=now() WHERE project_id=$1 AND flow_id=$2 AND plan_id=$3 AND status='reconciliation_required' RETURNING plan_id`, p.Project, p.Flow, p.PlanID, versionID, nextVer).Scan(&journalID); err != nil {
+		return "", 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return "", 0, err
 	}
@@ -2571,7 +2594,9 @@ func (c *remnawaveClient) upsertHost(ctx context.Context, existingHostUUID strin
 			InboundUUID string `json:"configProfileInboundUuid"`
 		} `json:"inbound"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err != nil {return "",err} else {
+	if err := c.call(ctx, http.MethodGet, "/hosts", nil, &hosts); err != nil {
+		return "", err
+	} else {
 		for _, h := range hosts {
 			if p.IsHidden {
 				if h.IsHidden && h.Remark == p.Remark {
