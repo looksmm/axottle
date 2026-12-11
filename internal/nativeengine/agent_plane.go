@@ -802,6 +802,7 @@ func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, fi
 		Addresses []struct {
 			IP, Iface, Interface string
 			IsPrimary            *bool `json:"is_primary"`
+			PrefixLen            *int  `json:"prefix_len"`
 		}
 		Interfaces, Routes, Rules json.RawMessage
 	}
@@ -837,17 +838,26 @@ func syncNodeIPInventory(ctx context.Context, tx *sql.Tx, nodeID, raw string, fi
 			continue
 		}
 		family := "v6"
+		bits := net.IPv6len * 8
 		if ip.To4() != nil {
 			family = "v4"
+			bits = net.IPv4len * 8
+		}
+		if a.PrefixLen != nil && (*a.PrefixLen < 0 || *a.PrefixLen > bits) {
+			full = false
+			a.PrefixLen = nil
 		}
 		iface := a.Iface
 		if iface == "" {
 			iface = a.Interface
 		}
 		seen = append(seen, ip.String())
-		if _, err := tx.ExecContext(ctx, `INSERT INTO node_ips(node_id,ip,family,iface,is_primary,present,last_seen_at,updated_at)
-			VALUES($1,$2,$3,$4,coalesce($5::boolean,false),true,$6,now())
-			ON CONFLICT(node_id,ip) DO UPDATE SET family=excluded.family,iface=coalesce(nullif(excluded.iface,''),node_ips.iface),is_primary=coalesce($5::boolean,node_ips.is_primary),present=true,last_seen_at=$6,updated_at=now()`, nodeID, ip.String(), family, iface, a.IsPrimary, report.Checked); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO node_ips(node_id,ip,family,iface,is_primary,present,last_seen_at,updated_at,prefix_len)
+			VALUES($1,$2,$3,$4,coalesce($5::boolean,false),true,$6,now(),coalesce($7::integer,0))
+			ON CONFLICT(node_id,ip) DO UPDATE SET family=excluded.family,iface=coalesce(nullif(excluded.iface,''),node_ips.iface),
+				is_primary=coalesce($5::boolean,node_ips.is_primary),present=true,last_seen_at=$6,updated_at=now(),
+				prefix_len=CASE WHEN node_ips.managed THEN node_ips.prefix_len ELSE coalesce($7::integer,node_ips.prefix_len) END`,
+			nodeID, ip.String(), family, iface, a.IsPrimary, report.Checked, a.PrefixLen); err != nil {
 			return err
 		}
 	}

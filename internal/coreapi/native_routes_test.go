@@ -498,9 +498,13 @@ func TestAgentInventoryAndExpiredTaskDB(t *testing.T) {
 	p := openNativePanel(t)
 	_, err := p.app.db.Exec(`CREATE TABLE agents(id text,node_id text,role text,remnawave_connection_id text,auth_token_hash text,auth_token_prefix text);
 	CREATE TABLE agent_tasks(id text primary key,kind text,status text,node_id text,remnawave_connection_id text,agent_id text,result_json jsonb,error_message text,finished_at timestamptz,updated_at timestamptz);
-	CREATE TABLE node_ips(node_id text,ip inet,family text,iface text,is_primary boolean,present boolean,last_seen_at timestamptz,updated_at timestamptz,primary key(node_id,ip));
+	CREATE TABLE nodes(id text,project_id text,status text,ip text);
+	INSERT INTO nodes VALUES ('n','pa','active','192.0.2.1');
+	CREATE TABLE node_ips(node_id text,ip text,family text,iface text,is_primary boolean NOT NULL DEFAULT false,present boolean,last_seen_at timestamptz,updated_at timestamptz,
+	prefix_len integer NOT NULL DEFAULT 0,managed boolean NOT NULL DEFAULT false,standby boolean DEFAULT false,gateway text,source text,role text,primary key(node_id,ip));
 	CREATE TABLE node_network_state(node_id text PRIMARY KEY,status text,reason text,interfaces_json jsonb,routes_json jsonb,rules_json jsonb,checked_at timestamptz);
-	INSERT INTO node_ips(node_id,ip,is_primary,present) VALUES ('n','192.0.2.1',true,true)`)
+	INSERT INTO node_ips(node_id,ip,is_primary,present) VALUES ('n','192.0.2.1',true,true);
+	INSERT INTO node_ips(node_id,ip,managed,prefix_len,present) VALUES ('n','192.0.2.2',true,27,true)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,11 +513,19 @@ func TestAgentInventoryAndExpiredTaskDB(t *testing.T) {
 	if _, err = p.app.db.Exec("INSERT INTO agents VALUES ('a','n','node',null,$1,$2)", string(hash), token[:12]); err != nil {
 		t.Fatal(err)
 	}
+	type address struct {
+		IP, Family, Iface string
+		Prefix            int  `json:"prefix_len"`
+		Primary           bool `json:"is_primary"`
+		Present           bool
+	}
 	for i, tc := range []struct {
 		status, report string
 		present        bool
 	}{
-		{"succeeded", `{"status":"ok","addresses":[{"iface":"eth0","ip":"192.0.2.1"}],"interfaces":[],"routes":[],"rules":[]}`, true},
+		{"succeeded", `{"status":"ok","addresses":[{"iface":"eth0","ip":"192.0.2.1","prefix_len":24},{"iface":"eth1","ip":"2001:db8::1","prefix_len":64},{"iface":"eth0","ip":"192.0.2.2","prefix_len":24}],"interfaces":[],"routes":[],"rules":[]}`, true},
+		{"succeeded", `{"status":"partial","addresses":[{"interface":"eth0","ip":"192.0.2.1"}]}`, true},
+		{"succeeded", `{"status":"ok","addresses":[{"iface":"eth0","ip":"192.0.2.1","prefix_len":33}],"interfaces":[],"routes":[],"rules":[]}`, true},
 		{"succeeded", `{"status":"partial","addresses":[]}`, true},
 		{"failed", `{"status":"ok","addresses":[],"interfaces":[],"routes":[],"rules":[]}`, true},
 		{"succeeded", `{"status":"ok","addresses":[],"interfaces":[],"routes":[],"rules":[]}`, false},
@@ -527,10 +539,21 @@ func TestAgentInventoryAndExpiredTaskDB(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatal(i, w.Code, w.Body)
 		}
-		var present, primary bool
-		var iface, family string
-		if err = p.app.db.QueryRow("SELECT present,is_primary,iface,family FROM node_ips WHERE node_id='n'").Scan(&present, &primary, &iface, &family); err != nil || present != tc.present || !primary || iface != "eth0" || family != "v4" {
-			t.Fatal(i, present, primary, iface, family, err)
+		w = call(p.http, "GET", "/api/v1/nodes/n/network?project_id=pa", "", p.owner, "")
+		var network struct{ Addresses []address }
+		want := map[string]address{
+			"192.0.2.1":   {"192.0.2.1", "v4", "eth0", 24, true, tc.present},
+			"192.0.2.2":   {"192.0.2.2", "v4", "eth0", 27, false, tc.present},
+			"2001:db8::1": {"2001:db8::1", "v6", "eth1", 64, false, tc.present},
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &network); w.Code != 200 || err != nil || len(network.Addresses) != len(want) {
+			t.Fatalf("report %d: HTTP %d %s", i, w.Code, w.Body)
+		}
+		for _, addr := range network.Addresses {
+			if addr != want[addr.IP] {
+				t.Fatalf("report %d: got %+v, want %+v", i, addr, want[addr.IP])
+			}
+			delete(want, addr.IP)
 		}
 	}
 	if w := call(p.http, "POST", "/agent/v1/tasks/gone/result", `{"status":"succeeded"}`, token, ""); w.Code != 410 {
