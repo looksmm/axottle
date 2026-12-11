@@ -111,12 +111,16 @@ func flowAccess(r *http.Request, read Reader, flow, project string) int {
 }
 
 type compiledPlanDoc struct {
-	ID       string            `json:"id"`
-	Revision string            `json:"revision"`
-	BundleID string            `json:"bundle_id"`
-	Version  string            `json:"version_id"`
-	Project  string            `json:"project_id"`
-	Profiles []compiledProfile `json:"profiles"`
+	Compiler     string    `json:"compiler"`
+	Status       string    `json:"status"`
+	CheckedLocal time.Time `json:"local_reality_checked_at"`
+	localPlan    *realityPlan
+	ID           string            `json:"id"`
+	Revision     string            `json:"revision"`
+	BundleID     string            `json:"bundle_id"`
+	Version      string            `json:"version_id"`
+	Project      string            `json:"project_id"`
+	Profiles     []compiledProfile `json:"profiles"`
 }
 
 type compiledProfile struct {
@@ -380,6 +384,11 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	if err != nil {
 		return false, nil
 	}
+	if plan.Status != "compiled" && plan.Compiler != "direct-go" {
+		// The Engine review path can apply a blocked upstream plan only after
+		// checking its node proofs and the current graph.
+		return false, nil
+	}
 	var entryProfile *compiledProfile
 	var transitProfile *compiledProfile
 	for i := range plan.Profiles {
@@ -425,6 +434,37 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	bundle, err := loadBundleMeta(ctx, s.Database, project, flow)
 	if err != nil {
 		return true, fmt.Errorf("load bundle: %w", err)
+	}
+	var recovering bool
+	if err := lock.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM core_flow_apply_operations WHERE project_id=$1 AND flow_id=$2 AND plan_id=$3 AND revision=$4 AND status='reconciliation_required')`, project, flow, planID, plan.Revision).Scan(&recovering); err != nil {
+		return true, err
+	}
+	if plan.Status != "compiled" || (!recovering && plan.Version != bundle.DraftVersionID) {
+		response(w, http.StatusConflict, map[string]string{"message": "План содержит ошибки или относится к другой версии черновика. Пересоберите план."})
+		return true, nil
+	}
+	if !recovering && plan.Compiler == "direct-go" {
+		current, found, err := loadDirectCompileInput(ctx, s.Database, project, flow)
+		if err != nil {
+			return true, err
+		}
+		fresh, supported, err := buildDirectCompilePlan(current)
+		if err != nil {
+			return true, err
+		}
+		if !found || !supported || stringVal(fresh["revision"]) != plan.Revision {
+			response(w, http.StatusConflict, map[string]string{"message": "После компиляции изменился граф или пул. Пересоберите план."})
+			return true, nil
+		}
+	}
+	if plan.localPlan != nil && (plan.CheckedLocal.IsZero() || time.Since(plan.CheckedLocal) > 3*time.Minute || time.Until(plan.CheckedLocal) > 0) {
+		checks := s.checkDirectTargets(r, read, *plan.localPlan, plan.localPlan.directLoopbacks())
+		for _, check := range checks {
+			if check.state != "ready" {
+				response(w, http.StatusConflict, map[string]string{"code": check.state, "message": nodeReasons[check.state]})
+				return true, nil
+			}
+		}
 	}
 	draftGraphRaw, draftPorts, err := loadDraftGraph(ctx, s.Database, bundle.DraftVersionID)
 	if err != nil {
@@ -1849,6 +1889,13 @@ func loadCompiledPlan(ctx context.Context, db *sql.DB, project, flow, planID, re
 	}
 	if doc.ID != planID || doc.BundleID != flow || doc.Project != project || (revision != "" && doc.Revision != revision) {
 		return compiledPlanDoc{}, errors.New("plan mismatch")
+	}
+	var p realityPlan
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return compiledPlanDoc{}, err
+	}
+	if len(p.directLoopbacks()) > 0 {
+		doc.localPlan = &p
 	}
 	return doc, nil
 }

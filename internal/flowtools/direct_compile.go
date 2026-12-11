@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -48,7 +51,7 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 		if !actor.IsSuper && !actor.IsAdmin && !slices.Contains(actor.Permissions, "connection_units.apply") {
 			return false
 		}
-		raw, handled, err := compileFlowFromDB(r.Context(), s.Database, project, flow)
+		raw, handled, err := s.compileFlowFromDB(r, read, project, flow)
 		if !handled {
 			return false
 		}
@@ -69,7 +72,7 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 	raw, ok := loadLatestCompilePlanJSON(r.Context(), s.Database, project, flow)
 	if !ok {
 		// If no plan has been persisted yet, compile on demand if supported.
-		compiled, handled, err := compileFlowFromDB(r.Context(), s.Database, project, flow)
+		compiled, handled, err := s.compileFlowFromDB(r, read, project, flow)
 		if !handled || err != nil {
 			return false
 		}
@@ -101,7 +104,7 @@ func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow st
 	} else {
 		err = sql.ErrNoRows
 	}
-	if err != nil {
+	if draftVersion == "" {
 		err = db.QueryRowContext(ctx,
 			`SELECT summary_json::text FROM flow_compile_plans WHERE bundle_id=$1 ORDER BY created_at DESC LIMIT 1`,
 			flow,
@@ -109,6 +112,19 @@ func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow st
 	}
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return nil, false
+	}
+	// Older direct plans have no node measurements. Never display their empty
+	// preflight as a successful loopback check.
+	var old realityPlan
+	if json.Unmarshal([]byte(raw), &old) == nil && len(old.Reality.Targets) == 0 {
+		if targets := old.directLoopbacks(); len(targets) > 0 {
+			var doc map[string]any
+			if json.Unmarshal([]byte(raw), &doc) == nil {
+				setDirectRealityResults(doc, resultStates(targets, "node_check_required"))
+				updated, err := json.Marshal(doc)
+				return updated, err == nil
+			}
+		}
 	}
 	// Ensure legacy plans with stale panel-side loopback/UFW errors don't leak through on GET.
 	var plan compiledPlanDoc
@@ -185,7 +201,8 @@ type dcCompileInput struct {
 	Nodes   map[string]nodeMeta
 }
 
-func compileFlowFromDB(ctx context.Context, db *sql.DB, project, flow string) ([]byte, bool, error) {
+func (s *LocalReality) compileFlowFromDB(r *http.Request, read Reader, project, flow string) ([]byte, bool, error) {
+	ctx, db := r.Context(), s.Database
 	in, ok, err := loadDirectCompileInput(ctx, db, project, flow)
 	if err != nil || !ok {
 		return nil, ok, err
@@ -197,6 +214,21 @@ func compileFlowFromDB(ctx context.Context, db *sql.DB, project, flow string) ([
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return nil, true, err
+	}
+	var p realityPlan
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, true, err
+	}
+	if targets := p.directLoopbacks(); len(targets) > 0 {
+		results := resultStates(targets, "node_check_required")
+		if r.Method == http.MethodPost {
+			results = s.checkDirectTargets(r, read, p, targets)
+		}
+		setDirectRealityResults(doc, results)
+		raw, err = json.Marshal(doc)
+		if err != nil {
+			return nil, true, err
+		}
 	}
 	planID := stringVal(doc["id"])
 	status := stringVal(doc["status"])
@@ -240,6 +272,99 @@ func compileFlowFromDB(ctx context.Context, db *sql.DB, project, flow string) ([
 		return nil, true, fmt.Errorf("commit compile plan: %w", err)
 	}
 	return raw, true, nil
+}
+
+// A loopback address belongs to the node assigned to this inbound.
+func (p realityPlan) directLoopbacks() []localSelection {
+	var out []localSelection
+	for _, pr := range p.Profiles {
+		for _, in := range pr.Body.Inbounds {
+			if in.Stream.Security != "reality" {
+				continue
+			}
+			host, portText, err := net.SplitHostPort(in.Stream.Reality.Target)
+			if err != nil {
+				continue
+			}
+			ip, ipErr := netip.ParseAddr(host)
+			if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+				ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+			} else if ipErr != nil || !ip.Unmap().IsLoopback() {
+				continue
+			}
+			port, err := strconv.ParseUint(portText, 10, 16)
+			target := localTarget{Address: in.Stream.Reality.Target, SNI: firstNonEmpty(in.Stream.Reality.Names...), Fingerprint: pr.Fingerprints[in.Tag], Limit: 8192}
+			if err == nil && port > 0 {
+				target.Address = netip.AddrPortFrom(ip.Unmap(), uint16(port)).String()
+			}
+			if target.Fingerprint == "" {
+				target.Fingerprint = "chrome"
+			}
+			nodes := pr.Nodes[in.Tag]
+			if len(nodes) == 0 {
+				nodes = []string{""}
+			}
+			for _, node := range nodes {
+				out = append(out, localSelection{Node: node, Block: pr.Block[in.Tag], Target: target})
+			}
+		}
+	}
+	return out
+}
+
+func (s *LocalReality) checkDirectTargets(r *http.Request, read Reader, p realityPlan, targets []localSelection) []nodeResult {
+	if len(targets) > 32 || !nativeWrite(r) || authorize(r, read, "nodes.operate") != http.StatusOK {
+		return resultStates(targets, "node_check_required")
+	}
+	for _, t := range targets {
+		_, local := parseLoopbackAddrPort(t.Target.Address)
+		if !local || !identifier.MatchString(t.Node) || !identifier.MatchString(t.Block) || !localName.MatchString(t.Target.SNI) || len(t.Target.SNI) > 253 || !slices.Contains([]string{"chrome", "firefox", "safari", "ios", "edge", "android"}, t.Target.Fingerprint) {
+			return resultStates(targets, "node_check_required")
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+	return s.probePlan(r.WithContext(ctx), read, p, targets)
+}
+
+func setDirectRealityResults(doc map[string]any, results []nodeResult) {
+	entries := make([]map[string]any, 0, len(results))
+	// The draft compiler produces typed slices. Legacy persisted documents are
+	// decoded with ordinary JSON types, so preserve existing issues in both cases.
+	issues, typed := doc["issues"].([]map[string]any)
+	if !typed {
+		for _, item := range sliceAny(doc["issues"]) {
+			if issue, ok := item.(map[string]any); ok {
+				issues = append(issues, issue)
+			}
+		}
+	}
+	status := "ready"
+	for _, result := range results {
+		t := result.target
+		state := result.state
+		if state == "planned_ready" {
+			state = "listener_missing"
+		}
+		entry := map[string]any{"target": t.Target.Address, "server_name": t.Target.SNI, "fingerprint": t.Target.Fingerprint, "block_ids": []string{t.Block}, "node_id": t.Node, "status": state, "message": nodeReasons[state]}
+		if result.job != "" {
+			entry["probe_source"] = "node"
+		}
+		if state == "ready" {
+			entry["largest_server_record_bytes"] = result.largest
+			entry["server_record_limit_bytes"] = t.Target.Limit
+		} else {
+			status = "blocked"
+			doc["status"] = "failed"
+			issues = append(issues, map[string]any{"code": "flow.reality_target_preflight_failed", "severity": "error", "field": "reality.dest", "block_id": t.Block, "params": entry})
+		}
+		entries = append(entries, entry)
+	}
+	doc["issues"] = issues
+	doc["reality_preflight"] = map[string]any{"status": status, "targets": entries}
+	if status == "ready" {
+		doc["local_reality_checked_at"] = time.Now().UTC()
+	}
 }
 
 func loadDirectCompileInput(ctx context.Context, db *sql.DB, project, flow string) (dcCompileInput, bool, error) {
@@ -911,6 +1036,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 
 	doc := map[string]any{
 		"id":                     dcRandomHex16(),
+		"compiler":               "direct-go",
 		"revision":               revision,
 		"bundle_id":              in.Bundle.ID,
 		"version_id":             in.Bundle.DraftVersionID,

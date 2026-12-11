@@ -1,13 +1,13 @@
 package flowtools
 
 import (
- "github.com/looksmm/axottle/internal/secretstore"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/looksmm/axottle/internal/secretstore"
 	"io"
 	"log"
 	"net/http"
@@ -65,6 +65,7 @@ type realityPlan struct {
 	} `json:"reality_preflight"`
 	peerInbounds map[string][]peerInbound
 	Profiles     []struct {
+		Fingerprints   map[string]string   `json:"inbound_client_fingerprints"`
 		SourceNodes    []string            `json:"node_ids"`
 		OutboundBlocks map[string]string   `json:"outbound_block_ids"`
 		DestNodes      map[string][]string `json:"outbound_node_ids"`
@@ -377,7 +378,7 @@ type localJob struct {
 	expires                                             time.Time
 }
 type LocalReality struct {
- Secrets *secretstore.Service
+	Secrets  *secretstore.Service
 	Database *sql.DB
 	PostTask func(*http.Request, string, any, any) int
 	mu       sync.Mutex
@@ -891,6 +892,7 @@ func (s *LocalReality) Apply(w http.ResponseWriter, r *http.Request, read Reader
 	}
 	s.dispatchChecked(w, r, apply, input, p, targets)
 }
+
 type statusRecorder struct {
 	http.ResponseWriter
 	status int

@@ -283,3 +283,24 @@ func TestDirectCompileFallsBackForUnsupportedBlocks(t *testing.T) {
 		t.Fatalf("expected unsupported fallback for haproxy block, got supported=%v err=%v", supported, err)
 	}
 }
+
+func TestDirectLoopbackReadiness(t *testing.T) {
+	var plan realityPlan
+	if err := json.Unmarshal([]byte(realityFixture), &plan); err != nil {
+		t.Fatal(err)
+	}
+	targets := plan.directLoopbacks()
+	if len(targets) != 1 || targets[0].Node != "node" || targets[0].Block != "outer" || targets[0].Target.Address != "[::1]:2053" {
+		t.Fatalf("bad local assignments: %+v", targets)
+	}
+	for _, state := range []string{"ready", "listener_missing", "agent_unavailable", "node_check_required"} {
+		doc := map[string]any{"status": "compiled"}
+		setDirectRealityResults(doc, resultStates(targets, state))
+		pre := doc["reality_preflight"].(map[string]any)
+		record := pre["targets"].([]map[string]any)[0]
+		_, measured := doc["local_reality_checked_at"]
+		if record["status"] != state || (doc["status"] == "compiled") != (state == "ready") || measured != (state == "ready") {
+			t.Fatalf("%s: %+v", state, doc)
+		}
+	}
+}
