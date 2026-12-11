@@ -492,3 +492,60 @@ func TestHealthPolicyWriteFailureDB(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestPublicNodeTrafficListAndDetailDB(t *testing.T) {
+	p := openNativePanel(t)
+	_, err := p.app.db.Exec(`CREATE TABLE nodes(id text, name text, display_name text, ip text, domain text, remnawave_node_id text, connection_id text, status text,
+	traffic_status text, source text, management_mode text, runtime_mode text, node_type text, country_code text, country_name text, city text,
+	location_json jsonb, ssh_port int, ssh_user text, ssh_auth_mode text, node_port int, config_profile_uuid text, dns_mode text, cert_mode
+	text, domain_source text, domain_config_json jsonb, security_profile_id text, monitoring_config_json jsonb, recovery_config_json jsonb,
+	custom_geo_files jsonb, weight int, priority int, uplink_mbps int, provider_plugin_id text, provider_instance_id text, provisioning_mode
+	text, provider_bundle_id text, provider_account_id text, provider_resource_id text, provider_plan_code text, notes text, tags_json jsonb,
+	pools_json jsonb, cert_issuer text, cert_not_after timestamptz, cert_days_left int, cert_source text, cert_checked_at timestamptz,
+	cert_last_error text, last_security_check_status text, last_security_check_error text, last_security_services_overall text,
+	last_security_services_report_json jsonb, project_id text, created_at timestamptz default now(), updated_at timestamptz default now(),
+	agent_status text, os_family text, os_distro text, os_version text, kernel_version text, arch text, capabilities_json jsonb, health_status
+	text, last_seen_at timestamptz);
+	CREATE TABLE agents(node_id text,status text,agent_version text,os_family text,os_distro text,os_version text,kernel_version text,arch
+	text,capabilities_json jsonb,last_heartbeat_at timestamptz);
+	CREATE TABLE node_current_status(node_id text,agent_status text,remnawave_status text,health_status text,services_json jsonb,cpu_percent
+	numeric,mem_percent numeric,disk_percent numeric,load_avg_1 numeric,uptime_seconds int,last_heartbeat_at timestamptz);
+	CREATE TABLE remnawave_nodes_snapshot(connection_id text,remnawave_node_id text,status text,raw_json jsonb,updated_at timestamptz);
+	CREATE TABLE remnawave_connections(id text,project_id text);
+	CREATE TABLE node_group_members(node_id text,drained boolean,enabled boolean);
+	CREATE TABLE node_suppressions(node_id text,state text,expires_at timestamptz);
+	CREATE TABLE connection_bundles(id text,name text);
+	CREATE TABLE node_config_contributions(node_id text,bundle_id text,profile_role text,status text);
+	INSERT INTO projects(id,name) VALUES ('pa','A');
+	INSERT INTO nodes(id,project_id,name,status,traffic_status,agent_status,location_json)
+	VALUES ('applied','pa','Applied','active','standby','online','{"provider":"dhost.su","provider_id":"dhost-su"}'),
+	('draft','pa','Draft','active','standby','online','{"provider":"QWINS","provider_id":"qwins-hoster"}');
+	INSERT INTO connection_bundles VALUES ('flow','Flow');
+	INSERT INTO node_config_contributions VALUES ('applied','flow','entry','active'),('draft','flow','entry','draft')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type node struct {
+		ID       string
+		Traffic  string `json:"traffic_status"`
+		Location map[string]any
+	}
+	w := call(p.http, "GET", "/api/v1/nodes?project_id=pa", "", p.owner, "")
+	var list struct{ Nodes []node }
+	if err = json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != 200 || len(list.Nodes) != 2 {
+		t.Fatal(w.Code, w.Body, err)
+	}
+	for _, n := range list.Nodes {
+		want := "standby"
+		domain := "qwins.co"
+		if n.ID == "applied" {
+			want = "active"
+			domain = "dhost.su"
+		}
+		w = call(p.http, "GET", "/api/v1/nodes/"+n.ID+"?project_id=pa", "", p.owner, "")
+		var detail node
+		if err = json.Unmarshal(w.Body.Bytes(), &detail); err != nil || w.Code != 200 || n.Traffic != want || detail.Traffic != want || detail.Location["provider_logo_url"] != "/axottle-assets/provider-icon?domain="+domain {
+			t.Fatal(n, w.Code, w.Body, err)
+		}
+	}
+}
