@@ -422,6 +422,7 @@ func (a *APIPlane) scanNodeSummaryRow(s taskScanner) (map[string]any, error) {
 			}
 		}
 	}
+	normalizeProviderIcon(loc)
 
 	scoreObj := computeNodeScore(status, agStatus, rwStatus, healthSt, trafficSt, hasFlow, isSuppressed, cpu, mem, disk)
 
@@ -580,6 +581,7 @@ func (a *APIPlane) handlePatchNode(w http.ResponseWriter, r *http.Request, nodeI
 				merged["country_name"] = countryCodeToName(cc)
 			}
 		}
+		normalizeProviderIcon(merged)
 		if b, err := json.Marshal(merged); err == nil {
 			locRaw = string(b)
 		}
@@ -1728,6 +1730,7 @@ func (a *APIPlane) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.ProviderLogoAsset) != "" {
 		loc["provider_logo_asset"] = strings.TrimSpace(req.ProviderLogoAsset)
 	}
+	normalizeProviderIcon(loc)
 	locBytes, _ := json.Marshal(loc)
 	mgmt := strings.TrimSpace(req.ManagementMode)
 	if mgmt == "" {

@@ -67,6 +67,23 @@ var extraProviderAliases = []hostingProviderDef{
 	{ID: "selectel", Name: "Selectel", Domain: "selectel.ru", DocsURL: "https://selectel.ru", Aliases: []string{"selectel"}},
 }
 
+func bundledProviderIcon(id string) string {
+	switch id {
+	case "dhost-su":
+		return "/axottle-assets/provider-icon?domain=dhost.su"
+	case "qwins-hoster":
+		return "/axottle-assets/provider-icon?domain=qwins.co"
+	}
+	return ""
+}
+
+func normalizeProviderIcon(location map[string]any) {
+	if icon := bundledProviderIcon(strField(location, "provider_id")); icon != "" {
+		location["provider_logo_url"] = icon
+		delete(location, "provider_logo_asset")
+	}
+}
+
 func inferProviderFromName(name string) (id, display, logoURL string) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
@@ -78,8 +95,8 @@ func inferProviderFromName(name string) (id, display, logoURL string) {
 	for _, p := range all {
 		for _, a := range p.Aliases {
 			if strings.Contains(lower, "["+a+"]") || strings.Contains(lower, "("+a+")") || strings.Contains(lower, " "+a) || strings.HasPrefix(lower, a+" ") {
-				logo := ""
-				if p.Domain != "" {
+				logo := bundledProviderIcon(p.ID)
+				if logo == "" && p.Domain != "" {
 					logo = "https://www.google.com/s2/favicons?domain=" + p.Domain + "&sz=64"
 				}
 				return p.ID, p.Name, logo

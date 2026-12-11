@@ -375,6 +375,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		agentupdates.Serve(w, r)
 		return
 	}
+	if r.URL.Path=="/axottle-assets/provider-icon"{serveProviderIcon(w,r);return}
 	if r.URL.Path == "/axottle-assets/operations.css" {
 		flowtools.Styles(w, r)
 		return
@@ -700,6 +701,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}).ServeHTTP(w, request)
 		return
 	}
+	if request.Method=="GET" && providerChunk(request.URL.Path){request.Header.Set("Accept-Encoding","identity");request.Header.Del("If-None-Match");request.Header.Del("If-Modified-Since");s.engine.ProjectedProxy(projectProviderChunk).ServeHTTP(w,request);return}
 	if flowtools.Document(request) {
 		wantGzip := flowtools.AcceptsGzip(request)
 		request.Header.Set("Accept-Encoding", "identity")
