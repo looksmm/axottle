@@ -1229,3 +1229,391 @@ func TestMergeSharedEntryConfigPreservesPerExitVlessRoutesAndExpandsAI(t *testin
 		t.Fatalf("re-apply duplicated rules: got %d want %d", len(again["routing"].(map[string]any)["rules"].([]any)), len(rules))
 	}
 }
+
+func TestResolveSafeEntryPortAvoidsNginxAndReusesExitPort(t *testing.T) {
+	po1Meta := nodeMeta{ID: "po1", Name: "PO-1", IP: "201.58.139.6", Domain: "po1.surverssss.pro"}
+	po1ExitCfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag":    "exit-PO-1-2053-direct",
+				"listen": "::",
+				"port":   float64(2053),
+				"streamSettings": map[string]any{
+					"realitySettings": map[string]any{"target": "127.0.0.1:12053"},
+				},
+			},
+			map[string]any{
+				"tag":    "exit-PO-1-2053-client-xhttp-direct",
+				"listen": "127.0.0.1",
+				"port":   float64(12053),
+				"streamSettings": map[string]any{
+					"realitySettings": map[string]any{"target": "po1.surverssss.pro:443"},
+				},
+			},
+		},
+	}
+
+	// Case 1: config signal alone (no agent inspect) detects 443 is SelfSteal -> reuses 2053.
+	port, reason := resolveSafeEntryPort(443, po1ExitCfg, po1Meta, nil)
+	if port != 2053 || reason != "reused_existing_xray_port" {
+		t.Fatalf("expected port 2053 (reused_existing_xray_port), got %d (%s)", port, reason)
+	}
+
+	// Case 2: live listener.inspect shows nginx on 443 & 8443, xray on 2053 -> reuses 2053.
+	inspected := map[int]portInspectState{
+		443:  {OccupiedByOther: true},
+		2053: {OwnedByXray: true},
+		8443: {OccupiedByOther: true},
+		9443: {Free: true},
+	}
+	port, reason = resolveSafeEntryPort(443, po1ExitCfg, po1Meta, inspected)
+	if port != 2053 || reason != "reused_existing_xray_port" {
+		t.Fatalf("expected port 2053 with inspect, got %d (%s)", port, reason)
+	}
+
+	// Case 3: fresh node (no existing Xray profile) with nginx on 443 & 2053 & 8443 -> picks 9443.
+	freshInspect := map[int]portInspectState{
+		443:  {OccupiedByOther: true},
+		2053: {OccupiedByOther: true},
+		8443: {OccupiedByOther: true},
+		9443: {Free: true},
+	}
+	port, reason = resolveSafeEntryPort(443, nil, po1Meta, freshInspect)
+	if port != 9443 || reason != "avoided_occupied_port" {
+		t.Fatalf("expected free port 9443, got %d (%s)", port, reason)
+	}
+
+	// Case 4: RU-5 style node where Xray owns 443 -> keeps 443 untouched!
+	ru5Inspect := map[int]portInspectState{
+		443:  {OwnedByXray: true},
+		8443: {OccupiedByOther: true},
+	}
+	port, reason = resolveSafeEntryPort(443, nil, nodeMeta{Name: "RU-5", Domain: "ru1.rubube.pro"}, ru5Inspect)
+	if port != 443 || reason != "" {
+		t.Fatalf("expected RU-5 to keep 443, got %d (%s)", port, reason)
+	}
+}
+
+func TestMultiRoleNodeCoexistenceEntryAndExitRoundTrip(t *testing.T) {
+	privExit1, sidExit1, err := generateRealityCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privExit2, sidExit2, err := generateRealityCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privEntry, sidEntry, err := generateRealityCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start with live axottle-exit-PO-1 (from Auto Flow).
+	po1ExitCfg := map[string]any{
+		"log": map[string]any{"loglevel": "info"},
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "exit-PO-1-2053-direct",
+				"listen":   "::",
+				"port":     float64(2053),
+				"protocol": "vless",
+				"settings": map[string]any{"clients": []any{map[string]any{"id": "21b88467-4093-4dc4-a9e7-79557ee86c7b", "flow": "xtls-rprx-vision"}}, "decryption": "none"},
+				"streamSettings": map[string]any{
+					"network":  "raw",
+					"security": "reality",
+					"realitySettings": map[string]any{
+						"target":      "127.0.0.1:12053",
+						"privateKey":  privExit1,
+						"shortIds":    []any{sidExit1},
+						"serverNames": []any{"po1.surverssss.pro"},
+					},
+				},
+			},
+			map[string]any{
+				"tag":      "exit-PO-1-2053-client-xhttp-direct",
+				"listen":   "127.0.0.1",
+				"port":     float64(12053),
+				"protocol": "vless",
+				"settings": map[string]any{"clients": []any{}, "decryption": "none"},
+				"streamSettings": map[string]any{
+					"network":       "xhttp",
+					"security":      "reality",
+					"xhttpSettings": map[string]any{"path": "/", "mode": "auto"},
+					"realitySettings": map[string]any{
+						"target":      "po1.surverssss.pro:443",
+						"privateKey":  privExit2,
+						"shortIds":    []any{sidExit2},
+						"serverNames": []any{"po1.surverssss.pro"},
+					},
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "DIRECT", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "ForceIPv4"}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "IPIfNonMatch",
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"exit-PO-1-2053-direct"}, "outboundTag": "DIRECT"},
+				map[string]any{"type": "field", "inboundTag": []any{"exit-PO-1-2053-client-xhttp-direct"}, "outboundTag": "DIRECT"},
+			},
+		},
+	}
+
+	// Step 1: Apply standalone direct Poland Flow onto PO-1 (chained onto existing Xray port 2053).
+	polandFrag := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "entry-poland",
+				"listen":   "0.0.0.0",
+				"port":     float64(2053),
+				"protocol": "vless",
+				"settings": map[string]any{"clients": []any{}, "decryption": "none"},
+				"streamSettings": map[string]any{
+					"network":       "xhttp",
+					"security":      "reality",
+					"xhttpSettings": map[string]any{"path": "/", "mode": "auto"},
+					"realitySettings": map[string]any{
+						"target":      "po1.surverssss.pro:443",
+						"privateKey":  privEntry,
+						"shortIds":    []any{sidEntry},
+						"serverNames": []any{"po1.surverssss.pro"},
+					},
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "DIRECT", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "ForceIPv4"}},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"entry-poland"}, "network": "tcp,udp", "outboundTag": "DIRECT"},
+			},
+		},
+	}
+
+	merged, activeTag, err := mergeSharedEntryConfig(po1ExitCfg, polandFrag, "po1.surverssss.pro", "entry-poland", 2053, "62345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activeTag != "entry-poland" {
+		t.Fatalf("expected activeTag entry-poland, got %s", activeTag)
+	}
+
+	// Verify 3-hop REALITY chain on port 2053:
+	// exit-PO-1-2053-direct (::2053 -> 127.0.0.1:12053)
+	// exit-PO-1-2053-client-xhttp-direct (127.0.0.1:12053 -> 127.0.0.1:12054)
+	// entry-poland (127.0.0.1:12054 -> po1.surverssss.pro:443)
+	inByTag := map[string]map[string]any{}
+	for _, item := range sliceAny(merged["inbounds"]) {
+		m := item.(map[string]any)
+		inByTag[stringVal(m["tag"])] = m
+	}
+	if len(inByTag) != 3 {
+		t.Fatalf("expected 3 inbounds, got %d: %+v", len(inByTag), merged["inbounds"])
+	}
+	if stringVal(inByTag["exit-PO-1-2053-direct"]["listen"]) != "::" || intVal(inByTag["exit-PO-1-2053-direct"]["port"]) != 2053 {
+		t.Fatalf("outer exit inbound mutated: %+v", inByTag["exit-PO-1-2053-direct"])
+	}
+	if realityTargetOf(inByTag["exit-PO-1-2053-client-xhttp-direct"]) != "127.0.0.1:12054" {
+		t.Fatalf("expected middle exit inbound to chain to 127.0.0.1:12054, got %s", realityTargetOf(inByTag["exit-PO-1-2053-client-xhttp-direct"]))
+	}
+	if stringVal(inByTag["entry-poland"]["listen"]) != "127.0.0.1" || intVal(inByTag["entry-poland"]["port"]) != 12054 {
+		t.Fatalf("expected entry-poland on 127.0.0.1:12054, got %+v", inByTag["entry-poland"])
+	}
+	if realityTargetOf(inByTag["entry-poland"]) != "po1.surverssss.pro:443" {
+		t.Fatalf("expected entry-poland fallback po1.surverssss.pro:443, got %s", realityTargetOf(inByTag["entry-poland"]))
+	}
+
+	// Verify both exit rules, vlessRoute entry rule, AND non-vlessRoute DIRECT fallback rule exist.
+	hasExitRule := false
+	hasVlessRouteRule := false
+	hasDirectFallback := false
+	for _, r := range sliceAny(merged["routing"].(map[string]any)["rules"]) {
+		rm := r.(map[string]any)
+		inTags := sliceStrings(rm["inboundTag"])
+		if slices.Contains(inTags, "exit-PO-1-2053-direct") && rm["outboundTag"] == "DIRECT" {
+			hasExitRule = true
+		}
+		if slices.Contains(inTags, "entry-poland") && rm["vlessRoute"] == "62345" && rm["outboundTag"] == "DIRECT" {
+			hasVlessRouteRule = true
+		}
+		if slices.Contains(inTags, "entry-poland") && stringVal(rm["vlessRoute"]) == "" && rm["outboundTag"] == "DIRECT" {
+			hasDirectFallback = true
+		}
+	}
+	if !hasExitRule || !hasVlessRouteRule || !hasDirectFallback {
+		t.Fatalf("missing routing rules: exit=%v vlessRoute=%v fallback=%v", hasExitRule, hasVlessRouteRule, hasDirectFallback)
+	}
+
+	// Step 2: Re-apply Poland Flow (idempotency check — must NOT add a 4th inbound!).
+	mergedAgain, activeTag2, err := mergeSharedEntryConfig(merged, polandFrag, "po1.surverssss.pro", "entry-poland", 2053, "62345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activeTag2 != "entry-poland" || len(sliceAny(mergedAgain["inbounds"])) != 3 {
+		t.Fatalf("idempotent re-apply broke inbounds: tag=%s count=%d", activeTag2, len(sliceAny(mergedAgain["inbounds"])))
+	}
+
+	// Step 3: Re-apply Auto Flow (buildPerExitNodeConfig) onto the combined profile —
+	// MUST keep entry-poland chained at 127.0.0.1:12054 with its keys, rules, and DNS intact!
+	transitProf := &compiledProfile{
+		Role:           "transit",
+		NodeIDs:        []string{"po1"},
+		InboundNodeIDs: map[string][]string{"transit-auto-1": {"po1"}},
+		Body: map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"tag":      "transit-auto-1",
+					"listen":   "::",
+					"port":     float64(2053),
+					"protocol": "vless",
+					"streamSettings": map[string]any{
+						"network":         "raw",
+						"security":        "reality",
+						"realitySettings": map[string]any{"serverNames": []any{"po1.surverssss.pro"}},
+					},
+				},
+			},
+			"outbounds": []any{map[string]any{"tag": "DIRECT", "protocol": "freedom"}},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "inboundTag": []any{"transit-auto-1"}, "outboundTag": "DIRECT"}},
+			},
+		},
+	}
+	rebuilt, activeExits, _, _, err := buildPerExitNodeConfig(
+		"po1",
+		nodeMeta{ID: "po1", Name: "PO-1", IP: "201.58.139.6", Domain: "po1.surverssss.pro"},
+		transitProf,
+		mergedAgain,
+		nil,
+		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
+		true,
+		clientTransportSpec{Network: "xhttp", SettingsKey: "xhttpSettings", SettingsValue: map[string]any{"path": "/", "mode": "auto"}, Path: "/", Fingerprint: "firefox"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activeExits) != 2 {
+		t.Fatalf("expected 2 exit activeTransitInbounds (excluding entry-poland), got %d", len(activeExits))
+	}
+	rebuiltByTag := map[string]map[string]any{}
+	for _, item := range sliceAny(rebuilt["inbounds"]) {
+		m := item.(map[string]any)
+		rebuiltByTag[stringVal(m["tag"])] = m
+	}
+	if len(rebuiltByTag) != 3 {
+		t.Fatalf("expected 3 inbounds after Auto re-apply, got %d: %+v", len(rebuiltByTag), rebuilt["inbounds"])
+	}
+	if rebuiltByTag["entry-poland"] == nil {
+		t.Fatal("Auto re-apply dropped entry-poland inbound!")
+	}
+	if intVal(rebuiltByTag["entry-poland"]["port"]) != 12054 || realityTargetOf(rebuiltByTag["entry-poland"]) != "po1.surverssss.pro:443" {
+		t.Fatalf("Auto re-apply broke entry-poland chain: %+v", rebuiltByTag["entry-poland"])
+	}
+	if realityTargetOf(rebuiltByTag["exit-PO-1-2053-client-xhttp-direct"]) != "127.0.0.1:12054" {
+		t.Fatalf("Auto re-apply broke exit->entry link: %s", realityTargetOf(rebuiltByTag["exit-PO-1-2053-client-xhttp-direct"]))
+	}
+	// Verify entry-poland privateKey & clients:[] were NOT overwritten by transit credentials!
+	entryRS := rebuiltByTag["entry-poland"]["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+	if stringVal(entryRS["privateKey"]) != privEntry {
+		t.Fatalf("Auto re-apply rotated entry-poland privateKey!")
+	}
+	if len(sliceAny(rebuiltByTag["entry-poland"]["settings"].(map[string]any)["clients"])) != 0 {
+		t.Fatalf("Auto re-apply injected transit client into entry-poland!")
+	}
+	// Verify entry-poland routing rule and DNS survived Auto re-apply.
+	foundEntryRule := false
+	for _, r := range sliceAny(rebuilt["routing"].(map[string]any)["rules"]) {
+		rm := r.(map[string]any)
+		if slices.Contains(sliceStrings(rm["inboundTag"]), "entry-poland") && rm["vlessRoute"] == "62345" {
+			foundEntryRule = true
+		}
+	}
+	if !foundEntryRule {
+		t.Fatal("Auto re-apply dropped entry-poland vlessRoute rule!")
+	}
+	if rebuilt["dns"] == nil {
+		t.Fatal("Auto re-apply dropped dns section!")
+	}
+}
+
+func TestMergeSharedEntryConfigPreservesWarpExitOutboundsAndDispatchRules(t *testing.T) {
+	privExit, sidExit, _ := generateRealityCredentials()
+	privEntry, sidEntry, _ := generateRealityCredentials()
+
+	ne1WarpCfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "exit-NE-1-2053-warp",
+				"listen":   "::",
+				"port":     float64(2053),
+				"protocol": "vless",
+				"streamSettings": map[string]any{
+					"network":         "raw",
+					"security":        "reality",
+					"realitySettings": map[string]any{"target": "ne1.hidenet.xyz:443", "privateKey": privExit, "shortIds": []any{sidExit}},
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "DIRECT", "protocol": "freedom"},
+			map[string]any{"tag": "warp-ai_dispatch", "protocol": "loopback"},
+			map[string]any{"tag": "warp-ai_psiphon", "protocol": "socks"},
+			map[string]any{"tag": "warp-ai_cf", "protocol": "wireguard"},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "domain": []any{"domain:gemini.google.com"}, "network": "tcp", "outboundTag": "warp-ai_psiphon"},
+				map[string]any{"type": "field", "inboundTag": []any{"warp-ai_dispatch"}, "outboundTag": "warp-ai_cf"},
+				map[string]any{"type": "field", "inboundTag": []any{"exit-NE-1-2053-warp"}, "network": "tcp,udp", "outboundTag": "warp-ai_dispatch"},
+			},
+		},
+	}
+
+	entryFrag := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "entry-nl",
+				"listen":   "0.0.0.0",
+				"port":     float64(2053),
+				"protocol": "vless",
+				"streamSettings": map[string]any{
+					"network":         "xhttp",
+					"security":        "reality",
+					"realitySettings": map[string]any{"target": "ne1.hidenet.xyz:443", "privateKey": privEntry, "shortIds": []any{sidEntry}},
+				},
+			},
+		},
+		"outbounds": []any{map[string]any{"tag": "DIRECT", "protocol": "freedom"}},
+		"routing": map[string]any{
+			"rules": []any{map[string]any{"type": "field", "inboundTag": []any{"entry-nl"}, "network": "tcp,udp", "outboundTag": "DIRECT"}},
+		},
+	}
+
+	merged, _, err := mergeSharedEntryConfig(ne1WarpCfg, entryFrag, "ne1.hidenet.xyz", "entry-nl", 2053, "63111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outTags := map[string]bool{}
+	for _, o := range sliceAny(merged["outbounds"]) {
+		outTags[stringVal(o.(map[string]any)["tag"])] = true
+	}
+	if !outTags["warp-ai_dispatch"] || !outTags["warp-ai_psiphon"] || !outTags["warp-ai_cf"] {
+		t.Fatalf("mergeSharedEntryConfig stripped warp exit outbounds: %+v", outTags)
+	}
+	hasDispatch := false
+	hasExitWarp := false
+	for _, r := range sliceAny(merged["routing"].(map[string]any)["rules"]) {
+		rm := r.(map[string]any)
+		if slices.Contains(sliceStrings(rm["inboundTag"]), "warp-ai_dispatch") && rm["outboundTag"] == "warp-ai_psiphon" {
+			hasDispatch = true
+		}
+		if slices.Contains(sliceStrings(rm["inboundTag"]), "exit-NE-1-2053-warp") && rm["outboundTag"] == "warp-ai_dispatch" {
+			hasExitWarp = true
+		}
+	}
+	if !hasDispatch || !hasExitWarp {
+		t.Fatalf("mergeSharedEntryConfig dropped warp rules: dispatch=%v exitWarp=%v", hasDispatch, hasExitWarp)
+	}
+}

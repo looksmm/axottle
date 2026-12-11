@@ -588,7 +588,51 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			return true, err
 		}
 		tag, _ := rawInbound["tag"].(string)
-		// Restore user's intended port from draft (e.g. 443) if Engine bumped it (e.g. 1443).
+		// Inspect current node binding in Remnawave FIRST so we know whether this node
+		// already has an Axottle-managed profile (entry OR exit!) and which Xray ports
+		// it already owns before finalizing entryPort and REALITY targets.
+		rwNode, err := rw.getNode(ctx, nm.RemnawaveNodeID)
+		if err != nil {
+			return true, fmt.Errorf("remnawave get node %s: %w", nm.Name, err)
+		}
+
+		var profileUUID, profileName, inboundUUID string
+		reuseExistingEntry := false
+		var liveProf remnaConfigProfile
+		if rwNode.ConfigProfile.ActiveConfigProfileUUID != "" {
+			if p, gErr := rw.getConfigProfile(ctx, rwNode.ConfigProfile.ActiveConfigProfileUUID); gErr == nil {
+				if isAxottleManagedProfileName(p.Name) {
+					reuseExistingEntry = true
+					liveProf = p
+				}
+			}
+		}
+		if !reuseExistingEntry && len(activeTransit[entryNodeID]) > 0 {
+			exitProfName := "axottle-exit-" + sanitizeProfileSuffix(nm.Name, entryNodeID)
+			if exUUID, _ := rw.findConfigProfileByName(ctx, exitProfName); exUUID != "" {
+				if p, gErr := rw.getConfigProfile(ctx, exUUID); gErr == nil {
+					reuseExistingEntry = true
+					liveProf = p
+				}
+			}
+		}
+
+		var existingProfCfg map[string]any
+		if reuseExistingEntry {
+			existingProfCfg = liveProf.Config
+		} else {
+			profileName = "axottle-entry-" + sanitizeProfileSuffix(nm.Name, entryNodeID)
+			if existingUUID, _ := rw.findConfigProfileByName(ctx, profileName); existingUUID != "" {
+				if existingProf, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil {
+					liveProf = existingProf
+					existingProfCfg = existingProf.Config
+				}
+			}
+		}
+
+		// Restore user's intended port from draft (e.g. 443) if Engine bumped it (e.g. 1443),
+		// then verify via config signals + live agent listener.inspect that entryPort is not
+		// already occupied by a non-Xray process (e.g. nginx SelfSteal on exit nodes like PO-1).
 		if wantPort := draftPorts[blockID]; wantPort > 0 {
 			rawInbound["port"] = wantPort
 		}
@@ -597,14 +641,40 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			entryPort = 443
 			rawInbound["port"] = 443
 		}
+		inspectedPorts := s.inspectNodePorts(r, read, entryNodeID, []int{entryPort, 2053, 8443, 9443, 2083, 2087, 2096})
+		if safePort, reason := resolveSafeEntryPort(entryPort, existingProfCfg, nm, inspectedPorts); safePort != entryPort {
+			log.Printf("shared-transit entry port adjusted on %s: %d -> %d (%s)", nm.Name, entryPort, safePort, reason)
+			entryPort = safePort
+			rawInbound["port"] = entryPort
+		}
 		if entryPort == 443 {
 			fixSelfLoopTarget(rawInbound, nm.Domain)
+		} else if nm.Domain != "" && strings.EqualFold(realityTargetOf(rawInbound), nm.Domain+":8443") {
+			setRealityTarget(rawInbound, nm.Domain+":443")
 		}
 		ensureEntryInboundCredentials(rawInbound, prevEntryKeys[entryNodeID])
 
+		// Avoid Remnawave HTTP 409 A113 if another (e.g. orphaned) Config Profile already
+		// holds this inbound tag while we are merging into a different profile UUID.
+		if !profileContainsInboundTag(existingProfCfg, tag) {
+			if otherTags, tErr := rw.listAllProfileInboundTags(ctx, liveProf.UUID); tErr == nil && otherTags[tag] {
+				newTag := uniqueInboundTag(tag, otherTags)
+				rawInbound["tag"] = newTag
+				tag = newTag
+			}
+		}
+
 		// Filter rules/balancers/outbounds for this entry inbound, add per-exit 1-to-1
 		// vlessRoute rules (50000..59998) for RU-cascade injectHosts, and stamp Flow vlessRoute.
-		nodeRules := filterRulesForInbound(entryRules, tag)
+		origTag, _ := pickEntryInboundTag(entryProfile, entryNodeID)
+		nodeRules := filterRulesForInbound(entryRules, origTag)
+		if origTag != tag {
+			for _, item := range nodeRules {
+				if rm, ok := item.(map[string]any); ok {
+					rm["inboundTag"] = []any{tag}
+				}
+			}
+		}
 		nodeRules = appendPerExitVlessRouteRules(nodeRules, tag, entryOutbounds, exitRouteByTag)
 		nodeFragment := map[string]any{
 			"log": map[string]any{"loglevel": "warning", "dnsLog": false},
@@ -629,24 +699,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			}
 		}
 
-		// Inspect current node binding in Remnawave.
-		rwNode, err := rw.getNode(ctx, nm.RemnawaveNodeID)
-		if err != nil {
-			return true, fmt.Errorf("remnawave get node %s: %w", nm.Name, err)
-		}
-
-		var profileUUID, profileName, inboundUUID string
 		activeTag := tag
-		reuseExistingEntry := false
-		var liveProf remnaConfigProfile
-		if rwNode.ConfigProfile.ActiveConfigProfileUUID != "" {
-			if p, gErr := rw.getConfigProfile(ctx, rwNode.ConfigProfile.ActiveConfigProfileUUID); gErr == nil {
-				if isAxottleEntryProfileName(p.Name) {
-					reuseExistingEntry = true
-					liveProf = p
-				}
-			}
-		}
 		if reuseExistingEntry {
 			profileUUID = liveProf.UUID
 			profileName = liveProf.Name
@@ -688,13 +741,8 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		} else {
 			// Fresh Axottle entry node profile: axottle-entry-<NODE_NAME>.
 			profileName = "axottle-entry-" + sanitizeProfileSuffix(nm.Name, entryNodeID)
-			existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
-			var baseCfg map[string]any
-			if existingUUID != "" {
-				if existingProf, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil {
-					baseCfg = existingProf.Config
-				}
-			}
+			existingUUID := liveProf.UUID
+			baseCfg := existingProfCfg
 			merged, sharedTag, err := mergeSharedEntryConfig(baseCfg, nodeFragment, nm.Domain, tag, entryPort, routeIDStr)
 			if err != nil {
 				return true, fmt.Errorf("build entry config on %s: %w", nm.Name, err)
@@ -736,6 +784,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 				return true, fmt.Errorf("remnawave bind node %s: %w", nm.Name, err)
 			}
 		}
+
+		// Ensure UFW on the entry node allows external clients on entryPort/tcp.
+		s.ensureEntryPortUFW(r, read, entryNodeID, nm, entryPort)
 
 		// Attach inboundUUID to the Flow's Internal Squad.
 		if bundle.InternalSquadID != "" {
@@ -812,13 +863,17 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			continue
 		}
 		pe := &pushed[i]
+		pubFP := strings.TrimSpace(clientTransport.Fingerprint)
+		if pubFP == "" {
+			pubFP = "firefox"
+		}
 		hostUUID, err := rw.upsertHost(ctx, prevHostByNode[pe.NodeID], hostUpsertParams{
 			Remark:               pe.HostRemark,
 			Address:              pe.HostAddress,
 			Port:                 pe.HostPort,
 			SNI:                  pe.HostAddress,
 			Path:                 pe.XHTTPPath,
-			Fingerprint:          "firefox",
+			Fingerprint:          pubFP,
 			ServerDescription:    bundle.ServerDescription,
 			ProfileUUID:          pe.ProfileUUID,
 			InboundUUID:          pe.InboundUUID,
@@ -1263,15 +1318,52 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		}
 	}
 
-	// 1. Inbounds: reuse ONE clean 0.0.0.0:<newPort> inbound (preserving its live
-	//    privateKey/shortIds!) and strip any legacy loopback-chained duplicates on newPort.
+	// 1. Inbounds:
+	//    - Always preserve existing exit-*/transit-* inbounds untouched so a node
+	//      playing BOTH exit (e.g. Auto pool) and entry (e.g. standalone country Flow)
+	//      never loses its transit listeners or keys.
+	//    - If newPort is already owned by an exit-*/transit-* inbound (e.g. ::2053),
+	//      reuse an already-chained entry-* inbound on newPort or chain the new entry-*
+	//      inbound cleanly behind the tail of newPort's REALITY chain (127.0.0.1:10000+port+k).
+	//    - Otherwise (standard entry-only port like RU-5:443), reuse ONE clean 0.0.0.0:<newPort>
+	//      entry inbound (preserving live privateKey/shortIds) and strip legacy loopback duplicates.
 	oldInbounds, _ := merged["inbounds"].([]any)
+	var oldInboundMaps []map[string]any
+	for _, item := range oldInbounds {
+		if m := cloneMap(item); m != nil {
+			oldInboundMaps = append(oldInboundMaps, m)
+		}
+	}
+	extPortByTag := resolveExternalPortByChain(oldInboundMaps)
+
+	hasExitInbounds := false
+	hasExitOnNewPort := false
+	for _, m := range oldInboundMaps {
+		t := stringVal(m["tag"])
+		if isExitManagedInboundTag(t) {
+			hasExitInbounds = true
+			if extPortByTag[t] == newPort || intVal(m["port"]) == newPort {
+				hasExitOnNewPort = true
+			}
+		}
+	}
+
 	var finalInbounds []map[string]any
 	var sharedInbound map[string]any
 	removedLoopbackTags := map[string]bool{}
-	for _, item := range oldInbounds {
-		m := cloneMap(item)
-		if m == nil {
+	for _, m := range oldInboundMaps {
+		t := stringVal(m["tag"])
+		if isExitManagedInboundTag(t) {
+			finalInbounds = append(finalInbounds, m)
+			continue
+		}
+		if hasExitOnNewPort {
+			// On a port owned by an exit-* chain, reuse an existing entry-* inbound
+			// chained on newPort (by chain external port or exact tag) without altering its port/listen.
+			if sharedInbound == nil && (extPortByTag[t] == newPort || t == newEntryTag) {
+				sharedInbound = m
+			}
+			finalInbounds = append(finalInbounds, m)
 			continue
 		}
 		if intVal(m["port"]) == newPort {
@@ -1283,11 +1375,15 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 				// Restore clean 0.0.0.0 wildcard and non-loopback target if previously chained.
 				m["listen"] = "0.0.0.0"
 				if _, tgtLoop := parseLoopbackAddrPort(realityTargetOf(m)); tgtLoop && nodeDomain != "" {
-					setRealityTarget(m, nodeDomain+":8443")
+					if newPort == 443 {
+						setRealityTarget(m, nodeDomain+":8443")
+					} else {
+						setRealityTarget(m, nodeDomain+":443")
+					}
 				}
 				finalInbounds = append(finalInbounds, m)
 			} else {
-				removedLoopbackTags[stringVal(m["tag"])] = true
+				removedLoopbackTags[t] = true
 			}
 			continue
 		}
@@ -1300,12 +1396,16 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	} else {
 		for _, item := range sliceAny(fragment["inbounds"]) {
 			if m := cloneMap(item); m != nil {
-				m["listen"] = "0.0.0.0"
-				if newPort == 443 && nodeDomain != "" {
-					fixSelfLoopTarget(m, nodeDomain)
+				if hasExitOnNewPort {
+					chainEntryInboundOntoPort(&finalInbounds, m, newPort, nodeDomain)
+				} else {
+					m["listen"] = "0.0.0.0"
+					if newPort == 443 && nodeDomain != "" {
+						fixSelfLoopTarget(m, nodeDomain)
+					}
+					finalInbounds = append(finalInbounds, m)
 				}
 				activeTag = stringVal(m["tag"])
-				finalInbounds = append(finalInbounds, m)
 				break
 			}
 		}
@@ -1316,8 +1416,8 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	}
 	merged["inbounds"] = inAny
 
-	// 2. Outbounds: keep existing (excluding stale warp-* and replacing our own),
-	//    and guarantee BLOCK + DIRECT exist.
+	// 2. Outbounds: keep existing (preserving warp-* when this node also hosts exit-*
+	//    inbounds, replacing our own entry outbounds), and guarantee DIRECT + BLOCK exist.
 	oldOutbounds, _ := merged["outbounds"].([]any)
 	seenOut := map[string]bool{}
 	var finalOutbounds []any
@@ -1326,7 +1426,10 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 			return
 		}
 		t := stringVal(m["tag"])
-		if t == "" || seenOut[t] || strings.HasPrefix(t, "warp-") {
+		if t == "" || seenOut[t] {
+			return
+		}
+		if !hasExitInbounds && strings.HasPrefix(t, "warp-") {
 			return
 		}
 		seenOut[t] = true
@@ -1346,19 +1449,21 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	for _, item := range newOutbounds {
 		addOut(cloneMap(item))
 	}
-	if !seenOut["BLOCK"] {
-		addOut(map[string]any{"tag": "BLOCK", "protocol": "blackhole"})
-	}
 	if !seenOut["DIRECT"] {
 		addOut(map[string]any{"tag": "DIRECT", "protocol": "freedom"})
+	}
+	if !seenOut["BLOCK"] {
+		addOut(map[string]any{"tag": "BLOCK", "protocol": "blackhole"})
 	}
 	merged["outbounds"] = finalOutbounds
 
 	// 3. Routing rules:
-	//    - Standard RU-5 safety blocks (private, bittorrent, SMTP) at top.
-	//    - Each Flow's rules matched by inboundTag=[activeTag] + vlessRoute=<routeID>.
+	//    - If exit-* WARP _dispatch rules exist on this node, preserve them first.
+	//    - Standard RU-5 safety blocks (private, bittorrent, SMTP) near top.
+	//    - Existing exit-* rules and other Flows' rules preserved intact.
+	//    - Each Flow's entry rules matched by inboundTag=[activeTag] + vlessRoute=<routeID>.
 	//    - One optional legacy fallback rule at bottom (no vlessRoute) for the primary
-	//      Flow owning activeTag so un-refreshed clients keep working seamlessly.
+	//      Flow owning activeTag so un-refreshed / direct clients keep working seamlessly.
 	routing, _ := merged["routing"].(map[string]any)
 	if routing == nil {
 		routing = map[string]any{"domainStrategy": "IPIfNonMatch"}
@@ -1381,6 +1486,7 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	}
 
 	oldRules, _ := routing["rules"].([]any)
+	var keptWarpDispatchRules []map[string]any
 	var keptOtherRules []map[string]any
 	var legacyFallback map[string]any
 	for _, r := range oldRules {
@@ -1388,12 +1494,26 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		if rm == nil {
 			continue
 		}
-		// Drop stale warp dispatch rules and safety blocks (re-added cleanly at top).
 		inTags := sliceStrings(rm["inboundTag"])
 		if len(inTags) > 0 && strings.HasPrefix(inTags[0], "warp-") {
+			if hasExitInbounds {
+				keptWarpDispatchRules = append(keptWarpDispatchRules, rm)
+			}
 			continue
 		}
 		if isSafetyBlockRule(rm) {
+			continue
+		}
+		// Never touch or drop exit-*/transit-* inbound routing rules.
+		isExitRule := false
+		for _, t := range inTags {
+			if isExitManagedInboundTag(t) {
+				isExitRule = true
+				break
+			}
+		}
+		if isExitRule {
+			keptOtherRules = append(keptOtherRules, rm)
 			continue
 		}
 		// Drop previous rules of THIS Flow (by vlessRoute OR by balancerTag OR by per-exit outboundTag OR by newEntryTag).
@@ -1422,7 +1542,7 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 			}
 			rm["inboundTag"] = anyTags
 		}
-		if stringVal(rm["vlessRoute"]) == "" && stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
+		if slices.Contains(inTags, activeTag) && stringVal(rm["vlessRoute"]) == "" && stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
 			legacyFallback = rm
 			continue
 		}
@@ -1431,6 +1551,7 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 
 	var newFlowRules []map[string]any
 	var ownDefaultBalancer string
+	var ownDefaultOutbound string
 	for _, r := range sliceAny(fragRouting["rules"]) {
 		rm := cloneMap(r)
 		if rm == nil {
@@ -1447,19 +1568,33 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 		if stringVal(rm["vlessRoute"]) == vlessRoute && stringVal(rm["network"]) == "tcp,udp" && len(sliceStrings(rm["domain"])) == 0 && len(sliceStrings(rm["ip"])) == 0 {
 			if bt := stringVal(rm["balancerTag"]); bt != "" {
 				ownDefaultBalancer = bt
+			} else if ot := stringVal(rm["outboundTag"]); ot != "" {
+				ownDefaultOutbound = ot
 			}
 		}
 	}
-	if activeTag == newEntryTag && ownDefaultBalancer != "" {
-		legacyFallback = map[string]any{
-			"type":        "field",
-			"inboundTag":  []any{activeTag},
-			"network":     "tcp,udp",
-			"balancerTag": ownDefaultBalancer,
+	if activeTag == newEntryTag {
+		if ownDefaultBalancer != "" {
+			legacyFallback = map[string]any{
+				"type":        "field",
+				"inboundTag":  []any{activeTag},
+				"network":     "tcp,udp",
+				"balancerTag": ownDefaultBalancer,
+			}
+		} else if ownDefaultOutbound != "" {
+			legacyFallback = map[string]any{
+				"type":        "field",
+				"inboundTag":  []any{activeTag},
+				"network":     "tcp,udp",
+				"outboundTag": ownDefaultOutbound,
+			}
 		}
 	}
 
-	finalRules := make([]any, 0, 4+len(keptOtherRules)+len(newFlowRules)+1)
+	finalRules := make([]any, 0, len(keptWarpDispatchRules)+4+len(keptOtherRules)+len(newFlowRules)+1)
+	for _, r := range keptWarpDispatchRules {
+		finalRules = append(finalRules, r)
+	}
 	for _, sr := range ru5SafetyBlockRules() {
 		finalRules = append(finalRules, sr)
 	}
@@ -2842,6 +2977,422 @@ type pushedExitRow struct {
 	OutboundTags []string
 }
 
+func pickEntryInboundTag(entryProfile *compiledProfile, nodeID string) (string, bool) {
+	if entryProfile == nil {
+		return "", false
+	}
+	rawInbounds, _ := entryProfile.Body["inbounds"].([]any)
+	for _, item := range rawInbounds {
+		if m, ok := item.(map[string]any); ok {
+			tag, _ := m["tag"].(string)
+			if slices.Contains(entryProfile.InboundNodeIDs[tag], nodeID) {
+				return tag, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *remnawaveClient) listAllProfileInboundTags(ctx context.Context, excludeProfileUUID string) (map[string]bool, error) {
+	var res struct {
+		ConfigProfiles []struct {
+			UUID     string            `json:"uuid"`
+			Name     string            `json:"name"`
+			Inbounds []remnaInboundRef `json:"inbounds"`
+		} `json:"configProfiles"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/config-profiles", nil, &res); err != nil {
+		return nil, err
+	}
+	tags := map[string]bool{}
+	for _, p := range res.ConfigProfiles {
+		if excludeProfileUUID != "" && p.UUID == excludeProfileUUID {
+			continue
+		}
+		for _, in := range p.Inbounds {
+			if in.Tag != "" {
+				tags[in.Tag] = true
+			}
+		}
+	}
+	return tags, nil
+}
+
+func profileContainsInboundTag(cfg map[string]any, tag string) bool {
+	if cfg == nil || tag == "" {
+		return false
+	}
+	for _, item := range sliceAny(cfg["inbounds"]) {
+		if m, ok := item.(map[string]any); ok && stringVal(m["tag"]) == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueInboundTag(base string, used map[string]bool) string {
+	if !used[base] {
+		return base
+	}
+	for i := 2; i < 1000; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !used[cand] {
+			return cand
+		}
+	}
+	return base + "-x"
+}
+
+func isAxottleExitProfileName(name string) bool {
+	return strings.HasPrefix(name, "axottle-exit-") ||
+		(strings.HasPrefix(name, "axottle-cu-") && strings.HasSuffix(name, "-transit"))
+}
+
+func isAxottleManagedProfileName(name string) bool {
+	return isAxottleEntryProfileName(name) || isAxottleExitProfileName(name)
+}
+
+func isExitManagedInboundTag(tag string) bool {
+	return strings.HasPrefix(tag, "exit-") || strings.HasPrefix(tag, "transit-")
+}
+
+func isLoopbackListen(listen string) bool {
+	l := normalizeListen(listen)
+	ip, err := netip.ParseAddr(l)
+	return err == nil && ip.IsLoopback()
+}
+
+// resolveExternalPortByChain maps every inbound tag in a profile to its
+// externally reachable TCP port by walking REALITY loopback target chains
+// (e.g. ::2053 -> 127.0.0.1:12053 -> 127.0.0.1:12054 all map to 2053).
+func resolveExternalPortByChain(inbounds []map[string]any) map[string]int {
+	out := make(map[string]int, len(inbounds))
+	loopByPort := map[int]map[string]any{}
+	var outer []map[string]any
+	for _, in := range inbounds {
+		if in == nil {
+			continue
+		}
+		tag := stringVal(in["tag"])
+		p := intVal(in["port"])
+		if isLoopbackListen(stringVal(in["listen"])) {
+			if p > 0 {
+				loopByPort[p] = in
+			}
+		} else {
+			if tag != "" && p > 0 {
+				out[tag] = p
+			}
+			outer = append(outer, in)
+		}
+	}
+	for _, root := range outer {
+		extPort := intVal(root["port"])
+		if extPort <= 0 {
+			continue
+		}
+		cur := root
+		visited := map[string]bool{stringVal(root["tag"]): true}
+		for steps := 0; steps < 32; steps++ {
+			ap, isLoop := parseLoopbackAddrPort(realityTargetOf(cur))
+			if !isLoop {
+				break
+			}
+			next, ok := loopByPort[int(ap.Port())]
+			if !ok {
+				break
+			}
+			nt := stringVal(next["tag"])
+			if visited[nt] {
+				break
+			}
+			visited[nt] = true
+			if nt != "" {
+				out[nt] = extPort
+			}
+			cur = next
+		}
+	}
+	for _, in := range inbounds {
+		tag := stringVal(in["tag"])
+		if tag != "" && out[tag] == 0 {
+			out[tag] = externalPortOfExitInbound(in)
+		}
+	}
+	return out
+}
+
+// chainEntryInboundOntoPort appends a new entry-* inbound to the tail of an
+// existing external port's REALITY chain (e.g. PO-1 ::2053 -> 127.0.0.1:12053 ->
+// 127.0.0.1:12054 -> po1.surverssss.pro:443) without modifying any exit-* keys
+// or colliding with nginx on :443.
+func chainEntryInboundOntoPort(finalInbounds *[]map[string]any, entryIn map[string]any, extPort int, nodeDomain string) {
+	inbounds := *finalInbounds
+	usedLoopPorts := map[int]bool{}
+	loopByPort := map[int]map[string]any{}
+	var root map[string]any
+	for _, in := range inbounds {
+		p := intVal(in["port"])
+		if isLoopbackListen(stringVal(in["listen"])) {
+			if p > 0 {
+				usedLoopPorts[p] = true
+				loopByPort[p] = in
+			}
+		} else if p == extPort && root == nil {
+			root = in
+		}
+	}
+	if root == nil {
+		entryIn["listen"] = "0.0.0.0"
+		entryIn["port"] = extPort
+		*finalInbounds = append(*finalInbounds, entryIn)
+		return
+	}
+	// Walk from root to the tail of extPort's REALITY chain.
+	tail := root
+	visited := map[string]bool{stringVal(root["tag"]): true}
+	for steps := 0; steps < 32; steps++ {
+		ap, isLoop := parseLoopbackAddrPort(realityTargetOf(tail))
+		if !isLoop {
+			break
+		}
+		next, ok := loopByPort[int(ap.Port())]
+		if !ok {
+			break
+		}
+		nt := stringVal(next["tag"])
+		if visited[nt] {
+			break
+		}
+		visited[nt] = true
+		tail = next
+	}
+	chainPort := 10000 + extPort
+	for usedLoopPorts[chainPort] {
+		chainPort++
+	}
+	fallbackTarget := realityTargetOf(tail)
+	if fallbackTarget == "" {
+		if nodeDomain != "" {
+			fallbackTarget = nodeDomain + ":443"
+		} else {
+			fallbackTarget = realityTargetOf(entryIn)
+		}
+	}
+	setRealityTarget(tail, fmt.Sprintf("127.0.0.1:%d", chainPort))
+	entryIn["listen"] = "127.0.0.1"
+	entryIn["port"] = chainPort
+	clearV6Only(entryIn)
+	if fallbackTarget != "" {
+		setRealityTarget(entryIn, fallbackTarget)
+	}
+	*finalInbounds = append(*finalInbounds, entryIn)
+}
+
+func pickExistingXrayExternalPort(cfg map[string]any) int {
+	if cfg == nil {
+		return 0
+	}
+	firstAny := 0
+	for _, item := range sliceAny(cfg["inbounds"]) {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		p := intVal(m["port"])
+		if p <= 0 || isLoopbackListen(stringVal(m["listen"])) {
+			continue
+		}
+		if isExitManagedInboundTag(stringVal(m["tag"])) {
+			return p
+		}
+		if firstAny == 0 {
+			firstAny = p
+		}
+	}
+	return firstAny
+}
+
+func portIsSelfStealTargetInConfig(cfg map[string]any, nm nodeMeta, port int) bool {
+	if cfg == nil || port <= 0 {
+		return false
+	}
+	portSuffix := fmt.Sprintf(":%d", port)
+	hasListenerOnPort := false
+	hasTargetOnPort := false
+	for _, item := range sliceAny(cfg["inbounds"]) {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if intVal(m["port"]) == port && !isLoopbackListen(stringVal(m["listen"])) {
+			hasListenerOnPort = true
+		}
+		tgt := strings.TrimSpace(realityTargetOf(m))
+		if tgt == "" || !strings.HasSuffix(tgt, portSuffix) {
+			continue
+		}
+		host, _, err := net.SplitHostPort(tgt)
+		if err != nil {
+			continue
+		}
+		host = strings.TrimSpace(host)
+		if strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" ||
+			(nm.Domain != "" && strings.EqualFold(host, nm.Domain)) ||
+			(nm.IP != "" && host == nm.IP) {
+			hasTargetOnPort = true
+		}
+	}
+	return hasTargetOnPort && !hasListenerOnPort
+}
+
+type portInspectState struct {
+	Free            bool
+	OwnedByXray     bool
+	OccupiedByOther bool
+}
+
+func (s *LocalReality) inspectNodePorts(r *http.Request, read Reader, nodeID string, ports []int) map[int]portInspectState {
+	out := map[int]portInspectState{}
+	if s == nil || s.PostTask == nil || !identifier.MatchString(nodeID) || len(ports) == 0 {
+		return out
+	}
+	seen := map[int]bool{}
+	targets := make([]map[string]any, 0, len(ports))
+	for _, p := range ports {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			targets = append(targets, map[string]any{"port": p, "protocol": "tcp"})
+		}
+	}
+	if len(targets) == 0 {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	req := r.WithContext(ctx)
+	path := "/api/v1/nodes/" + nodeID + "/agent/tasks"
+	var t firewallTask
+	code := s.PostTask(req, path, map[string]any{"kind": "listener.inspect", "payload": map[string]any{"targets": targets}}, &t)
+	if code < 200 || code >= 300 || !identifier.MatchString(t.ID) {
+		return out
+	}
+	id := t.ID
+	delay := 150 * time.Millisecond
+	for {
+		if t.Status == "succeeded" && len(t.Result) > 0 {
+			var res struct {
+				Targets []struct {
+					Port   int  `json:"port"`
+					Free   bool `json:"free"`
+					Owners []struct {
+						Process string `json:"process"`
+						Exe     string `json:"exe"`
+					} `json:"owners"`
+				} `json:"targets"`
+			}
+			if json.Unmarshal(t.Result, &res) == nil {
+				for _, item := range res.Targets {
+					if item.Port <= 0 {
+						continue
+					}
+					st := portInspectState{Free: item.Free}
+					if !item.Free {
+						for _, own := range item.Owners {
+							pLow := strings.ToLower(own.Process)
+							eLow := strings.ToLower(own.Exe)
+							if strings.Contains(pLow, "xray") || strings.Contains(pLow, "rw-core") || strings.Contains(eLow, "xray") {
+								st.OwnedByXray = true
+								break
+							}
+						}
+						if !st.OwnedByXray {
+							st.OccupiedByOther = true
+						}
+					}
+					out[item.Port] = st
+				}
+			}
+			return out
+		}
+		switch t.Status {
+		case "queued", "leased", "running", "pending", "sent", "dispatched", "in_progress", "assigned", "processing", "claimed":
+		default:
+			return out
+		}
+		select {
+		case <-ctx.Done():
+			return out
+		case <-time.After(delay):
+		}
+		if delay < 600*time.Millisecond {
+			delay *= 2
+		}
+		var latest firewallTask
+		if c := read(req, path+"/"+id, &latest); c != http.StatusOK || latest.ID != id {
+			return out
+		}
+		t = latest
+	}
+}
+
+func resolveSafeEntryPort(desiredPort int, liveCfg map[string]any, nm nodeMeta, inspected map[int]portInspectState) (int, string) {
+	occupiedByNonXray := portIsSelfStealTargetInConfig(liveCfg, nm, desiredPort)
+	if st, ok := inspected[desiredPort]; ok {
+		if st.OccupiedByOther {
+			occupiedByNonXray = true
+		} else if st.OwnedByXray || st.Free {
+			occupiedByNonXray = false
+		}
+	}
+	if !occupiedByNonXray {
+		return desiredPort, ""
+	}
+	// Priority 1: reuse an existing external Xray port on this node (e.g. 2053 from axottle-exit-<NODE>).
+	if existingXrayPort := pickExistingXrayExternalPort(liveCfg); existingXrayPort > 0 && existingXrayPort != desiredPort {
+		if st, ok := inspected[existingXrayPort]; !ok || !st.OccupiedByOther {
+			return existingXrayPort, "reused_existing_xray_port"
+		}
+	}
+	// Priority 2: pick the first free (or Xray-owned) candidate port reported by listener.inspect.
+	for _, cand := range []int{2053, 8443, 9443, 2083, 2087, 2096} {
+		if cand == desiredPort {
+			continue
+		}
+		if st, ok := inspected[cand]; ok && (st.Free || st.OwnedByXray) {
+			return cand, "avoided_occupied_port"
+		}
+	}
+	if desiredPort != 2053 {
+		return 2053, "avoided_selfsteal_port"
+	}
+	return 8443, "avoided_selfsteal_port"
+}
+
+func (s *LocalReality) ensureEntryPortUFW(r *http.Request, read Reader, nodeID string, nm nodeMeta, port int) {
+	if s == nil || s.Database == nil || s.PostTask == nil || port <= 0 {
+		return
+	}
+	if isPortOpenAnywhereInUFW(r.Context(), s.Database, nodeID, port) {
+		return
+	}
+	g := cascadeGrant{Node: nodeID, Name: nm.Name, Port: port}
+	payload := map[string]any{
+		"action":             "allow_port",
+		"direction":          "in",
+		"protocol":           "tcp",
+		"port":               port,
+		"source":             "any",
+		"destination":        "any",
+		"protected_ports":    []int{22},
+		"confirmed":          true,
+		"enhanced_confirmed": false,
+	}
+	if err := s.ufwTask(r, read, g, "apply_rule", payload, nil); err != nil {
+		log.Printf("shared-transit entry ufw auto-open warning on %s (%d/tcp): %v", nm.Name, port, err)
+	}
+}
+
 func isAxottleEntryProfileName(name string) bool {
 	return strings.HasPrefix(name, "axottle-entry-") ||
 		(strings.HasPrefix(name, "axottle-cu-") && strings.HasSuffix(name, "-entry"))
@@ -2984,10 +3535,23 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 		}
 		profileName := "axottle-exit-" + sanitizeProfileSuffix(nm.Name, nodeID)
 		var existingCfg map[string]any
-		existingUUID, _ := rw.findConfigProfileByName(ctx, profileName)
-		if existingUUID != "" {
-			if prof, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil {
-				existingCfg = prof.Config
+		existingUUID := ""
+		// Reuse the node's active Axottle-managed profile if one is already attached
+		// (e.g. axottle-entry-<NODE> or axottle-exit-<NODE>) so applying a transit Flow
+		// never detaches standalone entry-* Flows hosted on the same physical node!
+		if rwNode, nErr := rw.getNode(ctx, nm.RemnawaveNodeID); nErr == nil && rwNode.ConfigProfile.ActiveConfigProfileUUID != "" {
+			if activeProf, gErr := rw.getConfigProfile(ctx, rwNode.ConfigProfile.ActiveConfigProfileUUID); gErr == nil && isAxottleManagedProfileName(activeProf.Name) {
+				existingUUID = activeProf.UUID
+				profileName = activeProf.Name
+				existingCfg = activeProf.Config
+			}
+		}
+		if existingUUID == "" {
+			existingUUID, _ = rw.findConfigProfileByName(ctx, profileName)
+			if existingUUID != "" {
+				if prof, gErr := rw.getConfigProfile(ctx, existingUUID); gErr == nil {
+					existingCfg = prof.Config
+				}
 			}
 		}
 
@@ -3101,25 +3665,70 @@ func externalPortOfExitInbound(in map[string]any) int {
 // a real external listener (dual-stack "::" when directClientAccess is enabled),
 // and keeping only routing rules and outbounds actually used by this node's inbounds.
 func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiledProfile, existingCfg map[string]any, liveList []activeTransitInbound, transitClientUUID string, directClientAccess bool, clientTransport clientTransportSpec) (cfg map[string]any, activeOut []activeTransitInbound, inboundTags []string, outboundTags []string, err error) {
-	// Start from existing inbounds/rules/outbounds if this exit profile already exists.
+	// Start from existing inbounds/rules/outbounds if this profile already exists.
+	// Partition out any co-located entry-* inbounds & rules so applying a transit
+	// Flow (e.g. Auto pool) onto a multi-role node (like PO-1 also serving a direct
+	// Poland Flow) NEVER corrupts or strips the entry-* Flow's inbounds, balancers,
+	// DNS, or burstObservatory!
+	var allExistingInbounds []map[string]any
 	var finalInbounds []map[string]any
+	var preservedEntryInbounds []map[string]any
+	preservedEntryTagSet := map[string]bool{}
 	existingByPortShort := map[string]map[string]any{}
 	existingByPortWarp := map[string]map[string]any{}
 
 	var existingRules []map[string]any
+	var preservedEntryRules []map[string]any
+	var preservedBalancers []any
+	var preservedDNS map[string]any
+	var preservedBurstObs map[string]any
 	var existingOutbounds []map[string]any
 	if existingCfg != nil {
 		for _, item := range sliceAny(existingCfg["inbounds"]) {
 			if m := cloneMap(item); m != nil {
-				finalInbounds = append(finalInbounds, m)
+				allExistingInbounds = append(allExistingInbounds, m)
+				t := stringVal(m["tag"])
+				if t != "" && !isExitManagedInboundTag(t) {
+					preservedEntryInbounds = append(preservedEntryInbounds, m)
+					preservedEntryTagSet[t] = true
+				} else {
+					finalInbounds = append(finalInbounds, m)
+				}
 			}
 		}
 		if r, ok := existingCfg["routing"].(map[string]any); ok {
 			for _, item := range sliceAny(r["rules"]) {
-				if rm := cloneMap(item); rm != nil {
+				rm := cloneMap(item)
+				if rm == nil {
+					continue
+				}
+				inTags := sliceStrings(rm["inboundTag"])
+				isEntryRule := isSafetyBlockRule(rm) || stringVal(rm["vlessRoute"]) != "" || stringVal(rm["balancerTag"]) != ""
+				if !isEntryRule {
+					for _, t := range inTags {
+						if preservedEntryTagSet[t] {
+							isEntryRule = true
+							break
+						}
+					}
+				}
+				if isEntryRule {
+					preservedEntryRules = append(preservedEntryRules, rm)
+				} else {
 					existingRules = append(existingRules, rm)
 				}
 			}
+			for _, b := range sliceAny(r["balancers"]) {
+				if bm := cloneMap(b); bm != nil {
+					preservedBalancers = append(preservedBalancers, bm)
+				}
+			}
+		}
+		if d, ok := existingCfg["dns"].(map[string]any); ok && len(d) > 0 {
+			preservedDNS = cloneMap(d)
+		}
+		if bo, ok := existingCfg["burstObservatory"].(map[string]any); ok && len(bo) > 0 {
+			preservedBurstObs = cloneMap(bo)
 		}
 		for _, item := range sliceAny(existingCfg["outbounds"]) {
 			if om := cloneMap(item); om != nil {
@@ -3127,6 +3736,7 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			}
 		}
 	}
+	origExtPortByTag := resolveExternalPortByChain(allExistingInbounds)
 
 	// Classify whether an inbound tag routes to a WARP outbound in a rule list.
 	inboundUsesWarp := func(tag string, rules []map[string]any) bool {
@@ -3493,6 +4103,21 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		}
 	}
 
+	// Re-attach any co-located entry-* inbounds that were chained behind an exit port
+	// (e.g. PO-1 ::2053 -> exit-direct -> exit-client-xhttp -> entry-poland -> po1:443)
+	// so re-applying an Auto/transit Flow never orphans or detaches entry-* Flows!
+	if len(preservedEntryInbounds) > 0 {
+		for _, entryIn := range preservedEntryInbounds {
+			eTag := stringVal(entryIn["tag"])
+			extP := origExtPortByTag[eTag]
+			if extP > 0 && len(byPort[extP]) > 0 {
+				chainEntryInboundOntoPort(&finalInbounds, entryIn, extP, nm.Domain)
+			} else {
+				finalInbounds = append(finalInbounds, entryIn)
+			}
+		}
+	}
+
 	// Build minimal clean outbounds first so dispatch rule self-healing can inspect
 	// all available warp-*_psiphon / warp-*_udp_block / warp-*_cf outbounds.
 	outByTag := map[string]map[string]any{}
@@ -3626,11 +4251,15 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		finalRules = append(dispatchRules, finalRules...)
 	}
 
-	// Convert slices and extract live activeTransitInbound list.
+	// Convert slices and extract live activeTransitInbound list (exit-* only;
+	// preserved co-located entry-* inbounds stay in cfg["inbounds"] untouched).
 	inAny := make([]any, 0, len(finalInbounds))
 	for _, in := range finalInbounds {
 		inAny = append(inAny, in)
 		tag := stringVal(in["tag"])
+		if preservedEntryTagSet[tag] {
+			continue
+		}
 		inboundTags = append(inboundTags, tag)
 		ss, _ := in["streamSettings"].(map[string]any)
 		rs, _ := ss["realitySettings"].(map[string]any)
@@ -3689,19 +4318,42 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		outAny = append(outAny, om)
 		outboundTags = append(outboundTags, stringVal(om["tag"]))
 	}
-	rulesAny := make([]any, 0, len(finalRules))
-	for _, rm := range finalRules {
+	// Order rules cleanly: warp *_dispatch rules first, then any preserved
+	// co-located entry-* rules (including safety blocks), then exit-* rules.
+	allFinalRules := make([]map[string]any, 0, len(dispatchRules)+len(preservedEntryRules)+len(finalRules))
+	if len(dispatchRules) > 0 {
+		allFinalRules = append(allFinalRules, dispatchRules...)
+	}
+	if len(preservedEntryRules) > 0 {
+		allFinalRules = append(allFinalRules, preservedEntryRules...)
+	}
+	// finalRules already had dispatchRules prepended above if len(dispatchRules) > 0;
+	// append only the non-dispatch exit rules here to avoid duplicates.
+	exitOnlyStart := len(dispatchRules)
+	allFinalRules = append(allFinalRules, finalRules[exitOnlyStart:]...)
+	rulesAny := make([]any, 0, len(allFinalRules))
+	for _, rm := range allFinalRules {
 		rulesAny = append(rulesAny, rm)
 	}
 
+	routingObj := map[string]any{
+		"domainStrategy": "IPIfNonMatch",
+		"rules":          rulesAny,
+	}
+	if len(preservedBalancers) > 0 {
+		routingObj["balancers"] = preservedBalancers
+	}
 	cfg = map[string]any{
 		"log":       map[string]any{"loglevel": "info"},
 		"inbounds":  inAny,
 		"outbounds": outAny,
-		"routing": map[string]any{
-			"domainStrategy": "IPIfNonMatch",
-			"rules":          rulesAny,
-		},
+		"routing":   routingObj,
+	}
+	if len(preservedDNS) > 0 {
+		cfg["dns"] = preservedDNS
+	}
+	if len(preservedBurstObs) > 0 {
+		cfg["burstObservatory"] = preservedBurstObs
 	}
 	return cfg, activeOut, inboundTags, outboundTags, nil
 }
