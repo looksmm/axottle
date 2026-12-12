@@ -60,7 +60,7 @@ func TestClientTemplatePreviewAndApply(t *testing.T) {
 					o["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)["shortId"] = "<auto>"
 				}
 			}
-			outs, rules, bals, _, err := rebindTransitOutbounds(e, tr, exits, in.Nodes)
+			outs, rules, bals, _, err := rebindTransitOutbounds(e, tr, exits, in.Nodes, &transitAccess{vless: "11111111-2222-4333-8444-555555555555"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,6 +208,10 @@ func TestDeliveryCacheRequiresCurrentBalancer(t *testing.T) {
  VALUES ('flow','project','Demo','draft','{"strategy":{"type":"leastLoad"}}');
  INSERT INTO flow_compile_plans(id,bundle_id,version_id,summary_json)
  VALUES ('id','flow','draft','{"compiler":"direct-go","delivery_version":2,"configurator":{"mode":"inject_hosts"},"bundle_snapshot":{"balancer_settings":{"strategy":{"type":"leastLoad"}}}}')`)
+	if _, ok := loadLatestCompilePlanJSON(t.Context(), db, "project", "flow"); ok {
+		t.Fatal("returned a cached plan from before transit account verification")
+	}
+	fixtureSQL(t, db, `UPDATE flow_compile_plans SET summary_json=jsonb_set(summary_json,'{delivery_version}',to_jsonb($1::int)) WHERE id='id'`, directDeliveryVersion)
 	if _, ok := loadLatestCompilePlanJSON(t.Context(), db, "project", "flow"); !ok {
 		t.Fatal("valid plan not returned")
 	}

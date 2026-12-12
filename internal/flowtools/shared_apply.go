@@ -139,7 +139,6 @@ type compiledProfile struct {
 }
 
 type activeTransitInbound struct {
-	BundleID        string
 	NodeID          string
 	ProfileUUID     string
 	InboundUUID     string
@@ -152,7 +151,6 @@ type activeTransitInbound struct {
 	ShortID         string
 	PrivateKey      string
 	PublicKey       string
-	ClientUUID      string
 	ClientFlow      string
 	IsWarp          bool
 }
@@ -518,13 +516,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		return true, fmt.Errorf("remnawave list squads: %w", err)
 	}
 	squadFound := bundle.InternalSquadID == ""
-	transitSquadUUID := ""
 	for _, sq := range squadRefs {
 		if sq.UUID == bundle.InternalSquadID {
 			squadFound = true
-		}
-		if sq.Name == "axottle-transit" || (transitSquadUUID == "" && strings.HasPrefix(sq.Name, "axottle-cu-") && strings.HasSuffix(sq.Name, "-transit")) {
-			transitSquadUUID = sq.UUID
 		}
 	}
 	if !squadFound {
@@ -536,25 +530,15 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	if err != nil {
 		return true, fmt.Errorf("load active transit inbounds: %w", err)
 	}
-	// Only resolve credentials on nodes referenced by this plan. A missing
-	// legacy user on an unrelated exit must not prevent applying this Flow.
-	targets := make(map[string][]activeTransitInbound)
-	if transitProfile != nil {
-		for _, node := range transitProfile.NodeIDs {
-			targets[node] = activeTransit[node]
+	var access transitAccess
+	if len(entryProfile.OutboundNodeIDs) > 0 || (transitProfile != nil && len(transitProfile.NodeIDs) > 0) {
+		access, err = inspectTransitAccess(ctx, rw, flow, squadRefs)
+		if err != nil {
+			return true, fmt.Errorf("проверка транзитного доступа: %w", err)
 		}
-	}
-	for _, nodes := range entryProfile.OutboundNodeIDs {
-		for _, node := range nodes {
-			targets[node] = activeTransit[node]
+		if access.squad != "" && access.squad == bundle.InternalSquadID {
+			return true, errors.New("для клиентов и транзита нужны разные сквады")
 		}
-	}
-	if err := resolveTransitClientUUIDs(ctx, rw, targets); err != nil {
-		return true, fmt.Errorf("resolve transit clients: %w", err)
-	}
-	transitClientUUID, err := flowTransitClientUUID(flow, targets)
-	if err != nil {
-		return true, err
 	}
 
 	// Load selected configurator mode for this Flow (default: inject_hosts)
@@ -625,6 +609,9 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 	bundle.DraftVersionID = frozenDraft
 	draftGraphRaw = frozenGraph
 	draftPorts = draftGraphPorts(frozenGraph)
+	if err := access.provision(ctx, rw); err != nil {
+		return true, fmt.Errorf("регистрация транзитного доступа: %w", err)
+	}
 	// 0. Ensure each exit/transit node has its own clean per-node Remnawave profile (axottle-exit-<NAME>)
 	//    with real external listeners (dual-stack "::" in inject_hosts mode so IPv4 & IPv6 clients
 	//    connect directly), preserved live credentials, matching client-transport chained inbounds
@@ -636,7 +623,7 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 		if directClientAccess && bundle.InternalSquadID != "" {
 			extraSquads = append(extraSquads, bundle.InternalSquadID)
 		}
-		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, transitClientUUID, transitSquadUUID, extraSquads, directClientAccess, clientTransport)
+		liveExits, exitRows, err := ensureExitNodeProfiles(ctx, rw, transitProfile, nodesByID, activeTransit, access.vless, extraSquads, directClientAccess, clientTransport)
 		if err != nil {
 			return true, fmt.Errorf("configure exit nodes: %w", err)
 		}
@@ -648,9 +635,12 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 
 	// 1. Rebind all transit outbounds in entry profile to the live exit node inbounds
 	//    and apply bundle-level balancer strategy settings if configured.
-	entryOutbounds, entryRules, entryBalancers, entryObsSelectors, err := rebindTransitOutbounds(entryProfile, transitProfile, activeTransit, nodesByID)
+	entryOutbounds, entryRules, entryBalancers, entryObsSelectors, err := rebindTransitOutbounds(entryProfile, transitProfile, activeTransit, nodesByID, &access)
 	if err != nil {
 		return true, err
+	}
+	if err := access.attach(ctx, rw, nodesByID); err != nil {
+		return true, fmt.Errorf("доступ к транзитным входам: %w", err)
 	}
 	entryBalancers = applyBundleBalancerStrategy(entryBalancers, bundle.BalancerSettings)
 	desiredPingConfig, hasExplicitPingConfig := resolveBundlePingConfig(entryProfile, bundle.BalancerSettings)
@@ -876,6 +866,10 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			if err := rw.patchNodeProfile(ctx, nm.RemnawaveNodeID, profileUUID, activeIDs); err != nil {
 				return true, fmt.Errorf("remnawave bind node %s: %w", nm.Name, err)
 			}
+		}
+
+		if err := access.verifyEntry(ctx, rw, profileUUID); err != nil {
+			return true, fmt.Errorf("проверка каскадов на %s: %w", nm.Name, err)
 		}
 
 		// Ensure UFW on the entry node allows external clients on entryPort/tcp.
@@ -1123,7 +1117,7 @@ func generateRealityCredentials() (privateKey, shortID string, err error) {
 	return base64.RawURLEncoding.EncodeToString(k.Bytes()), hex.EncodeToString(sid[:]), nil
 }
 
-func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, active map[string][]activeTransitInbound, nodes map[string]nodeMeta) (outbounds []any, rules []any, balancers []any, obsSelectors []string, err error) {
+func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, active map[string][]activeTransitInbound, nodes map[string]nodeMeta, access *transitAccess) (outbounds []any, rules []any, balancers []any, obsSelectors []string, err error) {
 	rawOutbounds, _ := entryProfile.Body["outbounds"].([]any)
 	// Bind by the compiler's block identity before using credentials. A shared
 	// port and SNI do not distinguish a direct exit from its WARP peer.
@@ -1174,11 +1168,13 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 		}
 		settings, _ := o["settings"].(map[string]any)
 		vnextList, _ := settings["vnext"].([]any)
-		if len(vnextList) == 0 {
-			outbounds = append(outbounds, o)
-			continue
+		if len(vnextList) != 1 {
+			return nil, nil, nil, nil, fmt.Errorf("неверная конфигурация транзитного выхода %s", tag)
 		}
 		vnext, _ := vnextList[0].(map[string]any)
+		if vnext == nil {
+			return nil, nil, nil, nil, fmt.Errorf("нет адреса транзитного выхода %s", tag)
+		}
 		wantPort := intVal(vnext["port"])
 
 		if warp, known := roles[[2]string{entryProfile.OutboundBlockIDs[tag], targetNodeID}]; known {
@@ -1194,7 +1190,7 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 		if chosen == nil {
 			return nil, nil, nil, nil, fmt.Errorf("не найден активный транзитный inbound на ноде %s (порт %d, SNI %s)", targetNodeID, wantPort, wantSNI)
 		}
-		if chosen.ClientUUID == "" {
+		if access.vless == "" {
 			return nil, nil, nil, nil, fmt.Errorf("не найден сервисный VLESS UUID для транзитного inbound %s", chosen.Tag)
 		}
 		if chosen.PublicKey == "" {
@@ -1236,19 +1232,26 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 		}
 		vnext["address"] = addr
 		vnext["port"] = chosen.Port
-		users, _ := vnext["users"].([]any)
-		if len(users) == 0 {
-			users = []any{map[string]any{}}
-			vnext["users"] = users
+		var u0 map[string]any
+		if users := sliceAny(vnext["users"]); len(users) > 0 {
+			u0, _ = users[0].(map[string]any)
 		}
-		u0, _ := users[0].(map[string]any)
 		if u0 == nil {
 			u0 = map[string]any{}
-			users[0] = u0
 		}
-		u0["id"] = chosen.ClientUUID
+		u0["id"] = access.vless
+		if access.selected == nil {
+			access.selected = make(map[string]transitBinding)
+		}
+		if _, duplicate := access.selected[tag]; duplicate || tag == "" {
+			return nil, nil, nil, nil, errors.New("неоднозначная метка транзитного выхода")
+		}
+		access.selected[tag] = transitBinding{node: targetNodeID, tag: chosen.Tag, profile: chosen.ProfileUUID, inbound: chosen.InboundUUID}
+		vnext["users"] = []any{u0}
 		if chosen.ClientFlow != "" {
 			u0["flow"] = chosen.ClientFlow
+		} else {
+			delete(u0, "flow")
 		}
 		if u0["encryption"] == nil {
 			u0["encryption"] = "none"
@@ -1306,8 +1309,11 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 }
 
 func (a activeTransitInbound) isTransit() bool {
-	return !a.ClientTransport && !strings.Contains(a.Tag, "-client-") &&
-		(a.Tag == "" || isExitManagedInboundTag(a.Tag))
+	return !a.ClientTransport && (a.Tag == "" || isTransitTag(a.Tag))
+}
+
+func isTransitTag(tag string) bool {
+	return isExitManagedInboundTag(tag) && !strings.Contains(tag, "-client-")
 }
 
 func matchLiveTransitInbound(list []activeTransitInbound, port int, sni, shortID string) *activeTransitInbound {
@@ -2125,33 +2131,6 @@ func loadCompiledPlan(ctx context.Context, db *sql.DB, project, flow, planID, re
 	return doc, nil
 }
 
-func resolveTransitClientUUIDs(ctx context.Context, rw *remnawaveClient, active map[string][]activeTransitInbound) error {
-	cache := map[string]string{}
-	for nid, list := range active {
-		for i := range list {
-			if !list[i].isTransit() || (list[i].ClientUUID != "" && !strings.HasPrefix(list[i].ClientUUID, "<")) {
-				continue
-			}
-			uname := "axottle-cu-" + shortIDPrefix(list[i].BundleID) + "-transit"
-			uid, ok := cache[uname]
-			if !ok {
-				fetched, err := rw.getUserVlessUUID(ctx, uname)
-				if err != nil {
-					return fmt.Errorf("lookup %s: %w", uname, err)
-				}
-				if fetched == "" || strings.HasPrefix(fetched, "<") {
-					return fmt.Errorf("missing transit UUID for %s", uname)
-				}
-				cache[uname] = fetched
-				uid = fetched
-			}
-			list[i].ClientUUID = uid
-		}
-		active[nid] = list
-	}
-	return nil
-}
-
 func loadBundleMeta(ctx context.Context, db *sql.DB, project, flow string) (bundleMeta, error) {
 	var b bundleMeta
 	var balRaw string
@@ -2578,6 +2557,12 @@ func (c *remnawaveClient) call(ctx context.Context, method, path string, payload
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusNotFound && method == http.MethodGet && strings.HasPrefix(path, "/users/by-username/") {
+			var problem struct{ ErrorCode string }
+			if json.Unmarshal(rawResp, &problem) == nil && problem.ErrorCode == "A063" {
+				return errNoTransitUser
+			}
+		}
 		msg := strings.TrimSpace(string(rawResp))
 		if len(msg) > 240 {
 			msg = msg[:240]
@@ -2704,16 +2689,6 @@ func (c *remnawaveClient) addInboundsToSquad(ctx context.Context, squadUUID stri
 		return nil
 	}
 	return c.call(ctx, http.MethodPatch, "/internal-squads", map[string]any{"uuid": squadUUID, "inbounds": ids}, nil)
-}
-
-func (c *remnawaveClient) getUserVlessUUID(ctx context.Context, username string) (string, error) {
-	var u struct {
-		VlessUUID string `json:"vlessUuid"`
-	}
-	if err := c.call(ctx, http.MethodGet, "/users/by-username/"+url.PathEscape(username), nil, &u); err != nil {
-		return "", err
-	}
-	return u.VlessUUID, nil
 }
 
 type hostUpsertParams struct {
@@ -3568,68 +3543,9 @@ func sanitizeProfileSuffix(name, fallbackID string) string {
 	return out
 }
 
-// An existing exit retains its own credentials. Only a new exit needs to
-// inherit an identity, and only from this Flow's server-to-server inbounds.
-func flowTransitClientUUID(flow string, targets map[string][]activeTransitInbound) (string, error) {
-	local := make(map[string][]activeTransitInbound)
-	needsClient := false
-	for node, list := range targets {
-		live := false
-		for _, in := range list {
-			if !in.isTransit() {
-				continue
-			}
-			live = true
-			if in.BundleID == flow {
-				local[node] = append(local[node], in)
-			}
-		}
-		if !live {
-			needsClient = true
-		}
-	}
-	selected := pickStableTransitClientUUID(local)
-	if selected == "" {
-		return generateUUIDv4(), nil
-	}
-	if needsClient {
-		for _, list := range local {
-			for _, in := range list {
-				if in.ClientUUID != "" && !strings.HasPrefix(in.ClientUUID, "<") && in.ClientUUID != selected {
-					return "", errors.New("у Flow несколько транзитных UUID. Выберите единый профиль перед добавлением новой ноды")
-				}
-			}
-		}
-	}
-	return selected, nil
-}
-
-func pickStableTransitClientUUID(active map[string][]activeTransitInbound) string {
-	// Go does not guarantee map iteration order. Preserve the same client
-	// across repeated compiles of an unchanged set of active inbounds.
-	selected := ""
-	for _, list := range active {
-		for _, item := range list {
-			id := item.ClientUUID
-			if id != "" && !strings.HasPrefix(id, "<") && (selected == "" || id < selected) {
-				selected = id
-			}
-		}
-	}
-	return selected
-}
-
-func generateUUIDv4() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
 func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project string) (map[string][]activeTransitInbound, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT c.bundle_id, c.node_id, c.body_fragment_json::text
+		SELECT c.node_id, c.body_fragment_json::text
 		FROM node_config_contributions c
 		JOIN connection_bundles b ON b.id = c.bundle_id
 		WHERE c.status='active' AND c.profile_role='transit' AND b.project_id=$1
@@ -3643,8 +3559,8 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	out := make(map[string][]activeTransitInbound)
 	seen := map[string]bool{}
 	for rows.Next() {
-		var bundleID, nodeID, raw string
-		if err := rows.Scan(&bundleID, &nodeID, &raw); err != nil {
+		var nodeID, raw string
+		if err := rows.Scan(&nodeID, &raw); err != nil {
 			return nil, err
 		}
 		var frag struct {
@@ -3652,12 +3568,10 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 				Tag, Listen string
 				Port        int
 				Settings    struct {
-					Clients []struct {
-						ID   string `json:"id"`
-						Flow string `json:"flow"`
-					} `json:"clients"`
+					Flow *string `json:"flow"`
 				} `json:"settings"`
 				Stream struct {
+					Network string `json:"network"`
 					Reality struct {
 						PrivateKey string   `json:"privateKey"`
 						ShortIDs   []string `json:"shortIds"`
@@ -3686,7 +3600,6 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 			}
 			seen[key] = true
 			item := activeTransitInbound{
-				BundleID:        bundleID,
 				NodeID:          nodeID,
 				Tag:             in.Tag,
 				ClientTransport: strings.Contains(in.Tag, "-client-"),
@@ -3698,13 +3611,8 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 			if len(in.Stream.Reality.Names) > 0 {
 				item.ServerName = in.Stream.Reality.Names[0]
 			}
-			if len(in.Settings.Clients) > 0 {
-				item.ClientUUID = in.Settings.Clients[0].ID
-				item.ClientFlow = in.Settings.Clients[0].Flow
-			}
-			if item.ClientFlow == "" {
-				item.ClientFlow = "xtls-rprx-vision"
-			}
+			item.Network = normalizeCompileNetwork(in.Stream.Network)
+			item.ClientFlow = transitVlessFlow(item.Network, in.Settings.Flow)
 			if item.PrivateKey != "" && !strings.HasPrefix(item.PrivateKey, "<") {
 				if pub, err := deriveX25519PublicKey(item.PrivateKey); err == nil {
 					item.PublicKey = pub
@@ -3716,7 +3624,7 @@ func loadAllActiveTransitInbounds(ctx context.Context, db *sql.DB, project strin
 	return out, rows.Err()
 }
 
-func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID, transitSquadUUID string, extraSquadUUIDs []string, directClientAccess bool, clientTransport clientTransportSpec) (map[string][]activeTransitInbound, []pushedExitRow, error) {
+func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitProfile *compiledProfile, nodes map[string]nodeMeta, existingActive map[string][]activeTransitInbound, transitClientUUID string, extraSquadUUIDs []string, directClientAccess bool, clientTransport clientTransportSpec) (map[string][]activeTransitInbound, []pushedExitRow, error) {
 	liveByNode := map[string][]activeTransitInbound{}
 	var rows []pushedExitRow
 	var transitExitInboundUUIDs []string
@@ -3813,15 +3721,8 @@ func ensureExitNodeProfiles(ctx context.Context, rw *remnawaveClient, transitPro
 			OutboundTags: outTags,
 		})
 	}
-	// Attach server-to-server transit inbounds to the transit service squad,
-	// and attach client-facing exit inbounds (or transit inbounds when raw/tcp)
-	// to the Flow's user squad so direct clients connect seamlessly with the
-	// exact protocol chosen on the Flow canvas!
-	if transitSquadUUID != "" && len(transitExitInboundUUIDs) > 0 {
-		if err := rw.addInboundsToSquad(ctx, transitSquadUUID, transitExitInboundUUIDs); err != nil {
-			return nil, nil, fmt.Errorf("remnawave attach exit inbounds to transit squad %s: %w", transitSquadUUID, err)
-		}
-	}
+	// Client access is separate from the service squad, which is bound
+	// after matching the entry outbounds to their actual exit roles.
 	userAttachIDs := clientExitInboundUUIDs
 	if len(userAttachIDs) == 0 {
 		userAttachIDs = transitExitInboundUUIDs
@@ -4477,24 +4378,9 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		if len(names) > 0 {
 			sni = names[0]
 		}
-		cid := transitClientUUID
-		cflow := "xtls-rprx-vision"
-		if st, ok := in["settings"].(map[string]any); ok {
-			if cls, ok := st["clients"].([]any); ok && len(cls) > 0 {
-				if c0, ok := cls[0].(map[string]any); ok {
-					if id := stringVal(c0["id"]); id != "" {
-						cid = id
-					}
-					if fl := stringVal(c0["flow"]); fl != "" {
-						cflow = fl
-					}
-				}
-			}
-		}
-		inNet := strings.ToLower(strings.TrimSpace(stringVal(ss["network"])))
-		if inNet == "" || inNet == "tcp" {
-			inNet = "raw"
-		}
+		inNet := normalizeCompileNetwork(stringVal(ss["network"]))
+		st, _ := in["settings"].(map[string]any)
+		cflow := inboundVlessFlow(inNet, st)
 		isClient := strings.Contains(tag, "-client-")
 		activeOut = append(activeOut, activeTransitInbound{
 			NodeID:          nodeID,
@@ -4507,7 +4393,6 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 			ShortID:         sid,
 			PrivateKey:      priv,
 			PublicKey:       pub,
-			ClientUUID:      cid,
 			ClientFlow:      cflow,
 			IsWarp:          inboundUsesWarp(tag, finalRules),
 		})
@@ -4569,6 +4454,20 @@ func inboundShortIDs(in map[string]any) []string {
 	return out
 }
 
+// Match Remnawave's VLESS defaults. Vision is not valid on XHTTP.
+func transitVlessFlow(network string, override *string) string {
+	if normalizeCompileNetwork(network) != "raw" || (override != nil && *override != "xtls-rprx-vision") {
+		return ""
+	}
+	return "xtls-rprx-vision"
+}
+func inboundVlessFlow(network string, settings map[string]any) string {
+	if v, ok := settings["flow"].(string); ok {
+		return transitVlessFlow(network, &v)
+	}
+	return transitVlessFlow(network, nil)
+}
+
 func ensureTransitInboundCredentials(in map[string]any, live *activeTransitInbound, clientUUID, domain string) {
 	settings, _ := in["settings"].(map[string]any)
 	if settings == nil {
@@ -4578,34 +4477,16 @@ func ensureTransitInboundCredentials(in map[string]any, live *activeTransitInbou
 	if settings["decryption"] == nil {
 		settings["decryption"] = "none"
 	}
-	useUUID := clientUUID
-	useFlow := "xtls-rprx-vision"
-	if live != nil && live.ClientUUID != "" && !strings.HasPrefix(live.ClientUUID, "<") {
-		useUUID = live.ClientUUID
-		if live.ClientFlow != "" {
-			useFlow = live.ClientFlow
-		}
-	}
-	// Preserve existing real client UUID if already populated on inbound.
-	if cls, ok := settings["clients"].([]any); ok && len(cls) > 0 {
-		if c0, ok := cls[0].(map[string]any); ok {
-			if id := stringVal(c0["id"]); id != "" && !strings.HasPrefix(id, "<") {
-				useUUID = id
-			}
-			if fl := stringVal(c0["flow"]); fl != "" {
-				useFlow = fl
-			}
-		}
-	}
-	settings["clients"] = []any{
-		map[string]any{
-			"id":    useUUID,
-			"flow":  useFlow,
-			"email": "axottle-transit@axottle",
-		},
-	}
-
+	// The service UUID is read from Remnawave for each Apply. Never use an
+	// embedded client from a different Flow, even when reusing its REALITY keys.
 	ss, _ := in["streamSettings"].(map[string]any)
+	flow := inboundVlessFlow(stringVal(ss["network"]), settings)
+	client := map[string]any{"id": clientUUID, "email": "axottle-transit@axottle"}
+	if flow != "" {
+		client["flow"] = flow
+	}
+	settings["clients"] = []any{client}
+
 	if ss == nil {
 		return
 	}

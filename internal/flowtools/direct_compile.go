@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const directDeliveryVersion = 2
+const directDeliveryVersion = 3
 
 // DirectCompile handles POST /api/v1/connection-units/<flow>/compile and
 // GET /api/v1/connection-units/<flow>/compile-plan directly in Go from Postgres
@@ -1100,6 +1100,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	// Include delivery in the revision even for relay-only and single-entry plans.
 
 	revBytes, _ := json.Marshal(map[string]any{
+		"delivery_version":  directDeliveryVersion,
 		"configurator":      in.Configurator,
 		"bundle_id":         in.Bundle.ID,
 		"version_id":        in.Bundle.DraftVersionID,

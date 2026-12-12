@@ -102,7 +102,6 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 				ServerName: "ne1.hidenet.xyz",
 				ShortID:    "3aef47f09d948d62",
 				PrivateKey: privB64,
-				ClientUUID: "other-uuid",
 				ClientFlow: "xtls-rprx-vision",
 			},
 			{
@@ -113,7 +112,6 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 				ServerName: "ne1.hidenet.xyz",
 				ShortID:    "2d6a74b813f8fc8e",
 				PrivateKey: privB64,
-				ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b",
 				ClientFlow: "xtls-rprx-vision",
 			},
 		},
@@ -122,7 +120,7 @@ func TestRebindTransitOutboundsUsesLiveInboundCredentials(t *testing.T) {
 		"ne1": {ID: "ne1", Name: "NE-1", Domain: "ne1.hidenet.xyz", IP: "147.45.61.148"},
 	}
 
-	outs, rules, bals, sels, err := rebindTransitOutbounds(entry, nil, active, nodes)
+	outs, rules, bals, sels, err := rebindTransitOutbounds(entry, nil, active, nodes, &transitAccess{vless: "21b88467-4093-4dc4-a9e7-79557ee86c7b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +509,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 		nodeMeta{ID: "ge4", Name: "GE-4", Domain: "ge4.surverssss.pro", IP: "194.87.24.221"},
 		transit,
 		nil,
-		[]activeTransitInbound{{NodeID: "ge4", Port: 2053, ShortID: "82f9a18dc918eccf", PrivateKey: priv1, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
+		[]activeTransitInbound{{NodeID: "ge4", Port: 2053, ShortID: "82f9a18dc918eccf", PrivateKey: priv1}},
 		"21b88467-4093-4dc4-a9e7-79557ee86c7b",
 		false,
 		clientTransportSpec{Network: "raw"},
@@ -526,7 +524,7 @@ func TestBuildPerExitNodeConfigPromotesOrphanedLoopbackAndPreservesDualRole(t *t
 	if geIn["listen"] != "::" || geIn["tag"] != "exit-GE-4-2053-direct" {
 		t.Fatalf("expected GE-4 listen='::' tag='exit-GE-4-2053-direct', got listen=%v tag=%v", geIn["listen"], geIn["tag"])
 	}
-	if len(geLive) != 1 || geLive[0].PublicKey != pub1 || geLive[0].ClientUUID != "21b88467-4093-4dc4-a9e7-79557ee86c7b" {
+	if len(geLive) != 1 || geLive[0].PublicKey != pub1 || geIn["settings"].(map[string]any)["clients"].([]any)[0].(map[string]any)["id"] != "21b88467-4093-4dc4-a9e7-79557ee86c7b" {
 		t.Fatalf("GE-4 live credentials mismatch: %+v", geLive)
 	}
 	if len(geOutTags) != 1 || geOutTags[0] != "DIRECT" {
@@ -872,12 +870,12 @@ func TestIPv6CascadePreservesIPv6AddressAndCustomPingConfig(t *testing.T) {
 		},
 	}
 	active := map[string][]activeTransitInbound{
-		"ge4": {{NodeID: "ge4", Tag: "exit-GE-4-2053-direct", Port: 2053, ServerName: "ge4.surverssss.pro", ShortID: "82f9a18dc918eccf", PrivateKey: priv, ClientUUID: "21b88467-4093-4dc4-a9e7-79557ee86c7b"}},
+		"ge4": {{NodeID: "ge4", Tag: "exit-GE-4-2053-direct", Port: 2053, ServerName: "ge4.surverssss.pro", ShortID: "82f9a18dc918eccf", PrivateKey: priv}},
 	}
 	nodes := map[string]nodeMeta{
 		"ge4": {ID: "ge4", Name: "GE-4", IP: "194.87.24.221", IPv6: "2a12:bec4:1460:468::2", Domain: "ge4.surverssss.pro"},
 	}
-	outs, _, bals, _, err := rebindTransitOutbounds(entry, nil, active, nodes)
+	outs, _, bals, _, err := rebindTransitOutbounds(entry, nil, active, nodes, &transitAccess{vless: "21b88467-4093-4dc4-a9e7-79557ee86c7b"})
 	if err != nil {
 		t.Fatal(err)
 	}

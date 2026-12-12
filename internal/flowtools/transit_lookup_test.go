@@ -1,41 +1,18 @@
 package flowtools
 
-import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync/atomic"
-	"testing"
-)
+import "testing"
 
-func TestTransitLookupIgnoresCoLocatedEntry(t *testing.T) {
-	const id = "22222222-2222-4222-8222-222222222222"
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if r.Method != "GET" || r.URL.Path != "/api/users/by-username/axottle-cu-12345678-transit" {
-			t.Errorf("unexpected lookup %s %s", r.Method, r.URL.Path)
-		}
-		http.Error(w, `{"errorCode":"A063","message":"User with specified params not found"}`, 404)
-	}))
-	defer server.Close()
-	rw := &remnawaveClient{base: server.URL, http: server.Client()}
-	const flow = "12345678-test"
-	active := map[string][]activeTransitInbound{"node": {
-		{BundleID: flow, Tag: "entry-old", Port: 12054},
-		{BundleID: flow, Tag: "exit-node-2053-client-xhttp-direct", Port: 12053},
-		{BundleID: flow, Tag: "exit-node-2053-direct", Port: 2053, ClientUUID: id},
-	}}
-	if err := resolveTransitClientUUIDs(t.Context(), rw, active); err != nil || calls.Load() != 0 {
-		t.Fatalf("unexpected lookup for client listener: %v, calls=%d", err, calls.Load())
+func TestTransitMatchingIgnoresClientListeners(t *testing.T) {
+	active := []activeTransitInbound{
+		{Tag: "entry-old", Port: 12054},
+		{Tag: "exit-node-2053-client-xhttp-direct", Port: 12053},
+		{Tag: "exit-node-2053-direct", Port: 2053},
 	}
-	if got := matchLiveTransitInbound(active["node"], 12054, "", ""); got == nil || got.ClientUUID != id {
-		t.Fatal("selected a client listener instead of the transit exit")
+	if got := matchLiveTransitInbound(active, 12054, "", ""); got == nil || got.Tag != "exit-node-2053-direct" {
+		t.Fatal("selected a client listener instead of transit")
 	}
-	// A genuine missing service account must still stop Apply.
-	active["node"][2].ClientUUID = "<auto>"
-	if err := resolveTransitClientUUIDs(t.Context(), rw, active); err == nil || !strings.Contains(err.Error(), "A063") || calls.Load() != 1 {
-		t.Fatalf("missing service account was not reported: %v, calls=%d", err, calls.Load())
+	if matchLiveTransitInbound(active[:2], 12054, "", "") != nil {
+		t.Fatal("selected a client-only listener")
 	}
 }
 
@@ -54,7 +31,7 @@ func TestLoadActiveTransitFromSharedProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := active["node"]; len(got) != 2 || !got[0].ClientTransport || got[1].Tag != "exit-node-2053-direct" || got[1].ClientUUID == "" {
+	if got := active["node"]; len(got) != 2 || !got[0].ClientTransport || got[1].Tag != "exit-node-2053-direct" || got[1].ClientFlow != "xtls-rprx-vision" {
 		t.Fatal("reloading a shared profile must keep both exit listeners and exclude the entry")
 	}
 	if got := active["other"]; len(got) != 1 || !got[0].isTransit() {
