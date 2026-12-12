@@ -134,12 +134,52 @@ function repositoryLink(link){
     if(node.nodeType===Node.TEXT_NODE&&node.textContent.trim().toLowerCase()==='axottle/axottle')node.textContent='looksmm/axottle';
   }
 }
+// Engine v2.0.5 has no translation for node-side REALITY errors. Its issue
+// card exposes the structured result under details > dl even when collapsed.
+function nodeRealityCopy(fields) {
+  if(fields.code!=='flow.node_reality_check_failed')return;
+  let p;
+  try {p=JSON.parse(fields.params);} catch {return;}
+  if(!p || typeof p.message!=='string' || !p.message || typeof p.target!=='string')return;
+  const place=[p.node_name,p.server_name,p.target,p.fingerprint].filter(Boolean).join(' · ');
+  let action='Проверьте параметры REALITY и пересоберите план.';
+  if(p.status==='listener_missing')action='Проверьте адрес и порт входа в активном профиле ноды и пересоберите план.';
+  if(p.status==='node_check_required')action='Пересоберите план, чтобы получить результат от агента.';
+  if(p.status==='agent_unavailable'||p.status==='node_timeout')action='Проверьте связь с агентом и пересоберите план.';
+  const original=p.configured_target && p.configured_target!==p.target?' В графе указан '+p.configured_target+'.':'';
+  return ['Не удалось проверить цель REALITY на ноде',place+' — '+p.message+original,action];
+}
+const realityLabels=new WeakMap();
+function describeNodeIssue(list) {
+  const details=list.parentElement, card=details?.parentElement;
+  if(!card?.matches('div.min-w-0') || card.lastElementChild!==details)return;
+  const [title,description,action]=card.children;
+  if(!action?.matches('div') || !action.firstElementChild?.matches('span'))return;
+  // Keep the native button, details, and React text nodes intact. If React
+  // reuses the card for another error, restore only text that we replaced.
+  const nodes=[title.firstChild,description.firstChild,action.lastChild];
+  if(nodes.some(n=>n?.nodeType!==Node.TEXT_NODE))return;
+  const fields=Object.fromEntries([...list.querySelectorAll('dt')].map(dt=>[dt.textContent.trim(),dt.nextElementSibling?.textContent]));
+  const copy=nodeRealityCopy(fields);
+  observer.observe(list,{childList:true,subtree:true,characterData:true});
+  if(!copy && !realityLabels.has(nodes[0]))return;
+  nodes.forEach((n,i)=>{
+    const saved=realityLabels.get(n);
+    const original=saved?.value===n.data?saved.original:n.data;
+    const value=copy?.[i]??original;
+    if(n.data!==value)n.data=value;
+    if(copy)realityLabels.set(n,{original,value});
+    else realityLabels.delete(n);
+  });
+}
 function visit(root){
   if(!(root instanceof Element)||!root.isConnected)return;
   const onFlow=flowPath.test(location.pathname);
   if(onFlow){
     if(root.matches('.axo-edge-menu'))addEdgeAction(root);
     if(root.childElementCount)root.querySelectorAll('.axo-edge-menu').forEach(addEdgeAction);
+    if(root.matches('details > dl'))describeNodeIssue(root);
+    if(root.childElementCount)root.querySelectorAll('details > dl').forEach(describeNodeIssue);
   }
   if(root.tagName==='A'&&root.hasAttribute('href')) repositoryLink(root);
   if(root.childElementCount)root.querySelectorAll('a[href]').forEach(repositoryLink);
@@ -158,6 +198,11 @@ const observer=new MutationObserver(records=>{
     if(record.type==='attributes'){
       if(record.target.tagName==='A'&&record.target.hasAttribute('href'))pendingLinks.add(record.target);
     }else{
+      const target=record.type==='characterData'?record.target.parentElement:record.target;
+      if(target?.tagName==='DD'||target?.tagName==='DL'){
+        const list=target.closest('details > dl');
+        if(list)pendingNodes.add(list);
+      }
       for(const node of record.addedNodes)if(node instanceof Element)pendingNodes.add(node);
     }
   }

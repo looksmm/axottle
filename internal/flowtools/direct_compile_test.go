@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
-	in := dcCompileInput{
+func balancedPoolInput() dcCompileInput {
+	return dcCompileInput{
 		Bundle: dcBundle{
 			ID:              "7d71cb19e2525212273b902f0638925a",
 			Name:            "TEST #3",
@@ -184,7 +184,10 @@ func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
 			},
 		},
 	}
+}
 
+func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
+	in := balancedPoolInput()
 	doc, supported, err := buildDirectCompilePlan(in)
 	if err != nil || !supported {
 		t.Fatalf("buildDirectCompilePlan failed: supported=%v err=%v", supported, err)

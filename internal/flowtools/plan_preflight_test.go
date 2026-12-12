@@ -97,7 +97,7 @@ func (db *testPreflight) compile(t *testing.T, s *LocalReality, method string) r
 	}
 	return p
 }
-func answerNode(t *testing.T, s *LocalReality, agent, state string) {
+func answerNode(t *testing.T, s *LocalReality, agent, state string) localTarget {
 	t.Helper()
 	path := "/agent-policy/v1/local-reality/" + agent
 	call := func(method, input string) *httptest.ResponseRecorder {
@@ -114,7 +114,10 @@ func answerNode(t *testing.T, s *LocalReality, agent, state string) {
 			time.Sleep(time.Millisecond)
 			continue
 		}
-		var job struct{ ID string }
+		var job struct {
+			ID     string
+			Target localTarget
+		}
 		if w.Code != 200 || json.NewDecoder(w.Body).Decode(&job) != nil || job.ID == "" {
 			t.Fatalf("agent GET: %d", w.Code)
 		}
@@ -122,7 +125,7 @@ func answerNode(t *testing.T, s *LocalReality, agent, state string) {
 		if w.Code != 204 {
 			t.Fatalf("agent POST: %d", w.Code)
 		}
-		return
+		return job.Target
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,7 +143,9 @@ func answerNode(t *testing.T, s *LocalReality, agent, state string) {
 		}
 	}
 	t.Fatalf("agent %s never received a job: %v", agent, states)
+	return localTarget{}
 }
+
 func TestNativeCompileFinishesOnceAndNormalApplyConsumesExactPlan(t *testing.T) {
 	var s LocalReality
 	db := testPreflight{raw: threeNodePlan(t)}

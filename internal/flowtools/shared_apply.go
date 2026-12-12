@@ -484,8 +484,8 @@ func (s *LocalReality) trySharedTransitApply(r *http.Request, read Reader, w htt
 			return true, nil
 		}
 	}
-	if plan.localPlan != nil && (plan.CheckedLocal.IsZero() || time.Since(plan.CheckedLocal) > 3*time.Minute || time.Until(plan.CheckedLocal) > 0) {
-		checks := s.checkDirectTargets(r, read, *plan.localPlan, plan.localPlan.directLoopbacks())
+	if targets := plan.directRechecks(time.Now()); len(targets) > 0 {
+		checks := s.checkDirectTargets(r, read, *plan.localPlan, targets)
 		for _, check := range checks {
 			if check.state != "ready" {
 				response(w, http.StatusConflict, map[string]string{"code": check.state, "message": nodeReasons[check.state]})
@@ -3823,6 +3823,23 @@ func externalPortOfExitInbound(in map[string]any) int {
 	return p
 }
 
+// Classify whether an inbound tag routes to a WARP outbound in a rule list.
+func inboundUsesWarp(tag string, rules []map[string]any) bool {
+	for _, r := range rules {
+		if slices.Contains(sliceStrings(r["inboundTag"]), tag) {
+			if strings.HasPrefix(stringVal(r["outboundTag"]), "warp-") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The first local hop follows the public listener at index zero.
+func exitChainPort(external, hop int) int {
+	return 10000 + external + hop - 1
+}
+
 // buildPerExitNodeConfig constructs a clean standalone Xray config for one exit
 // node (axottle-exit-<NAME>), merging with any existing live config on that
 // exit profile, preserving existing REALITY credentials, ensuring every port has
@@ -3901,18 +3918,6 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 		}
 	}
 	origExtPortByTag := resolveExternalPortByChain(allExistingInbounds)
-
-	// Classify whether an inbound tag routes to a WARP outbound in a rule list.
-	inboundUsesWarp := func(tag string, rules []map[string]any) bool {
-		for _, r := range rules {
-			if slices.Contains(sliceStrings(r["inboundTag"]), tag) {
-				if strings.HasPrefix(stringVal(r["outboundTag"]), "warp-") {
-					return true
-				}
-			}
-		}
-		return false
-	}
 
 	for _, ex := range finalInbounds {
 		if strings.Contains(stringVal(ex["tag"]), "-client-") {
@@ -4234,10 +4239,10 @@ func buildPerExitNodeConfig(nodeID string, nm nodeMeta, transitProfile *compiled
 						in["port"] = extPort
 					} else {
 						in["listen"] = "127.0.0.1"
-						in["port"] = 10000 + extPort + (i - 1)
+						in["port"] = exitChainPort(extPort, i)
 					}
 					if i+1 < len(group) {
-						nextPort := 10000 + extPort + i
+						nextPort := exitChainPort(extPort, i+1)
 						setRealityTarget(in, fmt.Sprintf("127.0.0.1:%d", nextPort))
 					} else if nm.Domain != "" {
 						setRealityTarget(in, nm.Domain+":443")

@@ -45,7 +45,28 @@ func (i compileIssue) singleEntryNotice() bool {
 	return i.Severity == "info" && i.Code == "balanced.single_entry"
 }
 
+type realityInbound struct {
+	Tag, Listen, Protocol string
+	Port                  int
+	Stream                struct {
+		Security, Network string
+		Reality           struct {
+			Target string
+			Names  []string `json:"serverNames"`
+		} `json:"realitySettings"`
+	} `json:"streamSettings"`
+}
+
+type realityListeners struct {
+	Inbounds []realityInbound
+	Routing  struct {
+		Rules []map[string]any
+	}
+}
+
 type realityPlan struct {
+	Compiler             string
+	Configurator         struct{ Mode string }
 	document             json.RawMessage
 	ID, Revision, Status string
 	Draft                string `json:"version_id"`
@@ -65,6 +86,7 @@ type realityPlan struct {
 	} `json:"reality_preflight"`
 	peerInbounds map[string][]peerInbound
 	Profiles     []struct {
+		Role           string
 		Fingerprints   map[string]string   `json:"inbound_client_fingerprints"`
 		SourceNodes    []string            `json:"node_ids"`
 		OutboundBlocks map[string]string   `json:"outbound_block_ids"`
@@ -81,17 +103,7 @@ type realityPlan struct {
 					}
 				}
 			}
-			Inbounds []struct {
-				Tag, Listen, Protocol string
-				Port                  int
-				Stream                struct {
-					Security, Network string
-					Reality           struct {
-						Target string
-						Names  []string `json:"serverNames"`
-					} `json:"realitySettings"`
-				} `json:"streamSettings"`
-			}
+			realityListeners
 		}
 	}
 }
@@ -99,6 +111,8 @@ type localSelection struct {
 	Node, Name, Agent, Version, Block, SiteIP string
 	Target                                    localTarget
 	Changed                                   bool
+	mergedPort                                int
+	configuredTarget                          string
 }
 
 var localName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -144,19 +158,7 @@ func (s *LocalReality) attachPeerInbounds(ctx context.Context, p *realityPlan) {
 		if rows.Scan(&nodeID, &raw) != nil {
 			continue
 		}
-		var frag struct {
-			Inbounds []struct {
-				Listen, Protocol string
-				Port             int
-				Stream           struct {
-					Security, Network string
-					Reality           struct {
-						Target string
-						Names  []string `json:"serverNames"`
-					} `json:"realitySettings"`
-				} `json:"streamSettings"`
-			} `json:"inbounds"`
-		}
+		var frag struct{ Inbounds []realityInbound }
 		if json.Unmarshal([]byte(raw), &frag) != nil {
 			continue
 		}

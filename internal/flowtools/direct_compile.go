@@ -1,6 +1,7 @@
 package flowtools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -90,8 +91,39 @@ func (s *LocalReality) DirectCompile(w http.ResponseWriter, r *http.Request, rea
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Axottle-Compiler", "direct-go")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	_, _ = w.Write(directCanvasIssues(raw))
 	return true
+}
+
+// Cached plans from earlier versions used the synthetic member ID for
+// navigation. The canvas only contains the pool. Keep the precise member in
+// params.block_ids and in the agent job for correlation.
+func directCanvasIssues(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(`"flow.node_reality_check_failed"`)) || !bytes.Contains(raw, []byte("/pool/")) {
+		return raw
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc["compiler"] != "direct-go" {
+		return raw
+	}
+	changed := false
+	for _, v := range sliceAny(doc["issues"]) {
+		issue, _ := v.(map[string]any)
+		if issue["code"] != "flow.node_reality_check_failed" {
+			continue
+		}
+		id := stringVal(issue["block_id"])
+		if parent, _, pooled := strings.Cut(id, "/pool/"); pooled && validDirectBlockID(id) {
+			issue["block_id"] = parent
+			changed = true
+		}
+	}
+	if changed {
+		if updated, err := json.Marshal(doc); err == nil {
+			return updated
+		}
+	}
+	return raw
 }
 
 func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow string) ([]byte, bool) {
@@ -309,7 +341,12 @@ func (p realityPlan) directLoopbacks() []localSelection {
 				nodes = []string{""}
 			}
 			for _, node := range nodes {
-				out = append(out, localSelection{Node: node, Block: pr.Block[in.Tag], Target: target})
+				t := localSelection{Node: node, Block: pr.Block[in.Tag], Target: target}
+				if p.Compiler == "direct-go" && pr.Role == "transit" && p.Configurator.Mode == ConfiguratorModeInjectHosts &&
+					pr.Body.exitPair(in, t, pr.Nodes, pr.Block) {
+					t.mergedPort = in.Port
+				}
+				out = append(out, t)
 			}
 		}
 	}
@@ -335,6 +372,11 @@ func (s *LocalReality) checkDirectTargets(r *http.Request, read Reader, p realit
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
+	targets = slices.Clone(targets)
+	if err := s.resolveExitTargets(ctx, p.Project, targets); err != nil {
+		log.Printf("direct-compile read exit profile flow=%s: %v", p.Flow, err)
+		return resultStates(targets, "profile_unavailable")
+	}
 	return s.probePlan(r.WithContext(ctx), read, p, targets)
 }
 
@@ -358,6 +400,12 @@ func setDirectRealityResults(doc map[string]any, results []nodeResult) {
 			state = "listener_missing"
 		}
 		entry := map[string]any{"target": t.Target.Address, "server_name": t.Target.SNI, "fingerprint": t.Target.Fingerprint, "block_ids": []string{t.Block}, "node_id": t.Node, "status": state, "message": nodeReasons[state]}
+		if t.Name != "" {
+			entry["node_name"] = t.Name
+		}
+		if t.configuredTarget != "" {
+			entry["configured_target"] = t.configuredTarget
+		}
 		if result.job != "" {
 			entry["probe_source"] = "node"
 		}
@@ -369,7 +417,8 @@ func setDirectRealityResults(doc map[string]any, results []nodeResult) {
 			doc["status"] = "failed"
 			// The panel-side issue text claims a TLS handshake was attempted
 			// from Core, even for an unmeasured, node-local target.
-			issues = append(issues, map[string]any{"code": "flow.node_reality_check_failed", "message": nodeRealityMessage(t.Target.SNI, state), "severity": "error", "field": "reality.dest", "block_id": t.Block, "params": entry})
+			canvasID, _, _ := strings.Cut(t.Block, "/pool/")
+			issues = append(issues, map[string]any{"code": "flow.node_reality_check_failed", "message": nodeRealityMessage(t.Target.SNI, state), "severity": "error", "field": "reality.dest", "block_id": canvasID, "params": entry})
 		}
 		entries = append(entries, entry)
 	}
@@ -377,6 +426,8 @@ func setDirectRealityResults(doc map[string]any, results []nodeResult) {
 	doc["reality_preflight"] = map[string]any{"status": status, "targets": entries}
 	if status == "ready" {
 		doc["local_reality_checked_at"] = time.Now().UTC()
+	} else {
+		delete(doc, "local_reality_checked_at")
 	}
 }
 
