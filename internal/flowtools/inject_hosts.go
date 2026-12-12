@@ -39,10 +39,12 @@ type injectRelayTarget struct {
 }
 
 type injectTopology struct {
-	PrimaryExits []injectExitTarget
-	AIExits      []injectExitTarget
-	AIDomains    []string
-	Relays       []injectRelayTarget
+	missingBindings   []string
+	missingTransports []string
+	PrimaryExits      []injectExitTarget
+	AIExits           []injectExitTarget
+	AIDomains         []string
+	Relays            []injectRelayTarget
 }
 
 type remnaHostSummary struct {
@@ -201,19 +203,6 @@ func extractInjectTopology(
 		return topo
 	}
 
-	// Map balancer tag -> outbound tag selectors.
-	balSelectors := map[string][]string{}
-	for _, b := range entryBalancers {
-		bm, _ := b.(map[string]any)
-		if bm == nil {
-			continue
-		}
-		tag := stringVal(bm["tag"])
-		if tag != "" {
-			balSelectors[tag] = sliceStrings(bm["selector"])
-		}
-	}
-
 	// Map entry outbound tag -> resolved exit target.
 	outToTarget := map[string]injectExitTarget{}
 	for _, item := range entryOutbounds {
@@ -229,9 +218,6 @@ func extractInjectTopology(
 		nid := nids[0]
 		nm := nodes[nid]
 		liveList := liveExits[nid]
-		if len(liveList) == 0 {
-			continue
-		}
 		ss, _ := o["streamSettings"].(map[string]any)
 		rs, _ := ss["realitySettings"].(map[string]any)
 		wantSNI := stringVal(rs["serverName"])
@@ -245,7 +231,8 @@ func extractInjectTopology(
 			}
 		}
 		chosen := matchLiveTransitInbound(liveList, wantPort, wantSNI, wantSID)
-		if chosen == nil || chosen.InboundUUID == "" || chosen.ProfileUUID == "" {
+		if chosen == nil || chosen.InboundUUID == "" || chosen.ProfileUUID == "" || chosen.Port != wantPort {
+			topo.missingBindings = append(topo.missingBindings, tag)
 			continue
 		}
 		// If the Flow's entry block uses a non-raw transport (e.g. xhttp, grpc),
@@ -259,11 +246,14 @@ func extractInjectTopology(
 		if wantNet != "" && wantNet != "raw" {
 			for i := range liveList {
 				cand := &liveList[i]
-				if cand.ClientTransport && cand.Port == chosen.Port && cand.IsWarp == chosen.IsWarp && cand.Network == wantNet && cand.InboundUUID != "" {
+				if cand.ClientTransport && cand.Port == chosen.Port && cand.IsWarp == chosen.IsWarp && cand.Network == wantNet && cand.InboundUUID != "" && cand.ProfileUUID != "" {
 					clientChoice = cand
 					break
 				}
 			}
+		}
+		if wantNet != "" && wantNet != "raw" && clientChoice.Network != wantNet {
+			topo.missingTransports = append(topo.missingTransports, tag)
 		}
 		addr := nm.Domain
 		if addr == "" {
@@ -291,6 +281,25 @@ func extractInjectTopology(
 			EntryOutboundTag: tag,
 			RelayVlessRoute:  exitRouteByTag[tag],
 			IsWarp:           clientChoice.IsWarp,
+		}
+	}
+
+	return classifyInjectTargets(topo, outToTarget, entryRules, entryBalancers)
+}
+
+// The preview and Apply must group the same routes. Only Apply needs live
+// Remnawave UUIDs to attach the generated hidden hosts.
+func classifyInjectTargets(topo injectTopology, outToTarget map[string]injectExitTarget, entryRules, entryBalancers []any) injectTopology {
+	// Map balancer tag -> outbound tag selectors.
+	balSelectors := map[string][]string{}
+	for _, b := range entryBalancers {
+		bm, _ := b.(map[string]any)
+		if bm == nil {
+			continue
+		}
+		tag := stringVal(bm["tag"])
+		if tag != "" {
+			balSelectors[tag] = sliceStrings(bm["selector"])
 		}
 	}
 
@@ -409,16 +418,6 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 	if len(balCfg.Strategy) > 0 && stringVal(balCfg.Strategy["type"]) != "" {
 		strategy = cloneMap(balCfg.Strategy)
 	}
-	cloneStrategy := func() map[string]any { return cloneMap(strategy) }
-	// Single-exit AI pools (e.g. 1-node WARP+Psiphon) should never use leastLoad's
-	// strict 1s RTT baseline on the client; leastPing picks the exit immediately.
-	cloneAIStrategy := func() map[string]any {
-		if len(topo.AIExits) <= 1 && stringVal(strategy["type"]) == "leastLoad" {
-			return map[string]any{"type": "leastPing"}
-		}
-		return cloneMap(strategy)
-	}
-
 	tagD := injectTagPrefix(flowID, "D")
 	tagR := injectTagPrefix(flowID, "R")
 	tagAID := injectTagPrefix(flowID, "AI_D")
@@ -428,29 +427,33 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 	var obsSelectors []any
 	if hasDirect {
 		injectList = append(injectList, map[string]any{
-			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "d_"},
-			"tagPrefix": tagD,
+			"selectFrom": "HIDDEN",
+			"selector":   map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "d_"},
+			"tagPrefix":  tagD,
 		})
 		obsSelectors = append(obsSelectors, tagD)
 	}
 	if hasRelays {
 		injectList = append(injectList, map[string]any{
-			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "r_"},
-			"tagPrefix": tagR,
+			"selectFrom": "HIDDEN",
+			"selector":   map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "r_"},
+			"tagPrefix":  tagR,
 		})
 		obsSelectors = append(obsSelectors, tagR)
 	}
 	if hasAIDirect {
 		injectList = append(injectList, map[string]any{
-			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_d_"},
-			"tagPrefix": tagAID,
+			"selectFrom": "HIDDEN",
+			"selector":   map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_d_"},
+			"tagPrefix":  tagAID,
 		})
 		obsSelectors = append(obsSelectors, tagAID)
 	}
 	if hasAIRelays {
 		injectList = append(injectList, map[string]any{
-			"selector":  map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_r_"},
-			"tagPrefix": tagAIR,
+			"selectFrom": "HIDDEN",
+			"selector":   map[string]any{"type": "remarkRegex", "pattern": "^" + prefix + "ai_r_"},
+			"tagPrefix":  tagAIR,
 		})
 		obsSelectors = append(obsSelectors, tagAIR)
 	}
@@ -474,85 +477,34 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 	var balancers []any
 	var rules []any
 
-	if hasDirect && hasRelays {
-		outbounds = append(outbounds, map[string]any{
-			"tag":      "axo-to-reserve",
-			"protocol": "loopback",
-			"settings": map[string]any{"inboundTag": "axo-reserve-in"},
-		})
-		balancers = append(balancers,
-			map[string]any{
-				"tag":         "axo-primary",
-				"selector":    []any{tagD},
-				"strategy":    cloneStrategy(),
-				"fallbackTag": "axo-to-reserve",
-			},
-			map[string]any{
-				"tag":      "axo-reserve",
-				"selector": []any{tagR},
-				"strategy": cloneStrategy(),
-			},
-		)
-	} else if hasDirect {
-		balancers = append(balancers, map[string]any{
-			"tag":      "axo-primary",
-			"selector": []any{tagD},
-			"strategy": cloneStrategy(),
-		})
-	} else {
-		// Relays-only mode (or fallback if no direct exits): primary balancer uses RU cascades.
-		balancers = append(balancers, map[string]any{
-			"tag":      "axo-primary",
-			"selector": []any{tagR},
-			"strategy": cloneStrategy(),
-		})
+	// Remnawave names the first injected outbound exactly tagPrefix and
+	// appends -2, -3, ... to the others. Never leave a terminal balancer
+	// without a fallback: Xray would otherwise take the first global outbound
+	// during startup or after failed probes, crossing route boundaries.
+	addGroup := func(tag, reserve, directPrefix, relayPrefix, loop, inbound string, direct, relay bool, exits int) {
+		add := func(name, prefix, fallback string, count int) {
+			balancers = append(balancers, map[string]any{
+				"tag": name, "selector": []any{prefix},
+				"strategy": poolStrategy(strategy, count), "fallbackTag": fallback,
+			})
+		}
+		cascades := max(1, exits) * len(topo.Relays)
+		switch {
+		case direct && relay:
+			outbounds = append(outbounds, map[string]any{
+				"tag": loop, "protocol": "loopback", "settings": map[string]any{"inboundTag": inbound},
+			})
+			add(tag, directPrefix, loop, exits)
+			add(reserve, relayPrefix, relayPrefix, cascades)
+			rules = append(rules, map[string]any{"type": "field", "inboundTag": []any{inbound}, "balancerTag": reserve})
+		case direct:
+			add(tag, directPrefix, directPrefix, exits)
+		case relay:
+			add(tag, relayPrefix, relayPrefix, cascades)
+		}
 	}
-
-	if hasAIDirect && hasAIRelays {
-		outbounds = append(outbounds, map[string]any{
-			"tag":      "axo-ai-to-reserve",
-			"protocol": "loopback",
-			"settings": map[string]any{"inboundTag": "axo-ai-reserve-in"},
-		})
-		balancers = append(balancers,
-			map[string]any{
-				"tag":         "axo-ai",
-				"selector":    []any{tagAID},
-				"strategy":    cloneAIStrategy(),
-				"fallbackTag": "axo-ai-to-reserve",
-			},
-			map[string]any{
-				"tag":      "axo-ai-reserve",
-				"selector": []any{tagAIR},
-				"strategy": cloneAIStrategy(),
-			},
-		)
-		rules = append(rules, map[string]any{
-			"type":        "field",
-			"inboundTag":  []any{"axo-ai-reserve-in"},
-			"balancerTag": "axo-ai-reserve",
-		})
-	} else if hasAIDirect {
-		balancers = append(balancers, map[string]any{
-			"tag":      "axo-ai",
-			"selector": []any{tagAID},
-			"strategy": cloneAIStrategy(),
-		})
-	} else if hasAIRelays {
-		balancers = append(balancers, map[string]any{
-			"tag":      "axo-ai",
-			"selector": []any{tagAIR},
-			"strategy": cloneAIStrategy(),
-		})
-	}
-
-	if hasDirect && hasRelays {
-		rules = append(rules, map[string]any{
-			"type":        "field",
-			"inboundTag":  []any{"axo-reserve-in"},
-			"balancerTag": "axo-reserve",
-		})
-	}
+	addGroup("axo-primary", "axo-reserve", tagD, tagR, "axo-to-reserve", "axo-reserve-in", hasDirect, hasRelays, len(topo.PrimaryExits))
+	addGroup("axo-ai", "axo-ai-reserve", tagAID, tagAIR, "axo-ai-to-reserve", "axo-ai-reserve-in", hasAIDirect, hasAIRelays, len(topo.AIExits))
 
 	ruDomains := clientRUDirectDomains()
 	rules = append(rules,
@@ -673,9 +625,6 @@ func buildInjectHostsTemplate(flowID string, mode string, topo injectTopology, b
 			}
 			pc[k] = v
 		}
-		if hasAI && stringVal(pc["timeout"]) == "3s" {
-			pc["timeout"] = "5s"
-		}
 		doc["burstObservatory"] = map[string]any{
 			"pingConfig":      pc,
 			"subjectSelector": obsSelectors,
@@ -792,16 +741,35 @@ func reconcileConfiguratorClientDelivery(
 	topo injectTopology,
 	clientTransport clientTransportSpec,
 ) (templateUUID string, hiddenCount int, err error) {
+	// A partial set of injected hosts invalidates the client's selectors.
+	// Reject it before changing hosts, templates or pinned overrides.
+	if mode == ConfiguratorModeInjectHosts || mode == ConfiguratorModeInjectHostsRelays {
+		if len(topo.missingBindings) > 0 {
+			return "", 0, fmt.Errorf("не найдены входы для выходов %s", strings.Join(topo.missingBindings, ", "))
+		}
+		if mode == ConfiguratorModeInjectHosts && len(topo.missingTransports) > 0 {
+			return "", 0, fmt.Errorf("нет клиентского входа %s для выходов %s", clientTransport.Network, strings.Join(topo.missingTransports, ", "))
+		}
+		if len(topo.Relays) == 0 && (mode == ConfiguratorModeInjectHostsRelays || len(topo.PrimaryExits) == 0) {
+			return "", 0, fmt.Errorf("в клиентском профиле нет основного маршрута")
+		}
+	}
 	prefix := injectHostPrefix(flowID)
 	existingByRemark := map[string]remnaHostSummary{}
 	for _, h := range existingHosts {
 		if h.IsHidden && strings.HasPrefix(h.Remark, prefix) {
+			if _, found := existingByRemark[h.Remark]; found {
+				return "", 0, fmt.Errorf("несколько скрытых хостов с именем %s", h.Remark)
+			}
 			existingByRemark[h.Remark] = h
 		}
 	}
 
 	desiredRemarks := map[string]bool{}
 	upsertHidden := func(remark string, p hostUpsertParams) error {
+		if desiredRemarks[remark] {
+			return fmt.Errorf("совпали имена скрытых хостов %s", remark)
+		}
 		p.Remark = remark
 		p.IsHidden = true
 		if clientTransport.Fingerprint != "" {
@@ -944,7 +912,7 @@ func reconcileConfiguratorClientDelivery(
 			}
 		}
 
-		tplName := "AXO-" + strings.ToUpper(shortIDPrefix(flowID)) + "-inject"
+		tplName := clientTemplateName(flowID, mode)
 		tplDoc := buildInjectHostsTemplate(flowID, mode, topo, bundle.BalancerSettings)
 		templateUUID, err = rw.upsertTemplate(ctx, tplName, tplDoc)
 		if err != nil {
@@ -952,7 +920,7 @@ func reconcileConfiguratorClientDelivery(
 		}
 	} else {
 		// Server-side RU-5 burstObservatory mode: clean single-outbound client template.
-		tplName := "AXO-" + strings.ToUpper(shortIDPrefix(flowID)) + "-server"
+		tplName := clientTemplateName(flowID, mode)
 		tplDoc := buildServerBalancerTemplate()
 		templateUUID, err = rw.upsertTemplate(ctx, tplName, tplDoc)
 		if err != nil {
@@ -963,7 +931,9 @@ func reconcileConfiguratorClientDelivery(
 	// Clean up stale hidden hosts belonging to this Flow (e.g., when switching modes or removing a node).
 	for remark, h := range existingByRemark {
 		if !desiredRemarks[remark] && h.UUID != "" {
-			_ = rw.deleteHost(ctx, h.UUID)
+			if err := rw.deleteHost(ctx, h.UUID); err != nil {
+				return "", 0, fmt.Errorf("не удалось удалить устаревший скрытый хост %s: %w", remark, err)
+			}
 		}
 	}
 

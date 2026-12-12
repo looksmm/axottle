@@ -52,5 +52,5 @@ func FlowConfigurator(w http.ResponseWriter, r *http.Request, read Reader, db *s
 		return
 	}
 
-	flowconfig.Serve(w, r, db, flow)
+	flowconfig.Serve(w, r, db, project, flow, authorize(r, read, "connection_units.edit") == http.StatusOK)
 }

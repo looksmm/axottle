@@ -74,3 +74,58 @@ test('fingerprint saves independently, restores on failure and can be reset',asy
   assert.equal(data.mode,'inject_hosts');
   assert.deepEqual(writes,[{fingerprint:'firefox'},{fingerprint:'ios'},{fingerprint:''}]);
 });
+
+test('one click applies a whole preset, saving and deleting do not publish or reload',async()=>{
+  const requests=[];
+  let reloads=0;
+  const data={mode:'server_balancer',fingerprint:'',presets:[],recommended:{
+    mode:'inject_hosts',fingerprint:'firefox',
+    balancer_settings:{strategy:{type:'leastLoad',settings:{expected:2,maxRTT:'3s',tolerance:0.5}},
+      pingConfig:{httpMethod:'HEAD',sampling:3,timeout:'5s',interval:'15s',destination:'https://test.example/path'}}
+  }};
+  function element(tag,text=''){
+    return {tag,value:'',textContent:text,dataset:{},children:[],
+      append(...children){this.children.push(...children)},
+      replaceChildren(){this.children=[]},setAttribute(){},addEventListener(key,fn){this[key]=fn}
+    };
+  }
+  const ui=vm.createContext({
+    project:()=>'project',opsScope:()=>()=>true,element,flowButton:text=>element('button',text),
+    window:{confirm:()=>true,location:{reload(){reloads++}}},
+    fetch:async(url,opt)=>{
+      assert.equal(url,'/api/v1/connection-units/f/configurator');
+      if(opt.method==='PUT'){
+        const {preset:p}=JSON.parse(opt.body);
+        requests.push(p);
+        if(p.action==='create')data.presets.push({...data.recommended,name:p.name});
+        if(p.action==='delete')data.presets=[];
+        if(['recommend','apply'].includes(p.action))Object.assign(data,data.recommended);
+      }
+      return {ok:true,json:async()=>({...data})};
+    }
+  });
+  vm.runInContext(readFileSync(join(__dirname,'configurator.js'),'utf8'),ui);
+  const root=element('section');
+  await ui.configuratorEditor(root,'f');
+  const all=el=>[el,...el.children.flatMap(all)];
+  const click=async key=>{
+    const button=all(root).find(e=>e.dataset.preset===key);
+    assert.ok(button && !button.disabled);
+    button.click();
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  const input=all(root).find(e=>e.tag==='input');
+  input.value='  Мой набор  ';
+  input.input();
+  await click('create');
+  assert.equal(reloads,0);
+  assert.equal(input.value,'');
+  assert.ok(all(root).some(n=>n.textContent.includes('leastLoad')&&n.textContent.includes('15s')&&n.textContent.includes('firefox')));
+  await click('apply');
+  await click('update');
+  await click('delete');
+  assert.equal(reloads,1);
+  await click('recommend');
+  assert.equal(reloads,2);
+  assert.deepEqual(requests,['create','apply','update','delete'].map(action=>({action,name:'Мой набор'})).concat({action:'recommend'}));
+});

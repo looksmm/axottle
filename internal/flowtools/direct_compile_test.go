@@ -256,7 +256,7 @@ func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
 			if stringVal(st["type"]) != "leastPing" {
 				t.Fatalf("expected 1-member leastLoad guard -> leastPing, got %+v", st)
 			}
-			if stringVal(bm["fallbackTag"]) != "" {
+			if stringVal(bm["fallbackTag"]) != sliceStrings(bm["selector"])[0] {
 				t.Fatalf("expected no fail_closed deadlock on 1-member balancer, got %+v", bm)
 			}
 		}

@@ -788,8 +788,8 @@ func TestExtractInjectTopologyAndBuildTemplates(t *testing.T) {
 	}
 	bo := customTpl["burstObservatory"].(map[string]any)
 	pc := bo["pingConfig"].(map[string]any)
-	if intVal(pc["sampling"]) != 3 || pc["interval"] != "1m" || pc["httpMethod"] != "HEAD" || pc["timeout"] != "5s" {
-		t.Fatalf("burstObservatory pingConfig did not preserve custom settings / 5s AI timeout: %v", pc)
+	if intVal(pc["sampling"]) != 3 || pc["interval"] != "1m" || pc["httpMethod"] != "HEAD" || pc["timeout"] != "3s" {
+		t.Fatalf("burstObservatory pingConfig did not preserve custom settings: %v", pc)
 	}
 	if _, hasConn := pc["connectivity"]; hasConn {
 		t.Fatalf("client burstObservatory must not include direct connectivity probe: %v", pc)

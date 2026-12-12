@@ -627,3 +627,32 @@ dialog.axo-transit > * + * {
   padding: 0;
   background: transparent;
 }
+
+.axo-cfg-presets {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  border-top: 1px solid var(--axo-border);
+  margin-top: 16px;
+  padding-top: 16px;
+  overflow-wrap: anywhere;
+}
+.axo-cfg-preset-row {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.axo-cfg-presets[hidden], .axo-cfg-preset-row[hidden], .axo-cfg-presets p:empty {
+  display: none;
+}
+.axo-cfg-preset-row > .xj-field {
+  flex: 1 1 270px;
+}
+.axo-cfg-preset-row > button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 36px;
+}

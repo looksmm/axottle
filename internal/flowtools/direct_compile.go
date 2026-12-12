@@ -22,6 +22,8 @@ import (
 	"time"
 )
 
+const directDeliveryVersion = 2
+
 // DirectCompile handles POST /api/v1/connection-units/<flow>/compile and
 // GET /api/v1/connection-units/<flow>/compile-plan directly in Go from Postgres
 // without calling the closed Axottle Engine. For exotic/unsupported block types
@@ -128,23 +130,26 @@ func directCanvasIssues(raw []byte) []byte {
 
 func loadLatestCompilePlanJSON(ctx context.Context, db *sql.DB, project, flow string) ([]byte, bool) {
 	var raw string
-	err := db.QueryRowContext(ctx, `SELECT p.summary_json::text FROM connection_bundles b
- JOIN flow_compile_plans p ON p.bundle_id=b.id
+	var matches bool
+	err := db.QueryRowContext(ctx, `SELECT p.summary_json::text,
+ coalesce(p.summary_json#>'{bundle_snapshot,balancer_settings}','{}'::jsonb) = coalesce(b.balancer_settings_json,'{}'::jsonb)
+ FROM connection_bundles b JOIN flow_compile_plans p ON p.bundle_id=b.id
  WHERE b.id=$1 AND b.project_id=$2 AND (coalesce(b.draft_version_id,'')='' OR p.version_id=b.draft_version_id)
- ORDER BY p.created_at DESC LIMIT 1`, flow, project).Scan(&raw)
+ ORDER BY p.created_at DESC LIMIT 1`, flow, project).Scan(&raw, &matches)
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return nil, false
 	}
 	var cached struct {
-		Compiler     string              `json:"compiler"`
-		Configurator flowconfig.Settings `json:"configurator"`
+		DeliveryVersion int                 `json:"delivery_version"`
+		Compiler        string              `json:"compiler"`
+		Configurator    flowconfig.Settings `json:"configurator"`
 	}
 	if json.Unmarshal([]byte(raw), &cached) != nil {
 		return nil, false
 	}
 	if cached.Compiler == "direct-go" {
 		current, _, err := flowconfig.Load(ctx, db, flow)
-		if err != nil || cached.Configurator != current {
+		if err != nil || cached.Configurator != current || !matches || cached.DeliveryVersion != directDeliveryVersion {
 			return nil, false
 		}
 	}
@@ -642,6 +647,11 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		bundleShort = bundleShort[:8]
 	}
 
+	cfg := bundleBalancerSettings{}
+	cfg.Strategy, _ = in.Bundle.BalancerSettings["strategy"].(map[string]any)
+	cfg.PingConfig, _ = in.Bundle.BalancerSettings["pingConfig"].(map[string]any)
+	previewExits := map[string]injectExitTarget{}
+
 	// Build entry inbounds and track entry nodes.
 	entryInbounds := make([]map[string]any, 0, len(entryBlocks))
 	entryNodeSet := map[string]bool{}
@@ -867,6 +877,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 			entryOutbounds = append(entryOutbounds, outObj)
 			entryOutboundNodeIDs[memberOutTag] = []string{ex.nodeID}
 			entryOutboundBlockIDs[memberOutTag] = ex.compositeID
+			previewExits[memberOutTag] = injectExitTarget{NodeID: ex.nodeID, NodeName: node.Name, InboundUUID: transitInTag, IsWarp: ex.warpBlock != nil}
 			selectorTags = append(selectorTags, memberOutTag)
 			entryObsSelectors = append(entryObsSelectors, memberOutTag)
 
@@ -915,10 +926,6 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 				strategyType = "leastPing"
 			}
 			failureMode := strings.TrimSpace(stringVal(poolPolicy["failure_mode"]))
-			// Guard 1-member leastLoad deadlocks (matching flow-78 safety fix).
-			if len(selectorTags) <= 1 && strategyType == "leastLoad" {
-				strategyType = "leastPing"
-			}
 			stratObj := map[string]any{"type": strategyType}
 			if strategyType == "leastLoad" {
 				stratObj["settings"] = map[string]any{
@@ -994,6 +1001,12 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		entryRules = append(entryRules, rule)
 	}
 
+	// Use exactly the same override and single-member handling as Apply.
+	rawBalancers := make([]any, 0, len(entryBalancers))
+	for _, bal := range entryBalancers {
+		rawBalancers = append(rawBalancers, bal)
+	}
+	resolvedBalancers := applyBundleBalancerStrategy(rawBalancers, cfg)
 	// Build burstObservatory for entry profile, honoring bundle.BalancerSettings.
 	pingCfg := buildEntryPingConfig(in.Bundle.BalancerSettings, firstPoolPolicy)
 
@@ -1004,7 +1017,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		"routing": map[string]any{
 			"domainStrategy": entryDomainStrategy,
 			"rules":          entryRules,
-			"balancers":      entryBalancers,
+			"balancers":      resolvedBalancers,
 		},
 	}
 	if len(entryObsSelectors) > 0 {
@@ -1078,7 +1091,14 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		})
 	}
 
-	// Compute deterministic revision hash over compiled profiles + bundle metadata.
+	rawRules := make([]any, 0, len(entryRules))
+	for _, rule := range entryRules {
+		rawRules = append(rawRules, cloneMap(rule))
+	}
+	preview := classifyInjectTargets(injectTopology{Relays: make([]injectRelayTarget, len(entryNodeIDs))}, previewExits, rawRules, resolvedBalancers)
+	clientTemplate := buildBalancerTemplateSummary(in.Bundle.ID, in.Configurator.Mode, preview, cfg)
+	// Include delivery in the revision even for relay-only and single-entry plans.
+
 	revBytes, _ := json.Marshal(map[string]any{
 		"configurator":      in.Configurator,
 		"bundle_id":         in.Bundle.ID,
@@ -1086,6 +1106,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 		"mode":              in.Bundle.Mode,
 		"balancer_settings": in.Bundle.BalancerSettings,
 		"profiles":          profiles,
+		"client_template":   clientTemplate,
 	})
 	revSum := sha256.Sum256(revBytes)
 	revision := hex.EncodeToString(revSum[:])
@@ -1106,6 +1127,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	doc := map[string]any{
 		"id":                     dcRandomHex16(),
 		"compiler":               "direct-go",
+		"delivery_version":       directDeliveryVersion,
 		"configurator":           in.Configurator,
 		"revision":               revision,
 		"bundle_id":              in.Bundle.ID,
@@ -1143,7 +1165,7 @@ func buildDirectCompilePlan(in dcCompileInput) (map[string]any, bool, error) {
 	}
 
 	if in.Bundle.Mode == "balanced" {
-		doc["balancer_template"] = buildBalancerTemplateSummary(in.Bundle, bundleShort)
+		doc["balancer_template"] = clientTemplate
 	}
 
 	return doc, true, nil
@@ -1738,6 +1760,9 @@ func buildEntryPingConfig(bundleBal map[string]any, poolPolicy map[string]any) m
 		if to := strings.TrimSpace(stringVal(pc["timeout"])); to != "" {
 			cfg["timeout"] = to
 		}
+		if conn := strings.TrimSpace(stringVal(pc["connectivity"])); conn != "" {
+			cfg["connectivity"] = conn
+		}
 		if hm := strings.TrimSpace(stringVal(pc["httpMethod"])); hm != "" {
 			cfg["httpMethod"] = hm
 		}
@@ -1745,97 +1770,35 @@ func buildEntryPingConfig(bundleBal map[string]any, poolPolicy map[string]any) m
 	return cfg
 }
 
-func buildBalancerTemplateSummary(bundle dcBundle, bundleShort string) map[string]any {
-	stratType := "leastPing"
-	if st, _ := bundle.BalancerSettings["strategy"].(map[string]any); st != nil {
-		if t := strings.TrimSpace(stringVal(st["type"])); t != "" {
-			stratType = t
-		}
+func clientTemplateName(flow, mode string) string {
+	suffix := "-inject"
+	if mode == ConfiguratorModeServerBalancer {
+		suffix = "-server"
 	}
-	tag := sanitizeBalancerTag(bundle.Name) + "_Balancer"
-	pc := buildEntryPingConfig(bundle.BalancerSettings, nil)
-	return map[string]any{
-		"name":     fmt.Sprintf("axottle-cu-%s-balancer", bundleShort),
-		"tag":      tag,
-		"strategy": stratType,
-		"body": map[string]any{
-			"log": map[string]any{"loglevel": "warning"},
-			"dns": map[string]any{
-				"queryStrategy": "UseIP",
-				"servers":       []string{"1.1.1.1", "1.0.0.1"},
-			},
-			"inbounds": []map[string]any{
-				{
-					"tag":      "socks",
-					"port":     10808,
-					"listen":   "127.0.0.1",
-					"protocol": "socks",
-					"settings": map[string]any{"auth": "noauth", "udp": true},
-					"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []string{"http", "tls", "quic"}},
-				},
-				{
-					"tag":      "http",
-					"port":     10809,
-					"listen":   "127.0.0.1",
-					"protocol": "http",
-					"settings": map[string]any{"allowTransparent": false},
-					"sniffing": map[string]any{"enabled": true, "routeOnly": false, "destOverride": []string{"http", "tls", "quic"}},
-				},
-			},
-			"outbounds": []map[string]any{
-				{"tag": "DIRECT", "protocol": "freedom"},
-				{"tag": "block", "protocol": "blackhole"},
-			},
-			"remnawave": map[string]any{
-				"injectHosts": []map[string]any{
-					{
-						"selectFrom": "HIDDEN",
-						"tagPrefix":  "proxy",
-						"selector":   map[string]any{"type": "uuids", "values": []string{}},
-					},
-				},
-			},
-			"burstObservatory": map[string]any{
-				"subjectSelector": []string{"proxy"},
-				"pingConfig":      pc,
-			},
-			"routing": map[string]any{
-				"domainMatcher":  "hybrid",
-				"domainStrategy": "IPIfNonMatch",
-				"balancers": []map[string]any{
-					{
-						"tag":         tag,
-						"selector":    []string{"proxy"},
-						"strategy":    map[string]any{"type": stratType},
-						"fallbackTag": "DIRECT",
-					},
-				},
-				"rules": []map[string]any{
-					{"type": "field", "protocol": []string{"bittorrent"}, "outboundTag": "DIRECT"},
-					{"type": "field", "network": "tcp,udp", "balancerTag": tag},
-				},
-			},
-		},
-	}
+	return "AXO-" + strings.ToUpper(shortIDPrefix(flow)) + suffix
 }
 
-func sanitizeBalancerTag(name string) string {
-	var b strings.Builder
-	prevUnderscore := false
-	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			prevUnderscore = false
-		} else if !prevUnderscore && b.Len() > 0 {
-			b.WriteByte('_')
-			prevUnderscore = true
+func buildBalancerTemplateSummary(flow, mode string, topo injectTopology, cfg bundleBalancerSettings) map[string]any {
+	if mode == "" {
+		mode = ConfiguratorModeInjectHosts
+	}
+	summary := map[string]any{"name": clientTemplateName(flow, mode), "mode": mode}
+	if mode == ConfiguratorModeServerBalancer {
+		summary["body"] = buildServerBalancerTemplate()
+		summary["tag"] = "proxy"
+		summary["strategy"] = firstNonEmpty(stringVal(cfg.Strategy["type"]), "leastPing")
+		return summary
+	}
+	body := buildInjectHostsTemplate(flow, mode, topo, cfg)
+	summary["body"] = body
+	for _, raw := range sliceAny(body["routing"].(map[string]any)["balancers"]) {
+		bal := raw.(map[string]any)
+		if bal["tag"] == "axo-primary" {
+			summary["tag"] = bal["tag"]
+			summary["strategy"] = bal["strategy"].(map[string]any)["type"]
 		}
 	}
-	res := strings.Trim(b.String(), "_")
-	if res == "" {
-		return "Flow"
-	}
-	return res
+	return summary
 }
 
 func firstSliceString(v any) string {

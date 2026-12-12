@@ -25,7 +25,7 @@ func (a *APIPlane) HandleFlowConfigurator(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if !op.Can("remnawave.manage") && !op.Can("connection_units.apply") && !op.Can("connection_units.view") {
+	if !op.Can("remnawave.manage") && !op.Can("connection_units.apply") && !op.Can("connection_units.view") && !op.Can("connection_units.edit") {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission required"})
 		return
 	}
@@ -47,5 +47,5 @@ func (a *APIPlane) HandleFlowConfigurator(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("X-Axottle-Engine", "native-go")
-	flowconfig.Serve(w, r, a.db, flowID)
+	flowconfig.Serve(w, r, a.db, projID, flowID, op.Can("connection_units.edit"))
 }

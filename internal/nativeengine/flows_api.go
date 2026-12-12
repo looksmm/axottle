@@ -381,6 +381,8 @@ func (a *APIPlane) handleUpdateFlow(w http.ResponseWriter, r *http.Request, flow
 		    server_description = CASE WHEN $7 THEN $8 ELSE server_description END,
 		    mode = CASE WHEN $9 IN ('standalone','balanced') THEN $9 ELSE mode END,
 		    internal_squad_id = CASE WHEN $10 THEN NULLIF($11,'') ELSE internal_squad_id END,
+		    status = CASE WHEN status='applied' AND $12 <> '' AND balancer_settings_json IS DISTINCT FROM nullif($12,'')::jsonb THEN 'ready_to_apply' ELSE status END,
+		    work_state = CASE WHEN work_state='applied' AND $12 <> '' AND balancer_settings_json IS DISTINCT FROM nullif($12,'')::jsonb THEN 'dirty' ELSE work_state END,
 		    balancer_settings_json = CASE WHEN $12 <> '' THEN $12::jsonb ELSE balancer_settings_json END,
 		    updated_at = now()
 		WHERE id = $1`,

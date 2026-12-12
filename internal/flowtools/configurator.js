@@ -55,6 +55,94 @@ function mountConfiguratorMode(flow) {
   }, !tablist);
 }
 
+function cfgPresetSummary(preset) {
+  const b=preset.balancer_settings||{}, st=b.strategy||{}, settings=st.settings||{}, ping=b.pingConfig||{};
+  return [
+    cfgDefaults.find(m=>m.id===preset.mode)?.title||preset.mode,
+    preset.fingerprint||'отпечаток блоков',st.type||'стратегия пула',
+    settings.expected!=null && 'выходов '+settings.expected,
+    settings.maxRTT && 'RTT до '+settings.maxRTT,
+    settings.tolerance!=null && 'допуск '+Math.round(settings.tolerance*100)+'%',
+    ping.destination && (ping.httpMethod||'HEAD')+' '+ping.destination,
+    ping.sampling && 'замеров '+ping.sampling,
+    ping.interval && 'интервал '+ping.interval,
+    ping.timeout && 'таймаут '+ping.timeout,
+    ping.connectivity && 'проверка сети '+ping.connectivity
+  ].filter(Boolean).join(' · ');
+}
+
+function cfgPresetEditor(root,save) {
+  const rec=element('div','','axo-cfg-preset-row');
+  const heading=element('div','','xj-field');
+  const recommend=flowButton('Использовать рекомендации','primary');
+  recommend.dataset.preset='recommend';
+  recommend.addEventListener('click',()=>save({preset:{action:'recommend'}}));
+  const suggested=element('p','','xj-muted');
+  heading.append(element('strong','Рекомендованные настройки'),suggested);
+  rec.append(heading,recommend);
+  const current=element('p','','xj-muted');
+  const prompt=element('p','Шаблон запоминает сохранённые настройки сборки этого Flow. Сначала сохраните изменения на вкладках. Выбор рекомендаций или шаблона перезагрузит редактор. Для публикации пересоберите и примените план.','xj-muted');
+  const createRow=element('div','','axo-cfg-preset-row');
+  const createLabel=element('label','','xj-field'), name=element('input','','xj-input');
+  name.placeholder='Название шаблона';
+  name.maxLength=64;
+  name.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();if(!create.disabled)create.click();}});
+  const create=flowButton('Сохранить как шаблон');
+  create.dataset.preset='create';
+  create.addEventListener('click',()=>save({preset:{action:'create',name:name.value.trim()}}));
+  createLabel.append(element('span','Новый шаблон проекта'),name);
+  createRow.append(createLabel,create);
+  const row=element('div','','axo-cfg-preset-row');
+  const label=element('label','','xj-field'),select=element('select','','xj-select');
+  label.append(element('span','Шаблоны проекта'),select);
+  const preview=element('p','','xj-muted');
+  let list=[],busy=false;
+  const actions=[];
+  row.append(label);
+  for(const [action,title] of [['apply','Использовать'],['update','Обновить'],['delete','Удалить']]){
+    const button=flowButton(title);
+    button.dataset.preset=action;
+    actions.push(button);
+    button.addEventListener('click',()=>{
+      if(!select.value || busy)return;
+      if(action==='delete' && !window.confirm('Удалить шаблон «'+select.value+'» из проекта? Настройки Flow сохранятся.'))return;
+      if(action==='update' && !window.confirm('Заменить шаблон «'+select.value+'» сохранёнными настройками этого Flow?'))return;
+      save({preset:{action,name:select.value}});
+    });
+    row.append(button);
+  }
+  function refresh(){
+    const preset=list.find(p=>p.name===select.value);
+    preview.textContent=preset?cfgPresetSummary(preset):'';
+    recommend.disabled=name.disabled=busy;
+    create.disabled=busy||!name.value.trim();
+    select.disabled=busy||!list.length;
+    row.hidden=!list.length;
+    for(const action of actions)action.disabled=busy||!preset;
+  }
+  name.addEventListener('input',refresh);
+  select.addEventListener('change',refresh);
+  root.append(rec,current,prompt,createRow,row,preview);
+  return {
+    lock(value){busy=value;refresh();},
+    render(d,request){
+      const selected=request?.action==='create'?request.name:select.value;
+      if(request?.action==='create')name.value='';
+      list=d.presets||[];
+      suggested.textContent=cfgPresetSummary(d.recommended);
+      current.textContent='Сохранено в Flow · '+cfgPresetSummary(d);
+      select.replaceChildren();
+      for(const p of list){
+        const option=element('option',p.name);
+        option.value=p.name;
+        select.append(option);
+      }
+      select.value=list.find(p=>p.name===selected)?.name||list[0]?.name||'';
+      refresh();
+    }
+  };
+}
+
 async function configuratorEditor(box, flow) {
   const live = opsScope(box);
   const top = element('div', '', 'xj-top');
@@ -73,7 +161,10 @@ async function configuratorEditor(box, flow) {
   const hint = element('p', 'Выбранный TLS-профиль применяется к публичному хосту, скрытым хостам и транзитным подключениям этого Flow. Настройки блоков сохраняются.', 'xj-muted');
   field.hidden = true;
   hint.hidden = true;
-  box.append(top, grid, field, hint, feedback);
+  const presets=element('section','','axo-cfg-presets');
+  presets.hidden=true;
+  let presetUI;
+  box.append(top, grid, field, hint, presets, feedback);
 
   let currentMode = 'inject_hosts', fingerprint = '', modes = cfgDefaults, busy = false;
   const labels = {chrome: 'Chrome', firefox: 'Firefox', safari: 'Safari', ios: 'iOS', edge: 'Edge', android: 'Android'};
@@ -88,6 +179,7 @@ async function configuratorEditor(box, flow) {
   function draw() {
     fp.value = fingerprint;
     fp.disabled = busy;
+    presetUI?.lock(busy);
     grid.replaceChildren();
     const active = modes.find(m => m.id === currentMode) || modes[0];
     badge.textContent = active ? active.title : currentMode;
@@ -124,7 +216,16 @@ async function configuratorEditor(box, flow) {
       currentMode = d.mode;
       fingerprint = d.fingerprint || '';
       if (Array.isArray(d.modes) && d.modes.length) modes = d.modes;
-      say('Настройки сохранены. Пересоберите план и нажмите «Применить изменения».');
+      if(d.recommended)presetUI?.render(d,change.preset);
+      const action=change.preset?.action;
+      if(action==='apply'||action==='recommend'){
+        // The native React form owns its own copy of balancer_settings.
+        // Re-read it before the next manual save can undo this selection.
+        say('Настройки сохранены. Обновляем редактор…');
+        window.location.reload();
+        return;
+      }
+      say(({create:'Шаблон сохранён в проекте.',update:'Шаблон обновлён.',delete:'Шаблон удалён.'})[action]||'Настройки сохранены. Пересоберите план и нажмите «Применить изменения».');
     } catch (e) {
       if (live()) say(e.message, true);
     } finally {
@@ -136,6 +237,11 @@ async function configuratorEditor(box, flow) {
     const d = await cfgApi(flow);
     if (!live()) return;
     currentMode = d.mode || 'inject_hosts';
+    if(d.recommended && Array.isArray(d.presets)){
+      presetUI=cfgPresetEditor(presets,save);
+      presetUI.render(d);
+      presets.hidden=false;
+    }
     if (Array.isArray(d.fingerprints) && d.fingerprints.length) {
       fingerprint = d.fingerprint || '';
       for (const id of ['', ...d.fingerprints]) {

@@ -127,14 +127,15 @@ type compiledPlanDoc struct {
 }
 
 type compiledProfile struct {
-	Fingerprints    map[string]string   `json:"inbound_client_fingerprints"`
-	Name            string              `json:"name"`
-	Role            string              `json:"role"`
-	NodeIDs         []string            `json:"node_ids"`
-	InboundNodeIDs  map[string][]string `json:"inbound_node_ids"`
-	InboundBlockIDs map[string]string   `json:"inbound_block_ids"`
-	OutboundNodeIDs map[string][]string `json:"outbound_node_ids"`
-	Body            map[string]any      `json:"body"`
+	Fingerprints     map[string]string   `json:"inbound_client_fingerprints"`
+	Name             string              `json:"name"`
+	Role             string              `json:"role"`
+	NodeIDs          []string            `json:"node_ids"`
+	InboundNodeIDs   map[string][]string `json:"inbound_node_ids"`
+	InboundBlockIDs  map[string]string   `json:"inbound_block_ids"`
+	OutboundNodeIDs  map[string][]string `json:"outbound_node_ids"`
+	OutboundBlockIDs map[string]string   `json:"outbound_block_ids"`
+	Body             map[string]any      `json:"body"`
 }
 
 type activeTransitInbound struct {
@@ -1124,7 +1125,26 @@ func generateRealityCredentials() (privateKey, shortID string, err error) {
 
 func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, active map[string][]activeTransitInbound, nodes map[string]nodeMeta) (outbounds []any, rules []any, balancers []any, obsSelectors []string, err error) {
 	rawOutbounds, _ := entryProfile.Body["outbounds"].([]any)
-	// Map compiled transit tags by (nodeID, shortId) to help disambiguate multiple roles on one node.
+	// Bind by the compiler's block identity before using credentials. A shared
+	// port and SNI do not distinguish a direct exit from its WARP peer.
+	roles := make(map[[2]string]bool)
+	if transitProfile != nil {
+		routing, _ := transitProfile.Body["routing"].(map[string]any)
+		var routes []map[string]any
+		for _, raw := range sliceAny(routing["rules"]) {
+			if rule, ok := raw.(map[string]any); ok {
+				routes = append(routes, rule)
+			}
+		}
+		for inTag, block := range transitProfile.InboundBlockIDs {
+			if block == "" {
+				continue
+			}
+			for _, node := range transitProfile.InboundNodeIDs[inTag] {
+				roles[[2]string{block, node}] = inboundUsesWarp(inTag, routes)
+			}
+		}
+	}
 	for _, item := range rawOutbounds {
 		o := cloneMap(item)
 		if o == nil {
@@ -1161,6 +1181,15 @@ func rebindTransitOutbounds(entryProfile, transitProfile *compiledProfile, activ
 		vnext, _ := vnextList[0].(map[string]any)
 		wantPort := intVal(vnext["port"])
 
+		if warp, known := roles[[2]string{entryProfile.OutboundBlockIDs[tag], targetNodeID}]; known {
+			var matched []activeTransitInbound
+			for _, candidate := range liveList {
+				if candidate.isTransit() && candidate.Port == wantPort && candidate.IsWarp == warp {
+					matched = append(matched, candidate)
+				}
+			}
+			liveList = matched
+		}
 		chosen := matchLiveTransitInbound(liveList, wantPort, wantSNI, wantShortID)
 		if chosen == nil {
 			return nil, nil, nil, nil, fmt.Errorf("не найден активный транзитный inbound на ноде %s (порт %d, SNI %s)", targetNodeID, wantPort, wantSNI)
@@ -1791,28 +1820,29 @@ func mergeSharedEntryConfig(existingRaw map[string]any, fragment map[string]any,
 	return merged, activeTag, nil
 }
 
-func applyBundleBalancerStrategy(balancers []any, cfg bundleBalancerSettings) []any {
-	stType := ""
-	if len(cfg.Strategy) > 0 {
-		stType = stringVal(cfg.Strategy["type"])
+// A one-member group has no load to distribute. Keep the listener usable
+// across transient RTT spikes even before the first measurement.
+func poolStrategy(strategy map[string]any, members int) map[string]any {
+	if members == 1 && stringVal(strategy["type"]) == "leastLoad" {
+		return map[string]any{"type": "leastPing"}
 	}
+	return cloneMap(strategy)
+}
+
+func applyBundleBalancerStrategy(balancers []any, cfg bundleBalancerSettings) []any {
 	out := make([]any, 0, len(balancers))
 	for _, b := range balancers {
 		bm := cloneMap(b)
 		if bm == nil {
 			continue
 		}
-		if stType != "" {
-			bm["strategy"] = cloneMap(cfg.Strategy)
-		}
-		// Prevent a single-member pool (e.g. 1-node AI WARP+Psiphon pool) from
-		// blackholing all traffic to AXOTTLE_FAIL_CLOSED when leastLoad's strict
-		// 1s RTT baseline spikes momentarily.
 		sels := sliceStrings(bm["selector"])
-		if len(sels) == 1 && stringVal(bm["fallbackTag"]) == "AXOTTLE_FAIL_CLOSED" {
-			if st, ok := bm["strategy"].(map[string]any); ok && stringVal(st["type"]) == "leastLoad" {
-				bm["strategy"] = map[string]any{"type": "leastPing"}
-			}
+		strategy, _ := bm["strategy"].(map[string]any)
+		if stringVal(cfg.Strategy["type"]) != "" {
+			strategy = cfg.Strategy
+		}
+		bm["strategy"] = poolStrategy(strategy, len(sels))
+		if len(sels) == 1 && (stringVal(bm["fallbackTag"]) == "" || stringVal(bm["fallbackTag"]) == "AXOTTLE_FAIL_CLOSED") {
 			bm["fallbackTag"] = sels[0]
 		}
 		out = append(out, bm)
