@@ -210,6 +210,36 @@ func TestGroupChecksAtomicAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestPoolResultsMatchJobOnSharedAgent(t *testing.T) {
+	var s LocalReality
+	p := realityPlan{Project: "project", Flow: "flow", ID: "plan", Revision: "rev"}
+	var targets []localSelection
+	for _, block := range []string{"east/pool/node", "west/pool/node", "third/pool/node"} {
+		targets = append(targets, localSelection{Node: "node", Agent: "agent", Block: block, Target: localTarget{Limit: 8192}})
+	}
+	jobs, code := s.queueChecks(p, targets, time.Now())
+	if code != 202 || len(jobs) != len(targets) {
+		t.Fatal("could not queue grouped checks")
+	}
+	post := func(agent string, id string, status string) int {
+		raw, _ := json.Marshal(map[string]any{"id": id, "status": status, "largest": 2000})
+		r := httptest.NewRequest("POST", "/agent-policy/v1/local-reality/"+agent, strings.NewReader(string(raw)))
+		r.Header.Set("Authorization", "Bearer fixture-agent-token")
+		w := httptest.NewRecorder()
+		s.Agent(w, r, func(_ context.Context, a, n, p, _ string) bool { return a == agent && n == "node" && p == "project" })
+		return w.Code
+	}
+	if post("unrelated", jobs[2].ID, "ready") == 204 || s.jobs[jobs[2].ID].State != "pending" {
+		t.Fatal("accepted a result from a different agent")
+	}
+	for _, i := range []int{2, 0, 1} {
+		state := []string{"ready", "tls_failed", "listener_missing"}[i]
+		if code := post("agent", jobs[i].ID, state); code != 204 || s.jobs[jobs[i].ID].State != state {
+			t.Fatalf("result for %s not recorded: %d", targets[i].Block, code)
+		}
+	}
+}
+
 func TestPendingFirewallAllowsLocalDiagnosisOnly(t *testing.T) {
 	var p realityPlan
 	if err := json.Unmarshal([]byte(realityFixture), &p); err != nil {

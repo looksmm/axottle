@@ -2,6 +2,7 @@ package flowtools
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -204,6 +205,14 @@ func TestDirectCompileBalancedTopologyWithWarpPsiphonAndIPv6Pool(t *testing.T) {
 	if len(parsed.Profiles) != 2 || parsed.Profiles[0].Role != "entry" || parsed.Profiles[1].Role != "transit" {
 		t.Fatalf("unexpected profiles: %d", len(parsed.Profiles))
 	}
+	var plan realityPlan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		t.Fatal(err)
+	}
+	targets := plan.directLoopbacks()
+	if len(targets) != 1 || targets[0].Block != "pool-eu/pool/eu-t1" || targets[0].Node != "node-ne1" || targets[0].Target.Address != "[::1]:2053" || targets[0].Target.Fingerprint != "firefox" {
+		t.Fatalf("wrong pool target: %+v", targets)
+	}
 
 	entry := parsed.Profiles[0]
 	transit := parsed.Profiles[1]
@@ -350,5 +359,76 @@ func TestDirectLoopbackReadiness(t *testing.T) {
 		if record["status"] != state || (doc["status"] == "compiled") != (state == "ready") || measured != (state == "ready") {
 			t.Fatalf("%s: %+v", state, doc)
 		}
+		if state != "ready" {
+			issues := doc["issues"].([]map[string]any)
+			if len(issues) != 1 || issues[0]["code"] != "flow.node_reality_check_failed" || !strings.Contains(stringVal(issues[0]["message"]), nodeReasons[state]) {
+				t.Fatalf("misleading panel diagnosis: %v", issues)
+			}
+		}
+	}
+}
+
+func TestCachedPoolCheckStillRequiresFreshResult(t *testing.T) {
+	raw := []byte(`{"compiler":"direct-go","status":"failed","reality_preflight":{"status":"blocked"},"issues":[{"code":"flow.reality_target_preflight_failed","severity":"error","field":"reality.dest","block_id":"parent/pool/member","params":{"server_name":"node.example","status":"node_check_required"}}]}`)
+	revised, changed, err := rewriteSharedTransitPlanJSON(raw, compiledPlanDoc{Compiler: "direct-go"}, nil)
+	var p realityPlan
+	if err != nil || !changed || json.Unmarshal(revised, &p) != nil || p.Status != "failed" || len(p.Issues) != 1 || p.Issues[0].Code != "flow.node_reality_check_failed" || p.Issues[0].Params.Status != "node_check_required" || p.Issues[0].Block != "parent/pool/member" || !strings.Contains(string(revised), nodeReasons["node_check_required"]) {
+		t.Fatalf("incorrect cached check: %s (%v)", revised, err)
+	}
+}
+
+func TestDirectBlockIDs(t *testing.T) {
+	maxID := strings.Repeat("x", 80)
+	for _, id := range []string{"entry_1", "group-1/pool/transit_2", maxID + "/pool/" + maxID} {
+		if !validDirectBlockID(id) {
+			t.Errorf("rejected block %q", id)
+		}
+	}
+	for _, id := range []string{"", "/pool/x", "x/pool/", "a/b", "a/pool/..", "a/pool/b/c", "a/pool/b/pool/c", "a%2fpool%2fb", maxID + "x/pool/b", "a/pool/" + maxID + "x"} {
+		if validDirectBlockID(id) {
+			t.Errorf("accepted invalid block %q", id)
+		}
+	}
+	if identifier.MatchString("a/pool/b") {
+		t.Fatal("pool reference accepted as a node or URL identifier")
+	}
+}
+
+func TestDirectPoolRealityProbe(t *testing.T) {
+	const block = "11111111-2222-4333-8444-555555555555/pool/66666666-7777-4888-8999-aaaaaaaaaaaa"
+	input := localSelection{Node: "node", Block: block, Target: localTarget{
+		Address: "[::1]:2053", SNI: "node.example", Fingerprint: "firefox", Limit: 8192,
+	}}
+	p := realityPlan{Project: "project", Flow: "flow", Draft: "draft", ID: "plan", Revision: "rev"}
+	req := httptest.NewRequest("POST", "https://panel.test/api/v1/connection-units/flow/compile", nil)
+	req.Header.Set("X-Axottle-Project", "project")
+	req.Header.Set("Content-Type", "application/json")
+	t.Run("permission required", func(t *testing.T) {
+		var s LocalReality
+		db := testPreflight{denied: true}
+		got := s.checkDirectTargets(req, db.read, p, []localSelection{input})
+		if len(got) != 1 || got[0].passed() || len(s.jobs) != 0 {
+			t.Fatal("unauthorized probe")
+		}
+	})
+	for _, response := range []string{"ready", "tls_failed", "listener_missing"} {
+		t.Run(response, func(t *testing.T) {
+			var s LocalReality
+			var db testPreflight
+			done := make(chan []nodeResult, 1)
+			go func() {
+				done <- s.checkDirectTargets(req.WithContext(t.Context()), db.read, p, []localSelection{input})
+			}()
+			answerNode(t, &s, "node", response)
+			got := <-done
+			if len(got) != 1 || got[0].state != response || got[0].job == "" || got[0].target.Block != block || got[0].target.Target != input.Target {
+				t.Fatalf("pool result: %+v", got)
+			}
+			doc := map[string]any{"status": "compiled"}
+			setDirectRealityResults(doc, got)
+			if (doc["status"] == "compiled") != (response == "ready") {
+				t.Fatalf("incorrect preflight decision for %s", response)
+			}
+		})
 	}
 }

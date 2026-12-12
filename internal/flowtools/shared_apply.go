@@ -345,6 +345,16 @@ func rewriteSharedTransitPlanJSON(raw []byte, plan compiledPlanDoc, ufwOpen func
 			}
 			code := stringVal(im["code"])
 			sev := stringVal(im["severity"])
+			// Preserve the blocker in previously saved direct plans, but do
+			// not describe a missing node result as a panel TLS failure.
+			if plan.Compiler == "direct-go" && code == "flow.reality_target_preflight_failed" {
+				params, _ := im["params"].(map[string]any)
+				if state := stringVal(params["status"]); state == "node_check_required" || params["probe_source"] == "node" {
+					im["code"] = "flow.node_reality_check_failed"
+					im["message"] = nodeRealityMessage(stringVal(params["server_name"]), state)
+					changed = true
+				}
+			}
 			if code == "flow.firewall_preflight_failed" && clearFirewallIssue {
 				changed = true
 				continue

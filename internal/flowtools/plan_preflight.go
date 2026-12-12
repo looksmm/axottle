@@ -296,6 +296,18 @@ var nodeReasons = map[string]string{
 	"tls_version":         "Цель не согласовала TLS 1.3.",
 	"h2_unsupported":      "Цель не согласовала HTTP/2.",
 	"record_size":         "Размер записи TLS превышает допустимый.",
+	"unsupported":         "Агент не поддерживает параметры проверки REALITY.",
+}
+
+func nodeRealityMessage(sni, state string) string {
+	reason := nodeReasons[state]
+	if reason == "" {
+		reason = "Агент не подтвердил готовность цели."
+	}
+	if sni == "" {
+		return reason
+	}
+	return sni + " · " + reason
 }
 
 func renderNodeResults(raw []byte, p realityPlan, targets []localSelection, results []nodeResult) ([]byte, error) {
@@ -385,12 +397,8 @@ func renderNodeResultsWithUFW(raw []byte, p realityPlan, targets []localSelectio
 			continue
 		}
 		unresolved = true
-		reason := nodeReasons[v.state]
-		if reason == "" {
-			reason = "Агент не подтвердил готовность цели."
-		}
 		i["code"] = "flow.node_reality_check_failed"
-		i["message"] = v.target.Target.SNI + " · " + reason
+		i["message"] = nodeRealityMessage(v.target.Target.SNI, v.state)
 		params["probe_source"] = "node"
 		params["status"] = v.state
 		issues = append(issues, i)

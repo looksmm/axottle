@@ -967,17 +967,37 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 		w.WriteHeader(401)
 		return
 	}
+	var in struct {
+		ID, Status string
+		Largest    int
+	}
+	if r.Method == "POST" && (!readOnlyJSON(r, w, &in) || in.ID == "") {
+		w.WriteHeader(400)
+		return
+	}
 	s.mu.Lock()
 	s.expire(time.Now())
 	var job localJob
-	for _, j := range s.jobs {
-		if j.agent == id && j.State == "pending" {
+	if r.Method == "POST" {
+		// Multiple pool blocks can share an agent. Bind the report to the
+		// job it actually measured, not the next pending job in map order.
+		if j := s.jobs[in.ID]; j != nil && j.agent == id && j.State == "pending" {
 			job = *j
-			break
+		}
+	} else {
+		for _, j := range s.jobs {
+			if j.agent == id && j.State == "pending" {
+				job = *j
+				break
+			}
 		}
 	}
 	s.mu.Unlock()
 	if job.ID == "" {
+		if r.Method == "POST" {
+			w.WriteHeader(409)
+			return
+		}
 		w.WriteHeader(204)
 		return
 	}
@@ -998,14 +1018,6 @@ func (s *LocalReality) Agent(w http.ResponseWriter, r *http.Request, verify veri
 			reply["planned_site_ip"] = job.siteIP
 		}
 		response(w, 200, reply)
-		return
-	}
-	var in struct {
-		ID, Status string
-		Largest    int
-	}
-	if !readOnlyJSON(r, w, &in) || in.ID != job.ID {
-		w.WriteHeader(400)
 		return
 	}
 	switch in.Status {

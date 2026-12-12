@@ -316,13 +316,20 @@ func (p realityPlan) directLoopbacks() []localSelection {
 	return out
 }
 
+// A pool member is identified by its canvas block and its own pool block.
+// The composite key is local to the compiler, never a node ID or a URL path.
+func validDirectBlockID(id string) bool {
+	parent, member, pooled := strings.Cut(id, "/pool/")
+	return identifier.MatchString(parent) && (!pooled || identifier.MatchString(member))
+}
+
 func (s *LocalReality) checkDirectTargets(r *http.Request, read Reader, p realityPlan, targets []localSelection) []nodeResult {
 	if len(targets) > 32 || !nativeWrite(r) || authorize(r, read, "nodes.operate") != http.StatusOK {
 		return resultStates(targets, "node_check_required")
 	}
 	for _, t := range targets {
 		_, local := parseLoopbackAddrPort(t.Target.Address)
-		if !local || !identifier.MatchString(t.Node) || !identifier.MatchString(t.Block) || !localName.MatchString(t.Target.SNI) || len(t.Target.SNI) > 253 || !slices.Contains([]string{"chrome", "firefox", "safari", "ios", "edge", "android"}, t.Target.Fingerprint) {
+		if !local || !identifier.MatchString(t.Node) || !validDirectBlockID(t.Block) || !localName.MatchString(t.Target.SNI) || len(t.Target.SNI) > 253 || !slices.Contains([]string{"chrome", "firefox", "safari", "ios", "edge", "android"}, t.Target.Fingerprint) {
 			return resultStates(targets, "node_check_required")
 		}
 	}
@@ -360,7 +367,9 @@ func setDirectRealityResults(doc map[string]any, results []nodeResult) {
 		} else {
 			status = "blocked"
 			doc["status"] = "failed"
-			issues = append(issues, map[string]any{"code": "flow.reality_target_preflight_failed", "severity": "error", "field": "reality.dest", "block_id": t.Block, "params": entry})
+			// The panel-side issue text claims a TLS handshake was attempted
+			// from Core, even for an unmeasured, node-local target.
+			issues = append(issues, map[string]any{"code": "flow.node_reality_check_failed", "message": nodeRealityMessage(t.Target.SNI, state), "severity": "error", "field": "reality.dest", "block_id": t.Block, "params": entry})
 		}
 		entries = append(entries, entry)
 	}
